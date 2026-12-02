@@ -38,6 +38,9 @@ pub const WALKING: &str = "not started · starts when Ctrl is released";
 /// What a stopped tab on screen says (giverny#474).
 pub const STOPPED: &str = "stopped · click to start";
 
+/// What a tab says while its shell is on its way (giverny#552).
+pub const STARTING: &str = "starting…";
+
 /// What a tab the walk is passing over shows in place of its terminal: the
 /// tail of its saved scrollback, as text. Read once per tab per walk.
 pub struct Preview {
@@ -105,7 +108,7 @@ impl Preview {
     }
 
     #[cfg(test)]
-    fn lines(&self) -> &[String] {
+    pub(crate) fn lines(&self) -> &[String] {
         &self.lines
     }
 }

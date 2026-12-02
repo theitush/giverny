@@ -479,6 +479,9 @@ pub struct ClaudeWatch {
     /// reads whatever it last said.
     scan_rx: Option<crossbeam_channel::Receiver<ScanResult>>,
     scanned: ScanResult,
+    /// Whether a scan has come back yet: before one has, `scanned` says
+    /// nothing, not that nothing is live.
+    scanned_once: bool,
     last_jobs: Instant,
     last_usage: Instant,
     /// When each account's cache file was last seen changing, so a rewrite is
@@ -1162,6 +1165,7 @@ impl ClaudeWatch {
             last_scan: Instant::now() - Duration::from_secs(10),
             scan_rx: None,
             scanned: ScanResult::default(),
+            scanned_once: false,
             last_jobs: Instant::now() - Duration::from_secs(10),
             last_usage: Instant::now() - USAGE_READ_INTERVAL,
             cache_mtimes: Arc::new(Mutex::new(HashMap::new())),
@@ -1732,6 +1736,7 @@ impl ClaudeWatch {
                     self.scan_rx = None;
                     self.places = std::mem::take(&mut result.places);
                     self.scanned = result;
+                    self.scanned_once = true;
                     let live = &self.scanned.live;
                     self.agents.set_hosts(
                         live.iter()
@@ -2010,6 +2015,20 @@ impl ClaudeWatch {
                     .then(|| job.id.clone())
             })
             .collect()
+    }
+
+    /// The conversations the last background registry scan found running,
+    /// or `None` before one has come back. Seconds old at most, and free to
+    /// ask, where a scan of its own reads every account's `sessions/` — for
+    /// an account inside WSL, file by file across the share (giverny#552).
+    pub fn live_session_ids(&self) -> Option<HashSet<String>> {
+        self.scanned_once.then(|| {
+            self.scanned
+                .live
+                .iter()
+                .map(|s| s.entry.session_id.clone())
+                .collect()
+        })
     }
 
     /// The running background job whose conversation `session` is — the one
@@ -3124,6 +3143,7 @@ impl ClaudeWatch {
             last_scan: Instant::now(),
             scan_rx: None,
             scanned: ScanResult::default(),
+            scanned_once: false,
             last_jobs: Instant::now(),
             last_usage: Instant::now(),
             cache_mtimes: Arc::new(Mutex::new(HashMap::new())),

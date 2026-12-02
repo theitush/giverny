@@ -23,6 +23,7 @@ mod send_line;
 mod sessions_load;
 mod settings_ui;
 mod splash;
+mod tab_start;
 mod tab_stop;
 mod taskbar;
 mod titlebar;
@@ -1499,6 +1500,9 @@ pub struct App {
     /// scrollback, until it is clicked or chosen again (giverny#474). Any
     /// other stopped tab starts as a restored one does.
     held: HashMap<TabId, walk::Preview>,
+    /// Restored tabs whose shell is being decided off the UI thread, each
+    /// showing its saved scrollback meanwhile (giverny#552).
+    starting: HashMap<TabId, tab_start::Starting>,
     /// Each tab's input count (`Session::input_seq`) when its last command
     /// finished. A finish with nothing typed since is none you ran: the rc
     /// file's own `$(dircolors)` as a shell starts, a prompt hook's helper
@@ -1995,6 +1999,198 @@ fn wsl_start_dir(distro: &str, was_in: Option<&Path>) -> Option<String> {
         .then(|| text.to_string())
 }
 
+/// What a tab's shell start needs, read off the tab and the settings on the
+/// UI thread and owned, so that deciding the rest — which asks WSL and looks
+/// at folders across its share, each a wait — can happen on another thread
+/// (giverny#552).
+#[derive(Clone)]
+struct SpawnAsk {
+    /// The tab's last directory, whatever side of the boundary it is on.
+    cwd: Option<PathBuf>,
+    profile_dir: Option<PathBuf>,
+    category: Option<String>,
+    /// The distribution a restored conversation ran in, and its directory.
+    saved_in: Option<(String, PathBuf)>,
+    /// The distribution the tab was last seen in.
+    tab_in: Option<String>,
+    cfg: config::Config,
+    paths: Paths,
+}
+
+/// A tab's shell, decided: what [`App::spawn_prepared`] starts.
+struct Prepared {
+    cwd: PathBuf,
+    shape: TabShape,
+}
+
+/// Decide a tab's shell: its directory, and the shape [`tab_shape`] gives
+/// it. Blocks on Windows — `wsl.exe` asked what the default distribution
+/// is, a folder checked across `\\wsl.localhost` — so a tab clicked open
+/// runs it off the UI thread ([`tab_start`]).
+fn prepare_spawn(ask: SpawnAsk) -> Prepared {
+    let cwd = ask
+        .cwd
+        .clone()
+        .filter(|p| p.is_dir())
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let mut shape = tab_shape(
+        &ask.cfg,
+        &ask.paths,
+        ask.profile_dir,
+        ask.category,
+        ask.cwd.as_deref(),
+        ask.saved_in
+            .as_ref()
+            .map(|(distro, _)| distro.as_str())
+            .or(ask.tab_in.as_deref()),
+    );
+    if let Some((distro, cwd)) = &ask.saved_in {
+        shape.shell = Some(wsl_shell(
+            distro,
+            wsl::default_distro().as_deref(),
+            cwd.to_str(),
+        ));
+        shape.in_wsl = true;
+        shape.config_dir = None;
+    }
+    Prepared { cwd, shape }
+}
+
+/// How a tab reaches Claude Code: which shell opens, which account the
+/// tab is on, and the environment that carries both.
+///
+/// On Windows this is where the WSL boundary is crossed. A tab that opens
+/// in a distribution runs a Claude Code that can only see the account
+/// *inside* it, so the account is named in unix terms for the session and
+/// in Windows terms for everything Giverny stores; and a Windows
+/// environment does not reach a process in a distribution at all unless
+/// `%WSLENV%` lists it, which is how the tab identity the hooks report
+/// gets there.
+///
+/// `in_distro` opens the tab in that distribution whatever else says
+/// otherwise: a restored conversation's, which ran there. An account the
+/// category names outside it is then not the tab's; that distribution's
+/// default is.
+fn tab_shape(
+    cfg: &config::Config,
+    paths: &Paths,
+    profile_dir: Option<PathBuf>,
+    category: Option<String>,
+    was_in: Option<&Path>,
+    in_distro: Option<&str>,
+) -> TabShape {
+    let mut env = claude_env(&cfg.claude);
+    // Where a manager in this tab writes its management-panel feed
+    // (`docs/management-panel.md`) — the directory this app reads.
+    env.push((
+        giverny_claude::feed::DIR_ENV.into(),
+        giverny_claude::feed::feed_dir().display().to_string(),
+    ));
+    // The rail category the tab sits in as its shell starts: a session
+    // born there is named after it (giverny#434). Not a path, so it
+    // crosses into a distribution as it is.
+    if let Some(name) = category.filter(|n| !n.trim().is_empty()) {
+        env.push((giverny_claude::names::CATEGORY_ENV.into(), name));
+    }
+    let shell = pty::windows_shell(cfg.behavior.windows_shell.as_str());
+
+    // The account the category names wins over the shell preference: an
+    // account inside a distribution is only reachable from that
+    // distribution, so that is where the tab opens.
+    let profile_dir = match in_distro {
+        Some(want) => profile_dir.filter(|d| wsl::split_unc(d).is_some_and(|(d, _)| d == want)),
+        None => profile_dir,
+    };
+    let distro = in_distro
+        .map(str::to_string)
+        .or_else(|| {
+            profile_dir
+                .as_deref()
+                .and_then(wsl::split_unc)
+                .map(|(distro, _)| distro)
+        })
+        .or_else(|| {
+            pty::opens_wsl(cfg.behavior.windows_shell.as_str())
+                .then(wsl::default_distro)
+                .flatten()
+        });
+    let Some(distro) = distro else {
+        // A default account is named by not naming it — the same rule the
+        // distribution branch below follows, and for the same reason.
+        // `GIVERNY_PROFILE_DIR` carries the attribution instead, so a hook
+        // still says which account its session ran under.
+        let (config_dir, profile_dir) = match &profile_dir {
+            Some(dir) if !giverny_claude::profiles::must_be_named(dir) => (None, profile_dir),
+            _ => (profile_dir.clone(), profile_dir),
+        };
+        if let Some(dir) = &profile_dir {
+            env.push(("GIVERNY_PROFILE_DIR".into(), dir.display().to_string()));
+        }
+        if cfg.codex.enabled && !cfg.codex.home.is_empty() {
+            env.push((
+                "CODEX_HOME".into(),
+                giverny_codex::Target::native(&cfg.codex.executable, &cfg.codex.home)
+                    .home
+                    .display()
+                    .to_string(),
+            ));
+        }
+        return TabShape {
+            shell,
+            config_dir,
+            env,
+            in_wsl: false,
+        };
+    };
+
+    // Everything below names the account itself, because none of the
+    // values a session inside a distribution needs are the ones
+    // `SpawnCfg` would derive: the path has to be the unix one, and for
+    // the distribution's own default account the right value is no value.
+    let account = profile_dir.or_else(|| wsl::account_dir(&distro));
+    if let Some((dir, (_, unix))) = account
+        .as_deref()
+        .and_then(|d| wsl::split_unc(d).map(|split| (d, split)))
+    {
+        // Naming the account Claude Code would have picked anyway is not
+        // the harmless no-op it looks like: `CLAUDE_CONFIG_DIR` also
+        // moves where Claude Code keeps its identity — inside the
+        // directory instead of beside it — so a session handed the path
+        // of its own default account comes up logged out. Say nothing,
+        // and it finds that account by itself.
+        if giverny_claude::profiles::must_be_named(dir) {
+            env.push(("CLAUDE_CONFIG_DIR".into(), unix));
+        }
+    }
+    if let Some(account) = &account {
+        // Which account the tab is on, in the terms Giverny stores
+        // accounts in. A hook fired inside the distribution carries it
+        // back out, which is the only way a session that was never told a
+        // config dir can be attributed to an account at all.
+        env.push(("GIVERNY_PROFILE_DIR".into(), account.display().to_string()));
+    }
+    // Where the Linux `giverny manage clear-done` reaches this app: its
+    // own spool, which this app polls (giverny#546). A Linux Giverny's
+    // socket and spool are another app's.
+    env.push((
+        giverny_claude::hooks::SPOOL_ENV.into(),
+        paths.hook_spool().display().to_string(),
+    ));
+    let crossing = wslenv_for(std::env::var("WSLENV").ok(), &env);
+    env.push(("WSLENV".into(), crossing));
+    TabShape {
+        shell: Some(wsl_shell(
+            &distro,
+            wsl::default_distro().as_deref(),
+            wsl_start_dir(&distro, was_in).as_deref(),
+        )),
+        config_dir: None,
+        env,
+        in_wsl: true,
+    }
+}
+
 /// What restoring one conversation would do, or why it would not.
 ///
 /// The app follows it and `giverny doctor` prints it, so what doctor says is
@@ -2025,11 +2221,26 @@ fn resume_plan(
     preferred: Option<&Path>,
     all_dirs: &[PathBuf],
 ) -> ResumePlan {
+    resume_plan_with(sid, tab_cwd, preferred, all_dirs, || {
+        giverny_claude::registry::session_is_live(all_dirs.to_vec(), sid)
+    })
+}
+
+/// [`resume_plan`], told by `is_live` whether something already runs the
+/// conversation: a fresh scan of every account's sessions, or what the last
+/// background scan found ([`tab_start`]). Asked only of a well-formed id.
+fn resume_plan_with(
+    sid: &str,
+    tab_cwd: Option<&Path>,
+    preferred: Option<&Path>,
+    all_dirs: &[PathBuf],
+    is_live: impl FnOnce() -> bool,
+) -> ResumePlan {
     use giverny_claude::registry;
     if sid.len() != 36 || !sid.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
         return ResumePlan::Malformed;
     }
-    if registry::session_is_live(all_dirs.to_vec(), sid) {
+    if is_live() {
         return ResumePlan::LiveElsewhere;
     }
     // The account the tab was on first, then the others: a transcript found
@@ -2445,6 +2656,7 @@ impl App {
             fg_since: HashMap::new(),
             stop_confirm: None,
             held: HashMap::new(),
+            starting: HashMap::new(),
             finish_input: HashMap::new(),
             repo_cache: HashMap::new(),
             repo_rx: None,
@@ -3299,48 +3511,53 @@ impl App {
     }
 
     fn spawn_session(&mut self, ctx: &egui::Context, id: TabId, preseed: Option<String>) {
-        let Some(tab) = self.ws.tab(id) else { return };
-        let cwd = tab
-            .cwd
-            .clone()
-            .filter(|p| p.is_dir())
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(|| PathBuf::from("/"));
-        let category = self.ws.tab(id).and_then(|t| self.ws.category(t.category));
-        let profile_dir = category.and_then(|c| c.profile_dir.clone());
-        // The category's name, the surname a session born in this tab takes
-        // (giverny#434).
-        let category = category.map(|c| c.name.clone());
-        let was_in = self.ws.tab(id).and_then(|t| t.cwd.clone());
-        let saved = self.ws.tab(id).and_then(|t| t.agent_session.as_ref());
+        let Some(ask) = self.spawn_ask(id) else {
+            return;
+        };
+        let prepared = prepare_spawn(ask);
+        self.spawn_prepared(ctx, id, preseed.as_deref(), prepared);
+    }
+
+    /// What tab `id`'s shell start needs from the tab and the settings,
+    /// owned, so the deciding can happen off this thread ([`prepare_spawn`]).
+    fn spawn_ask(&self, id: TabId) -> Option<SpawnAsk> {
+        let tab = self.ws.tab(id)?;
+        let category = self.ws.category(tab.category);
         // A conversation restored into the distribution it ran in opens a
         // tab shaped for that distribution: its account, its feed dir and
         // its tab identity all cross by the one `%WSLENV%` (giverny#546; a
         // second one here, listing only the tab identity, won over the
         // first and left the rest behind).
-        let saved_in = saved.and_then(|s| Some((s.wsl_distro.clone()?, s.cwd.clone())));
-        // A tab last seen inside a distribution — or brought over from a
-        // Linux Giverny there (giverny#549) — opens in it again: its folder
-        // and the conversation it resumes are that distribution's.
-        let tab_in = self.ws.tab(id).and_then(|t| t.wsl_distro.clone());
-        let mut shape = self.tab_shape(
-            profile_dir,
-            category,
-            was_in.as_deref(),
-            saved_in
-                .as_ref()
-                .map(|(distro, _)| distro.as_str())
-                .or(tab_in.as_deref()),
-        );
-        if let Some((distro, cwd)) = &saved_in {
-            shape.shell = Some(wsl_shell(
-                distro,
-                wsl::default_distro().as_deref(),
-                cwd.to_str(),
-            ));
-            shape.in_wsl = true;
-            shape.config_dir = None;
-        }
+        let saved_in = tab
+            .agent_session
+            .as_ref()
+            .and_then(|s| Some((s.wsl_distro.clone()?, s.cwd.clone())));
+        Some(SpawnAsk {
+            cwd: tab.cwd.clone(),
+            profile_dir: category.and_then(|c| c.profile_dir.clone()),
+            // The category's name, the surname a session born in this tab
+            // takes (giverny#434).
+            category: category.map(|c| c.name.clone()),
+            saved_in,
+            // A tab last seen inside a distribution — or brought over from a
+            // Linux Giverny there (giverny#549) — opens in it again: its
+            // folder and the conversation it resumes are that
+            // distribution's.
+            tab_in: tab.wsl_distro.clone(),
+            cfg: self.cfg.clone(),
+            paths: self.paths.clone(),
+        })
+    }
+
+    /// Start tab `id`'s shell as [`prepare_spawn`] decided it.
+    fn spawn_prepared(
+        &mut self,
+        ctx: &egui::Context,
+        id: TabId,
+        preseed: Option<&str>,
+        prepared: Prepared,
+    ) {
+        let Prepared { cwd, mut shape } = prepared;
         let in_wsl = shape.in_wsl;
         // A WSL shell is a world of its own — its paths, its home — and is
         // left with the history it has.
@@ -3371,12 +3588,7 @@ impl App {
                 cell_height: 18,
             },
         };
-        match TermSession::spawn(
-            &cfg,
-            ctx.clone(),
-            self.shared.theme.clone(),
-            preseed.as_deref(),
-        ) {
+        match TermSession::spawn(&cfg, ctx.clone(), self.shared.theme.clone(), preseed) {
             Ok(session) => {
                 // Revisions start over for a replacement shell in this tab.
                 self.snapshots.remove(&id);
@@ -4408,10 +4620,6 @@ impl App {
         self.codex.refresh(false, ctx);
     }
 
-    fn claude_env(&self) -> Vec<(String, String)> {
-        claude_env(&self.cfg.claude)
-    }
-
     /// Notice window and rail resizes so they persist with everything else.
     ///
     /// Read back from the window rather than tracked at the drag, because the
@@ -4928,6 +5136,17 @@ impl App {
 
     /// Queue the auto-resume command for a freshly restored tab.
     fn queue_resume(&mut self, id: TabId, ctx: &egui::Context) {
+        self.queue_resume_planned(id, ctx, None);
+    }
+
+    /// [`Self::queue_resume`], with the plan for the conversation already
+    /// made off the UI thread when `planned` names it ([`tab_start`]).
+    fn queue_resume_planned(
+        &mut self,
+        id: TabId,
+        ctx: &egui::Context,
+        planned: Option<(String, ResumePlan)>,
+    ) {
         // A tab opened from BACKGROUND is not restored after a restart
         // (`drop_background_tabs`); one respawned goes back to its job the
         // way it first did, and closes the same way when the attach ends.
@@ -4957,13 +5176,108 @@ impl App {
         let Some(sid) = self.session_to_resume(id) else {
             return;
         };
-        if let Some(cmd) = self.resume_command(&sid, id) {
+        if let Some(cmd) = self.resume_command_planned(&sid, id, planned) {
             tracing::info!("tab {id:?}: resuming claude session {sid}");
             self.pending_inject.push((
                 Instant::now() + Duration::from_millis(1300),
                 id,
                 Inject::Raw(cmd),
             ));
+        }
+    }
+
+    /// Start restored tab `id` the way a first look at it does, with the
+    /// deciding on a helper thread ([`tab_start`]): the shell, then the
+    /// resume plan, each taken up by [`Self::process_starts`] as it comes.
+    fn begin_start(
+        &mut self,
+        ctx: &egui::Context,
+        id: TabId,
+        dump: Option<&str>,
+        preseed: Option<String>,
+    ) {
+        let Some(ask) = self.spawn_ask(id) else {
+            return;
+        };
+        let resume = self.resume_ask(id);
+        tracing::info!("tab {id:?}: starting off the UI thread");
+        self.starting.insert(
+            id,
+            tab_start::Starting::begin(ctx, id, dump, preseed, ask, resume),
+        );
+    }
+
+    /// What planning tab `id`'s resume needs, when it will want one: what
+    /// [`Self::queue_resume`] would hand [`resume_plan`].
+    fn resume_ask(&mut self, id: TabId) -> Option<tab_start::ResumeAsk> {
+        let tab = self.ws.tab(id)?;
+        if tab.bg_job.is_some()
+            || tab
+                .agent_session
+                .as_ref()
+                .is_some_and(|s| s.provider == giverny_core::agent::AgentKind::Codex)
+        {
+            return None;
+        }
+        let sid = self.session_to_resume(id)?;
+        // Attached to, not resumed: nothing to plan.
+        if self.claude.live_job_holding(&sid).is_some() {
+            return None;
+        }
+        let tab = self.ws.tab(id)?;
+        Some(tab_start::ResumeAsk {
+            sid,
+            tab_cwd: tab.cwd.clone(),
+            preferred: tab.claude_config_dir.clone(),
+            all_dirs: self
+                .claude
+                .profiles
+                .iter()
+                .map(|p| p.config_dir.clone())
+                .collect(),
+            live: self.claude.live_session_ids(),
+        })
+    }
+
+    /// Take up what the helper threads of starting tabs sent: start a shell
+    /// that is decided, queue a resume that is planned.
+    fn process_starts(&mut self, ctx: &egui::Context) {
+        let ids: Vec<TabId> = self.starting.keys().copied().collect();
+        for id in ids {
+            loop {
+                // Started already: the shell is in `rt`.
+                let spawned = self.rt.contains_key(&id);
+                let Some(starting) = self.starting.get_mut(&id) else {
+                    break;
+                };
+                match starting.next(spawned) {
+                    tab_start::Next::Wait => break,
+                    tab_start::Next::Spawn(prepared, preseed) => {
+                        // Closed meanwhile, or started some other way.
+                        if self.ws.tab(id).is_none() || spawned {
+                            self.starting.remove(&id);
+                            break;
+                        }
+                        self.spawn_prepared(ctx, id, preseed.as_deref(), prepared);
+                        self.queue_app_restore(id);
+                    }
+                    tab_start::Next::Resume(plan) => {
+                        self.starting.remove(&id);
+                        if self.ws.tab(id).is_some() && spawned {
+                            self.queue_resume_planned(id, ctx, plan);
+                        }
+                        break;
+                    }
+                    tab_start::Next::Lost(before_shell) => {
+                        self.starting.remove(&id);
+                        if before_shell && let Some(tab) = self.ws.tab_mut(id) {
+                            tab.exited = true;
+                            tab.auto_title = "start failed".into();
+                        }
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -5002,6 +5316,17 @@ impl App {
     /// own fresh session into a new, empty job and park on that: one more
     /// row in BACKGROUND for every restart (giverny#243).
     fn resume_command(&self, sid: &str, id: TabId) -> Option<Vec<u8>> {
+        self.resume_command_planned(sid, id, None)
+    }
+
+    /// [`Self::resume_command`], with `planned` standing in for
+    /// [`resume_plan`] when it is the plan for `sid`.
+    fn resume_command_planned(
+        &self,
+        sid: &str,
+        id: TabId,
+        planned: Option<(String, ResumePlan)>,
+    ) -> Option<Vec<u8>> {
         let tab = self.ws.tab(id)?;
         if let Some(job) = self.claude.live_job_holding(sid) {
             tracing::info!(
@@ -5017,12 +5342,16 @@ impl App {
             .iter()
             .map(|p| p.config_dir.clone())
             .collect();
-        match resume_plan(
-            sid,
-            tab.cwd.as_deref(),
-            tab.claude_config_dir.as_deref(),
-            &all_dirs,
-        ) {
+        let plan = match planned.filter(|(planned_for, _)| planned_for == sid) {
+            Some((_, plan)) => plan,
+            None => resume_plan(
+                sid,
+                tab.cwd.as_deref(),
+                tab.claude_config_dir.as_deref(),
+                &all_dirs,
+            ),
+        };
+        match plan {
             ResumePlan::Ready { command, .. } => Some(command.into_bytes()),
             ResumePlan::Malformed => {
                 tracing::warn!("tab {id:?}: malformed session id {sid:?} — not resuming");
@@ -5103,139 +5432,6 @@ impl App {
         self.ws.preview_active(target);
         self.reveal_terminal();
         self.state_dirty = true;
-    }
-
-    /// How a tab reaches Claude Code: which shell opens, which account the
-    /// tab is on, and the environment that carries both.
-    ///
-    /// On Windows this is where the WSL boundary is crossed. A tab that opens
-    /// in a distribution runs a Claude Code that can only see the account
-    /// *inside* it, so the account is named in unix terms for the session and
-    /// in Windows terms for everything Giverny stores; and a Windows
-    /// environment does not reach a process in a distribution at all unless
-    /// `%WSLENV%` lists it, which is how the tab identity the hooks report
-    /// gets there.
-    ///
-    /// `in_distro` opens the tab in that distribution whatever else says
-    /// otherwise: a restored conversation's, which ran there. An account the
-    /// category names outside it is then not the tab's; that distribution's
-    /// default is.
-    fn tab_shape(
-        &self,
-        profile_dir: Option<PathBuf>,
-        category: Option<String>,
-        was_in: Option<&Path>,
-        in_distro: Option<&str>,
-    ) -> TabShape {
-        let mut env = self.claude_env();
-        // Where a manager in this tab writes its management-panel feed
-        // (`docs/management-panel.md`) — the directory this app reads.
-        env.push((
-            giverny_claude::feed::DIR_ENV.into(),
-            giverny_claude::feed::feed_dir().display().to_string(),
-        ));
-        // The rail category the tab sits in as its shell starts: a session
-        // born there is named after it (giverny#434). Not a path, so it
-        // crosses into a distribution as it is.
-        if let Some(name) = category.filter(|n| !n.trim().is_empty()) {
-            env.push((giverny_claude::names::CATEGORY_ENV.into(), name));
-        }
-        let shell = pty::windows_shell(self.cfg.behavior.windows_shell.as_str());
-
-        // The account the category names wins over the shell preference: an
-        // account inside a distribution is only reachable from that
-        // distribution, so that is where the tab opens.
-        let profile_dir = match in_distro {
-            Some(want) => profile_dir.filter(|d| wsl::split_unc(d).is_some_and(|(d, _)| d == want)),
-            None => profile_dir,
-        };
-        let distro = in_distro
-            .map(str::to_string)
-            .or_else(|| {
-                profile_dir
-                    .as_deref()
-                    .and_then(wsl::split_unc)
-                    .map(|(distro, _)| distro)
-            })
-            .or_else(|| {
-                pty::opens_wsl(self.cfg.behavior.windows_shell.as_str())
-                    .then(wsl::default_distro)
-                    .flatten()
-            });
-        let Some(distro) = distro else {
-            // A default account is named by not naming it — the same rule the
-            // distribution branch below follows, and for the same reason.
-            // `GIVERNY_PROFILE_DIR` carries the attribution instead, so a hook
-            // still says which account its session ran under.
-            let (config_dir, profile_dir) = match &profile_dir {
-                Some(dir) if !giverny_claude::profiles::must_be_named(dir) => (None, profile_dir),
-                _ => (profile_dir.clone(), profile_dir),
-            };
-            if let Some(dir) = &profile_dir {
-                env.push(("GIVERNY_PROFILE_DIR".into(), dir.display().to_string()));
-            }
-            if self.cfg.codex.enabled && !self.cfg.codex.home.is_empty() {
-                env.push((
-                    "CODEX_HOME".into(),
-                    giverny_codex::Target::native(&self.cfg.codex.executable, &self.cfg.codex.home)
-                        .home
-                        .display()
-                        .to_string(),
-                ));
-            }
-            return TabShape {
-                shell,
-                config_dir,
-                env,
-                in_wsl: false,
-            };
-        };
-
-        // Everything below names the account itself, because none of the
-        // values a session inside a distribution needs are the ones
-        // `SpawnCfg` would derive: the path has to be the unix one, and for
-        // the distribution's own default account the right value is no value.
-        let account = profile_dir.or_else(|| wsl::account_dir(&distro));
-        if let Some((dir, (_, unix))) = account
-            .as_deref()
-            .and_then(|d| wsl::split_unc(d).map(|split| (d, split)))
-        {
-            // Naming the account Claude Code would have picked anyway is not
-            // the harmless no-op it looks like: `CLAUDE_CONFIG_DIR` also
-            // moves where Claude Code keeps its identity — inside the
-            // directory instead of beside it — so a session handed the path
-            // of its own default account comes up logged out. Say nothing,
-            // and it finds that account by itself.
-            if giverny_claude::profiles::must_be_named(dir) {
-                env.push(("CLAUDE_CONFIG_DIR".into(), unix));
-            }
-        }
-        if let Some(account) = &account {
-            // Which account the tab is on, in the terms Giverny stores
-            // accounts in. A hook fired inside the distribution carries it
-            // back out, which is the only way a session that was never told a
-            // config dir can be attributed to an account at all.
-            env.push(("GIVERNY_PROFILE_DIR".into(), account.display().to_string()));
-        }
-        // Where the Linux `giverny manage clear-done` reaches this app: its
-        // own spool, which this app polls (giverny#546). A Linux Giverny's
-        // socket and spool are another app's.
-        env.push((
-            giverny_claude::hooks::SPOOL_ENV.into(),
-            self.paths.hook_spool().display().to_string(),
-        ));
-        let crossing = wslenv_for(std::env::var("WSLENV").ok(), &env);
-        env.push(("WSLENV".into(), crossing));
-        TabShape {
-            shell: Some(wsl_shell(
-                &distro,
-                wsl::default_distro().as_deref(),
-                wsl_start_dir(&distro, was_in).as_deref(),
-            )),
-            config_dir: None,
-            env,
-            in_wsl: true,
-        }
     }
 
     /// A click on a management-panel row of tab `parent`: the worker overlay
@@ -6886,19 +7082,29 @@ impl App {
         // (giverny#365). Nor a tab stopped while on screen (giverny#474).
         let walking = self.walking();
         if !self.held.contains_key(&tab)
+            && !self.starting.contains_key(&tab)
             && walk::starts_now(
                 self.rt.contains_key(&tab),
                 self.ws.tab(tab).is_some_and(|t| t.exited),
                 walking,
             )
         {
-            let preseed = state::load_snapshot(&self.paths, tab)
+            let dump = state::load_snapshot(&self.paths, tab);
+            let preseed = dump
+                .as_ref()
                 .map(|dump| format!("{dump}\x1b[0m\x1b[2m── restored ──\x1b[0m\r\n\r\n"));
-            self.spawn_session(ctx, tab, preseed);
-            // The tab had a live Claude conversation — resume it; or a
-            // full-screen app worth starting again.
-            self.queue_resume(tab, ctx);
-            self.queue_app_restore(tab);
+            if cfg!(windows) {
+                // Deciding the shell and the resume asks WSL, across its
+                // share: elsewhere, while the tab shows what it had
+                // (giverny#552).
+                self.begin_start(ctx, tab, dump.as_deref(), preseed);
+            } else {
+                self.spawn_session(ctx, tab, preseed);
+                // The tab had a live Claude conversation — resume it; or a
+                // full-screen app worth starting again.
+                self.queue_resume(tab, ctx);
+                self.queue_app_restore(tab);
+            }
         }
 
         // What the tab shows: read first, so the pane, the header and
@@ -7204,6 +7410,16 @@ impl App {
             {
                 actions.push(Action::Select(tab));
             }
+        } else if let Some(starting) = self.starting.get(&tab) {
+            // Its shell on the way: what it had, at once (giverny#552).
+            let rect = ui.available_rect_before_wrap();
+            starting.preview.show(
+                ui,
+                rect,
+                &self.chrome,
+                self.shared.font_size,
+                walk::STARTING,
+            );
         } else if walking && focused {
             // A walk passing over a tab that has not started: its saved
             // scrollback, read-only, until Ctrl comes up (giverny#365).
@@ -7869,6 +8085,7 @@ impl eframe::App for App {
         self.periodic_refresh(&ctx);
         self.handle_dropped_files(&ctx);
         self.deliver_pasted_images();
+        self.process_starts(&ctx);
         self.process_pending(&ctx);
         self.process_attach(&ctx);
         self.process_homing(&ctx);
