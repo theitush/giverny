@@ -186,6 +186,21 @@ pub struct FeedRow {
     /// What its running `giverny manage run` commands use now, sampled by the
     /// pane from their cgroups. Never in the feed file.
     pub live: Option<crate::run_live::RunLive>,
+    /// `giverny manage start --cmd <pid>`: the command started some other
+    /// way that the row is tied to (giverny#545, [`crate::manage_cmd`]).
+    pub cmd: Option<crate::manage_cmd::RowCmd>,
+    /// Where the row's own command writes its output (`start --cmd --log`,
+    /// or the file a `giverny manage run`'s output went to): what the pane
+    /// opens a row with no worker on (giverny#545).
+    pub log: Option<PathBuf>,
+    /// Its own command runs now, with no worker needed (giverny#545): a
+    /// `giverny manage run` of its task, or its `cmd`. Set by the pane
+    /// ([`FeedRow::is_run`]); never in the feed file.
+    pub cmd_running: bool,
+    /// When its own command ended, none running now: its `cmd`'s end, else
+    /// its last `run`'s since it started. Set by the pane; never in the
+    /// feed file.
+    pub cmd_ended_ms: Option<u64>,
     /// When the worker's end its manager was told to land was
     /// ([`crate::manage_chores`], `land_nudged`).
     pub land_nudged_ms: Option<u64>,
@@ -217,6 +232,8 @@ pub struct RowUsage {
     pub oom_open: bool,
     pub last_cmd: Option<String>,
     pub last_exit: Option<i64>,
+    /// When the last run ended (`last_at`).
+    pub last_at_ms: Option<u64>,
     pub last_peak_mb: Option<u64>,
     /// The last run's cap: its RAM, when it was held to one (a `cap_cpu`
     /// from before giverny#387 is ignored: a lease holds no cores).
@@ -254,6 +271,7 @@ fn parse_usage(v: &Value) -> Option<RowUsage> {
         oom_open: oom_open(u),
         last_cmd: str_field(u, "last_cmd"),
         last_exit: i64_field(u, "last_exit"),
+        last_at_ms: millis_field(u, "last_at"),
         last_peak_mb: u64_field(u, "last_peak_mb"),
         cap_ram_mb: u64_field(u, "cap_ram_mb"),
         capped: u.get("capped").and_then(Value::as_bool) == Some(true),
@@ -362,9 +380,20 @@ impl FeedRow {
 
     /// A row that runs `giverny manage run` commands of its own: it holds a
     /// lease, has measured runs, or has one running. A manager's build row
-    /// (`integ-build`) is one, with no worker behind it.
+    /// (`integ-build`) is one, with no worker behind it; so is a row tied
+    /// to a command by `start --cmd` (giverny#545).
     pub fn is_run(&self) -> bool {
-        self.lease.is_some() || self.usage.is_some() || self.live.is_some()
+        self.lease.is_some()
+            || self.usage.is_some()
+            || self.live.is_some()
+            || self.cmd.is_some()
+            || self.cmd_running
+    }
+
+    /// Its own command runs now (giverny#545): measured by the pane
+    /// (`live`), or found running ([`FeedRow::cmd_running`]).
+    pub fn own_command_runs(&self) -> bool {
+        self.live.is_some() || self.cmd_running
     }
 }
 
@@ -536,6 +565,10 @@ fn parse_row(v: &Value) -> Option<FeedRow> {
         lease: parse_lease(v),
         usage: parse_usage(v),
         live: None,
+        cmd: crate::manage_cmd::of_row(v),
+        log: str_field(v, "log").map(PathBuf::from),
+        cmd_running: false,
+        cmd_ended_ms: None,
         land_nudged_ms: millis_field(v, "land_nudged"),
         start_nudged_ms: millis_field(v, "start_nudged"),
         worker_nudged_ms: millis_field(v, "worker_nudged"),

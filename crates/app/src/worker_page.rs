@@ -135,6 +135,158 @@ pub enum Content {
     /// worker's prompt.
     Rows(Vec<Row>),
     Transcript(Box<TranscriptView>),
+    /// The tail of a row's own command's output (giverny#545).
+    Log(Box<LogView>),
+}
+
+/// How much of a log's end the page reads.
+const LOG_TAIL_BYTES: u64 = 64 * 1024;
+/// How many of its last lines the page shows.
+const LOG_TAIL_LINES: usize = 400;
+
+/// A row's own command's output (giverny#545), as the page shows it: its
+/// last lines, re-read as the file grows while the command runs.
+pub struct LogView {
+    pub path: PathBuf,
+    /// The command still runs: the file is followed.
+    pub live: bool,
+    lines: Vec<String>,
+    /// Why the file could not be read, when it could not.
+    error: Option<String>,
+    /// The file's length and last write when it was last read.
+    seen: Option<(u64, std::time::SystemTime)>,
+    polled: Instant,
+}
+
+impl LogView {
+    fn new(path: PathBuf, live: bool) -> Self {
+        let mut v = LogView {
+            path,
+            live,
+            lines: Vec::new(),
+            error: None,
+            seen: None,
+            polled: Instant::now(),
+        };
+        v.poll();
+        v
+    }
+
+    /// Read the file's end again if it changed. True when the lines did.
+    fn poll(&mut self) -> bool {
+        use std::io::{Read, Seek, SeekFrom};
+        self.polled = Instant::now();
+        let read = (|| -> std::io::Result<Option<Vec<String>>> {
+            let mut f = std::fs::File::open(&self.path)?;
+            let meta = f.metadata()?;
+            let mark = (meta.len(), meta.modified()?);
+            if self.seen == Some(mark) {
+                return Ok(None);
+            }
+            self.seen = Some(mark);
+            let from = meta.len().saturating_sub(LOG_TAIL_BYTES);
+            f.seek(SeekFrom::Start(from))?;
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf)?;
+            Ok(Some(log_lines(&buf, from > 0)))
+        })();
+        match read {
+            Ok(None) => false,
+            Ok(Some(lines)) => {
+                self.error = None;
+                let changed = lines != self.lines;
+                self.lines = lines;
+                changed
+            }
+            Err(err) => {
+                let msg = format!("Could not read {}: {err}", self.path.display());
+                let changed = self.error.as_deref() != Some(msg.as_str());
+                self.error = Some(msg);
+                changed
+            }
+        }
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        let head = if self.live {
+            format!("output of its command, followed: {}", self.path.display())
+        } else {
+            format!(
+                "output of its command, which has ended: {}",
+                self.path.display()
+            )
+        };
+        let mut rows = vec![Row::one(Tone::Dim, format!("  {head}"))];
+        if let Some(err) = &self.error {
+            let mut row = Row::one(Tone::Error, format!("  {err}"));
+            row.starts = true;
+            rows.push(row);
+        } else if self.lines.is_empty() {
+            rows.push(Row::one(Tone::Dim, "  (no output yet)"));
+        }
+        rows.extend(
+            self.lines
+                .iter()
+                .map(|l| Row::one(Tone::Plain, format!("  {l}"))),
+        );
+        rows
+    }
+}
+
+/// A log's bytes as lines to show: the last [`LOG_TAIL_LINES`], each as a
+/// terminal would leave it after a `\r` (a progress bar's last state), with
+/// escape sequences and other control characters gone. `cut`: the bytes
+/// start mid-file, so their first line is partial and dropped.
+fn log_lines(buf: &[u8], cut: bool) -> Vec<String> {
+    let text = String::from_utf8_lossy(buf);
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .skip(usize::from(cut))
+        .map(|l| {
+            let l = l.trim_end_matches('\r');
+            let l = l.rsplit('\r').next().unwrap_or(l);
+            strip_escapes(l)
+        })
+        .collect();
+    if lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    let skip = lines.len().saturating_sub(LOG_TAIL_LINES);
+    lines.drain(..skip);
+    lines
+}
+
+/// `s` without ANSI escape sequences (CSI `ESC [ … final`, OSC `ESC ] … BEL`
+/// or `ESC \\`, and two-byte ones) or other control characters; a tab is
+/// kept as spaces.
+fn strip_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\x1b' => match it.next() {
+                Some('[') => {
+                    for c in it.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    while let Some(c) = it.next() {
+                        if c == '\x07' || (c == '\x1b' && it.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\t' => out.push_str("    "),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// A worker's transcript as the page shows it.
@@ -182,6 +334,12 @@ impl WorkerPage {
         };
         view.poll();
         Self::with(tab, title, Content::Transcript(Box::new(view)))
+    }
+
+    /// The tail of a row's own command's output (giverny#545), opened at
+    /// its end and followed while `live`.
+    pub fn log(tab: TabId, title: String, path: PathBuf, live: bool) -> Self {
+        Self::with(tab, title, Content::Log(Box::new(LogView::new(path, live))))
     }
 
     /// Rows in the transcript's look: a brief as the prompt it will be.
@@ -295,6 +453,7 @@ impl WorkerPage {
                 .collect(),
             Content::Rows(rows) => rows.clone(),
             Content::Transcript(v) => v.lines_for_view(),
+            Content::Log(v) => v.rows(),
         }
     }
 
@@ -342,10 +501,12 @@ impl WorkerPage {
     /// Take in what the transcript has grown by. True for a page that shows
     /// one, to look again later.
     fn follow(&mut self) -> bool {
-        let Content::Transcript(v) = &mut self.content else {
-            return false;
+        let changed = match &mut self.content {
+            Content::Transcript(v) => v.polled.elapsed() >= POLL && v.poll(),
+            Content::Log(v) if v.live => v.polled.elapsed() >= POLL && v.poll(),
+            _ => return false,
         };
-        if v.polled.elapsed() >= POLL && v.poll() {
+        if changed {
             self.generation += 1;
         }
         true
@@ -796,6 +957,16 @@ impl TranscriptView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_log_shows_its_last_lines_as_a_terminal_leaves_them() {
+        let buf = b"partial\nfirst\n\x1b[32mgreen\x1b[0m\n10%\r50%\r100%\n\tdone\n";
+        assert_eq!(
+            log_lines(buf, true),
+            vec!["first", "green", "100%", "    done"]
+        );
+        assert_eq!(log_lines(b"one\ntwo", false), vec!["one", "two"]);
+    }
 
     fn input() -> Input {
         Input {

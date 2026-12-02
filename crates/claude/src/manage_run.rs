@@ -432,6 +432,14 @@ pub fn run(
         stop: Some(&CAUGHT),
         stop_grace: STOP_GRACE,
     };
+    // Where the command's output goes, when a file: the row's page shows
+    // its tail, so a manager's own command needs no worker to follow it
+    // (giverny#545). The command inherits this output.
+    if let Some(log) = crate::manage_cmd::stdout_file() {
+        manage::edit_row(dir, session, task, |row| {
+            row.insert("log".into(), json!(log.to_string_lossy()));
+        });
+    }
     run_with(dir, ledger, session, task, flags, cap, opts)
 }
 
