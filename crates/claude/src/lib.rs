@@ -30,6 +30,7 @@ pub mod manage_run;
 pub mod manage_trigger;
 pub mod managers;
 pub mod names;
+pub mod owner;
 pub mod plugin;
 pub mod plugin_hook;
 pub mod profiles;

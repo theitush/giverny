@@ -2970,6 +2970,32 @@ fn hooks_banner(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
         return;
     }
     let c = app.chrome;
+    // Another Giverny took the hooks, or holds them still (giverny#547):
+    // said here, beside the relay's own trouble, and taken back only on a
+    // click.
+    if let Some(elsewhere) = app.claude.hooks_elsewhere() {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(&elsewhere.text)
+                    .font(FontId::monospace(10.0))
+                    .color(c.poppy),
+            )
+            .on_hover_text(&elsewhere.hover);
+        });
+        // Its own line: beside the words it ran past the rail's edge.
+        ui.horizontal(|ui| {
+            ui.add_space(18.0);
+            if ui
+                .small_button("take back")
+                .on_hover_text(&elsewhere.hover)
+                .clicked()
+            {
+                actions.push(Action::TakeHooksBack);
+            }
+        });
+    }
     if app.claude.hooks_installed && !app.claude.relay_listening() {
         // Another live Giverny is the usual reason, and the one worth naming:
         // every hook goes to its window, and this one shows nothing.
