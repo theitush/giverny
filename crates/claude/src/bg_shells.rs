@@ -951,17 +951,73 @@ impl Holders for System {
         holders_proc(session, shells).map(|h| h.pids)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    /// The Windows app's shells run in WSL: who holds their files is what
+    /// its Linux Giverny there last sent ([`wsl_holders`], giverny#546).
+    #[cfg(windows)]
+    fn holders(&self, session: &str, shells: &[Shell]) -> Option<Vec<Pids>> {
+        wsl_holders(session, shells)
+    }
+
+    #[cfg(not(any(target_os = "linux", windows)))]
     fn holders(&self, _session: &str, _shells: &[Shell]) -> Option<Vec<Pids>> {
         None
     }
 
+    #[cfg(not(windows))]
     fn alive(&self, pid: u32, start: u64) -> bool {
         std::fs::read_to_string(format!("/proc/{pid}/stat"))
             .ok()
             .and_then(|s| crate::registry::stat_start_ticks(&s))
             == Some(start)
     }
+
+    /// In WSL's last sweep, as that process ([`crate::wsl::pid_alive_anywhere`]);
+    /// before one, still running: a shell found ended stays ended.
+    #[cfg(windows)]
+    fn alive(&self, pid: u32, start: u64) -> bool {
+        crate::wsl::pid_alive_anywhere(pid, Some(start)).unwrap_or(true)
+    }
+}
+
+/// How long a shell the WSL readings do not show holding its file is given
+/// before it is taken to have ended: a reading a second, so a few that came
+/// after it started.
+#[cfg(windows)]
+const WSL_FIRST_LOOK: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// When each shell was first asked about ([`wsl_holders`]), by id.
+#[cfg(windows)]
+static WSL_ASKED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// [`Holders::holders`] from WSL's newest reading
+/// ([`crate::use_reading::Reading::held`]). `None` (decide nothing yet)
+/// with no fresh reading, or while a shell it does not show was first asked
+/// about under [`WSL_FIRST_LOOK`] ago: the reading may predate it, and a
+/// shell found ended stays ended.
+#[cfg(windows)]
+fn wsl_holders(session: &str, shells: &[Shell]) -> Option<Vec<Pids>> {
+    let (r, at) = crate::use_reading::wsl_stream::latest()?;
+    if at.elapsed() > std::time::Duration::from_secs(5) {
+        return None;
+    }
+    let now = std::time::Instant::now();
+    let mut asked = WSL_ASKED.lock().ok()?;
+    asked.retain(|_, t| now.duration_since(*t) < std::time::Duration::from_secs(3600));
+    let mut out = Vec::with_capacity(shells.len());
+    let mut young = false;
+    for sh in shells {
+        let first = *asked.entry(sh.id.clone()).or_insert(now);
+        let pids = r
+            .held
+            .get(&format!("{session}/{}", sh.id))
+            .cloned()
+            .unwrap_or_default();
+        young |= pids.is_empty() && now.duration_since(first) < WSL_FIRST_LOOK;
+        out.push(pids);
+    }
+    (!young).then_some(out)
 }
 
 /// What the pane knows of one shell.

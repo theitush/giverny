@@ -581,6 +581,13 @@ fn row_data(
                     app.use_now
                         .as_ref()
                         .is_some_and(|r| r.commands.contains(&shell))
+                })
+            // A tab in WSL, read there by tab id (giverny#546).
+            || app
+                .use_now
+                .as_ref()
+                .is_some_and(|r| {
+                    !r.command_tabs.is_empty() && r.command_tabs.contains(&crate::tab_env_id(t.id))
                 }),
         running: app.fg_running.get(&t.id) == Some(&true) || app.osc_running.contains(&t.id),
         unseen: app.unseen_done.contains_key(&t.id)
@@ -595,8 +602,20 @@ fn row_data(
             .rt
             .get(&t.id)
             .filter(|_| app.cfg.rail.tab_figures)
-            .and_then(|rt| rt.session.as_ref()?.child_pid)
-            .and_then(|shell| app.use_now.as_ref()?.tabs.get(&shell).copied()),
+            .and_then(|rt| {
+                let r = app.use_now.as_ref()?;
+                rt.session
+                    .as_ref()?
+                    .child_pid
+                    .and_then(|shell| r.tabs.get(&shell))
+                    // A tab in WSL, read there by tab id (giverny#546).
+                    .or_else(|| {
+                        (!r.by_tab.is_empty())
+                            .then(|| r.by_tab.get(&crate::tab_env_id(t.id)))
+                            .flatten()
+                    })
+                    .copied()
+            }),
         panes: 1,
         elsewhere: app.shown_elsewhere(t.id),
     }

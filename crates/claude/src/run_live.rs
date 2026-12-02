@@ -126,7 +126,7 @@ pub fn register_bound(
 /// Remove `.live` files whose `run` process is gone.
 fn sweep(dir: &Path) {
     for (path, l) in read_dir(dir) {
-        if !alive(l.pid) {
+        if !live(&l) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -176,6 +176,19 @@ fn read_dir(dir: &Path) -> Vec<(PathBuf, LiveFile)> {
         .collect()
 }
 
+/// Whether `l`'s `run` is still going. On Windows a record whose stats file
+/// is a unix path was written by a Linux Giverny in WSL, so its pid is
+/// WSL's: it is looked for there, in the last sweep of the distributions
+/// ([`crate::wsl::pid_alive_anywhere`]; before the first, it is taken to
+/// run, as every record was). Elsewhere, [`alive`] (giverny#546).
+fn live(l: &LiveFile) -> bool {
+    #[cfg(windows)]
+    if l.stats.to_str().is_some_and(|s| s.starts_with('/')) {
+        return crate::wsl::pid_alive_anywhere(l.pid, None).unwrap_or(true);
+    }
+    alive(l.pid)
+}
+
 /// The process is there (Linux: `/proc/<pid>`; other Unix: `kill(pid,
 /// 0)`, which only asks; elsewhere assumed).
 pub(crate) fn alive(pid: u32) -> bool {
@@ -202,7 +215,7 @@ pub(crate) fn alive(pid: u32) -> bool {
 pub fn running_leases(runs_dir: &Path) -> HashSet<String> {
     read_dir(runs_dir)
         .into_iter()
-        .filter(|(_, l)| alive(l.pid))
+        .filter(|(_, l)| live(l))
         .map(|(_, l)| crate::resources::lease_id(&l.session, &l.task))
         .collect()
 }
@@ -212,7 +225,7 @@ pub fn running_leases(runs_dir: &Path) -> HashSet<String> {
 /// nothing (giverny#456).
 pub fn running_bounds(runs_dir: &Path) -> HashMap<String, Option<u64>> {
     let mut out: HashMap<String, Option<u64>> = HashMap::new();
-    for (_, l) in read_dir(runs_dir).into_iter().filter(|(_, l)| alive(l.pid)) {
+    for (_, l) in read_dir(runs_dir).into_iter().filter(|(_, l)| live(l)) {
         let id = crate::resources::lease_id(&l.session, &l.task);
         let b = out.entry(id).or_insert(Some(0));
         *b = match (*b, l.bound_mb) {
@@ -278,7 +291,7 @@ pub fn task_runs(runs_dir: &Path, session: &str, task: &str) -> Vec<LiveRun> {
 pub fn session_runs(runs_dir: &Path, session: &str) -> Vec<(String, LiveRun)> {
     let mut out: Vec<(String, LiveRun)> = read_dir(runs_dir)
         .into_iter()
-        .filter(|(_, l)| l.session == session && alive(l.pid))
+        .filter(|(_, l)| l.session == session && live(l))
         .map(|(_, l)| {
             let r = LiveRun {
                 pid: l.pid,
@@ -324,7 +337,7 @@ pub fn running(runs_dir: &Path) -> Vec<(String, String, PathBuf)> {
 pub fn running_since(runs_dir: &Path) -> Vec<(String, String, PathBuf, Option<u64>)> {
     read_dir(runs_dir)
         .into_iter()
-        .filter(|(_, l)| alive(l.pid))
+        .filter(|(_, l)| live(l))
         .filter_map(|(_, l)| {
             let cg = std::fs::read_to_string(&l.stats)
                 .ok()
@@ -339,7 +352,7 @@ pub fn running_since(runs_dir: &Path) -> Vec<(String, String, PathBuf, Option<u6
 pub fn running_plain(runs_dir: &Path) -> Vec<(String, String, u32)> {
     read_dir(runs_dir)
         .into_iter()
-        .filter(|(_, l)| alive(l.pid))
+        .filter(|(_, l)| live(l))
         .filter(|(_, l)| {
             std::fs::read_to_string(&l.stats)
                 .ok()

@@ -88,10 +88,28 @@ pub fn record(pid: u32, started: &str) -> Result<Value, String> {
 
 /// Is `pid` running, and (when `ticks` is known and `/proc` says) the very
 /// process that started at `ticks`.
+///
+/// The Windows app has no `/proc`: a row's command there was tied by a
+/// Linux Giverny in WSL, so its pid and start are WSL's, and are looked for
+/// in the last sweep of the distributions ([`crate::wsl::pid_alive_anywhere`],
+/// giverny#546). Before the first sweep it is taken to run: a row read
+/// ended would have its manager told to land it.
 pub fn alive(pid: u32, ticks: Option<u64>) -> bool {
     if pid <= 1 {
         return false;
     }
+    #[cfg(windows)]
+    {
+        crate::wsl::pid_alive_anywhere(pid, ticks).unwrap_or(true)
+    }
+    #[cfg(not(windows))]
+    {
+        unix_alive(pid, ticks)
+    }
+}
+
+#[cfg(not(windows))]
+fn unix_alive(pid: u32, ticks: Option<u64>) -> bool {
     if Path::new("/proc/self/stat").exists() {
         return match (start_ticks(pid), ticks) {
             (None, _) => false,
@@ -108,7 +126,7 @@ fn signal_zero(pid: u32) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn signal_zero(_: u32) -> bool {
     false
 }

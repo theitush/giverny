@@ -195,6 +195,17 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
+/// Whether the daemon's worker `pid` runs. An account inside WSL, seen from
+/// the Windows app, has WSL's pids: they are looked for in the last sweep
+/// of its distribution ([`crate::wsl::pid_alive_in`], giverny#546), and
+/// before one, as the session registry does, taken not to.
+fn worker_alive(config_dir: &Path, pid: u32) -> bool {
+    if crate::wsl::is_wsl_path(config_dir) {
+        return pid != 0 && crate::wsl::pid_alive_in(config_dir, pid, None).unwrap_or(false);
+    }
+    pid_alive(pid)
+}
+
 /// The jobs the daemon is currently running a worker for, with a live
 /// process, each with the conversation it was resumed from.
 fn live_workers(config_dir: &Path) -> HashMap<String, Option<String>> {
@@ -208,7 +219,7 @@ fn live_workers(config_dir: &Path) -> HashMap<String, Option<String>> {
     roster
         .workers
         .into_iter()
-        .filter(|(_, w)| pid_alive(w.pid))
+        .filter(|(_, w)| worker_alive(config_dir, w.pid))
         .map(|(id, w)| {
             let from = w.forked_from();
             (id, from)
