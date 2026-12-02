@@ -413,16 +413,29 @@ fn account_dir() -> Option<String> {
         .or_else(|| crate::lineage::giverny_var("GIVERNY_PROFILE_DIR"))
 }
 
+/// The spool a Windows Giverny names for its WSL tabs, as a path inside the
+/// distribution (`%WSLENV%` translates it): what a Linux `giverny manage`
+/// there appends to, since this side's socket and spool belong to a Linux
+/// Giverny, not to the app showing the tab (giverny#546).
+pub const SPOOL_ENV: &str = "GIVERNY_HOOK_SPOOL";
+
+/// [`SPOOL_ENV`] when this process may take it from Giverny (set, not blank,
+/// not inside a background job: [`crate::lineage::giverny_var`]).
+pub fn spool_from_env() -> Option<PathBuf> {
+    crate::lineage::giverny_var(SPOOL_ENV).map(PathBuf::from)
+}
+
 /// Send one message to the app: unix socket when available, else append to
 /// the spool file. A running app polls the spool; a closed one drains it at
-/// next launch, so session-id captures are never lost.
+/// next launch, so session-id captures are never lost. A spool the tab
+/// named ([`SPOOL_ENV`]) is that app's own, and takes it straight.
 fn deliver(msg: &RelayMsg, spool: &Path) {
     let Ok(line) = serde_json::to_string(msg) else {
         return;
     };
 
     #[cfg(unix)]
-    {
+    if spool_from_env().is_none() {
         use std::os::unix::net::UnixStream;
         if let Ok(mut stream) = UnixStream::connect(socket_path()) {
             let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));

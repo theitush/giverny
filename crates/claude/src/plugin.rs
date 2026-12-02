@@ -132,9 +132,10 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// A `bin/` launcher: runs `<the binary that wrote it> <sub>`.
+/// A `bin/` launcher: runs `<the binary that wrote it> <sub>`. `exes` are
+/// shell words ([`exe_candidates`]), tried in order.
 fn wrapper(exes: &[String], sub: &str) -> String {
-    let list: Vec<String> = exes.iter().map(|e| sh_quote(e)).collect();
+    let list = exes;
     format!(
         "#!/bin/sh\n\
          # Written by Giverny {VERSION}; rewritten each time it starts with the\n\
@@ -300,38 +301,125 @@ pub fn files(exes: &[String], skill: bool, view_dir: &Path) -> Vec<(&'static str
     out
 }
 
-/// Whether this build installs the plugin at all. Its launchers
+/// Whether this build's own, native accounts get the plugin. Its launchers
 /// (`bin/giverny-manage`, `bin/giverny-eta`, `bin/giverny-hook`) are
 /// `#!/bin/sh` scripts, which native-Windows Claude Code cannot run; there
-/// the plugin is neither written nor named in any account, and what an older
-/// build wrote is taken back as the switch's off does.
-pub const SUPPORTED: bool = cfg!(unix);
+/// the plugin is named only in WSL accounts ([`offered_for`]), and what an
+/// older build wrote into a native one is taken back as the switch's off does.
+pub const NATIVE: bool = cfg!(unix);
+
+/// Does one account get the plugin? On Windows a WSL account's answer
+/// comes from its distribution, which is asked off the UI thread and may
+/// not have answered yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    Yes,
+    No,
+    /// Not known yet: nothing about this account is changed until it is.
+    Undecided,
+}
+
+/// Does the account whose settings are at `settings_path` get the plugin?
+/// Every account on Unix. On Windows only an account inside a WSL
+/// distribution that has a Linux Giverny of its own
+/// ([`crate::wsl::linux_giverny_now`]): the launchers run that one, since
+/// `giverny manage` and the hook read `/proc`, start Linux commands and
+/// take the session id Claude Code exports, none of which reach a
+/// `giverny.exe` run through interop (giverny#546). A distribution with no
+/// Linux Giverny is left without it, as a native account is. Never waits:
+/// a distribution not asked yet is [`Offer::Undecided`] while it is asked.
+/// `warm`: see [`crate::wsl::linux_giverny_now`].
+pub fn offered_for(settings_path: &Path, warm: &[PathBuf]) -> Offer {
+    if NATIVE {
+        return Offer::Yes;
+    }
+    let Some((distro, _)) = crate::wsl::split_unc(settings_path) else {
+        return Offer::No;
+    };
+    match crate::wsl::linux_giverny_now(&distro, warm) {
+        crate::wsl::Found::Yes(_) => Offer::Yes,
+        crate::wsl::Found::No => Offer::No,
+        crate::wsl::Found::Undecided => Offer::Undecided,
+    }
+}
+
+/// What following the switch does to the plugin ([`plan`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// Write the marketplace directory.
+    pub write_dir: bool,
+    /// Remove it.
+    pub remove_dir: bool,
+    /// Per account, in order: the keys on, off, or left as they are
+    /// (`None`, an account not decided yet).
+    pub keys: Vec<Option<bool>>,
+}
+
+impl Plan {
+    /// Is any account still undecided (to be looked at again when its
+    /// answer comes)?
+    pub fn waiting(&self) -> bool {
+        self.keys.iter().any(Option::is_none)
+    }
+}
+
+/// The plugin's part of following `claude.management_panel` (`enable`):
+/// `accounts` is, per account, whether it takes our hooks (the consent) and
+/// its [`Offer`]. `native` is [`NATIVE`]. An undecided account is left
+/// exactly as it is — keys and the directory they point at — so a working
+/// WSL account's settings do not flap on every start while its
+/// distribution boots (giverny#546). Off decides for every account.
+pub fn plan(native: bool, enable: bool, accounts: &[(bool, Offer)]) -> Plan {
+    let keys: Vec<Option<bool>> = accounts
+        .iter()
+        .map(|(hooked, offer)| match (enable && *hooked, offer) {
+            (false, _) => Some(false),
+            (true, Offer::Yes) => Some(true),
+            (true, Offer::No) => Some(false),
+            (true, Offer::Undecided) => None,
+        })
+        .collect();
+    let write_dir = enable && (native || keys.contains(&Some(true)));
+    let undecided = keys.iter().any(Option::is_none);
+    Plan {
+        write_dir,
+        remove_dir: !write_dir && !undecided,
+        keys,
+    }
+}
 
 /// Where the manage skill sits in the marketplace.
 pub const SKILL_PATH: &str = "plugins/giverny/skills/manage/SKILL.md";
 
-/// The binary as the wrapper should name it: this one, and on Windows also
-/// its path from inside WSL (a WSL account's Claude runs it through interop).
+/// Where a WSL account's launchers look for Giverny, as a shell word expanded
+/// inside the distribution when the launcher runs: the stable link a Linux
+/// Giverny points at itself ([`crate::hooks::link_path`] as Linux has it).
+/// The launcher's own fallback, `giverny` on `PATH`, comes after it.
+pub const LINUX_LINK_WORD: &str = r#""${XDG_CONFIG_HOME:-$HOME/.config}/giverny/bin/giverny""#;
+
+/// The binary as the wrapper should name it, as shell words: this one.
+///
+/// On Windows the marketplace serves only WSL accounts ([`offered_for`]),
+/// whose Claude must run a Linux Giverny inside its own distribution, never
+/// this `giverny.exe` through interop: the launchers name that
+/// distribution's stable link ([`LINUX_LINK_WORD`]), then fall back to
+/// `giverny` on its `PATH` (giverny#546).
 pub fn exe_candidates() -> Vec<String> {
-    let mut out = Vec::new();
+    if !NATIVE {
+        return vec![LINUX_LINK_WORD.to_string()];
+    }
     // The stable link when there is one ([`crate::hooks::link_path`]): the
     // wrapper then stays byte-identical across rebuilds and reinstalls.
     #[cfg(unix)]
     if let Some(link) = crate::hooks::link_path()
         && link.exists()
     {
-        return vec![link.display().to_string()];
+        return vec![sh_quote(&link.display().to_string())];
     }
-    if let Some(exe) = crate::hooks::running_exe() {
-        out.push(exe.display().to_string());
-        #[cfg(windows)]
-        if let Some(distro) = crate::wsl::default_distro()
-            && let Some(inside) = crate::wsl::to_wsl_path(&distro, &exe)
-        {
-            out.push(inside);
-        }
-    }
-    out
+    crate::hooks::running_exe()
+        .map(|exe| sh_quote(&exe.display().to_string()))
+        .into_iter()
+        .collect()
 }
 
 /// Write the marketplace into `dir`, touching only files whose bytes differ,
@@ -660,6 +748,80 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// An account whose distribution has not answered is left as it is:
+    /// no keys taken out, no directory removed from under them; the switch
+    /// off still decides for it (giverny#546).
+    #[test]
+    fn an_undecided_account_is_left_as_it_is() {
+        use Offer::*;
+        let p = plan(false, true, &[(true, Undecided)]);
+        assert_eq!(p.keys, vec![None]);
+        assert!(!p.write_dir && !p.remove_dir, "{p:?}");
+        assert!(p.waiting());
+
+        let p = plan(false, true, &[(true, Yes), (true, Undecided), (true, No)]);
+        assert_eq!(p.keys, vec![Some(true), None, Some(false)]);
+        assert!(p.write_dir && !p.remove_dir);
+
+        // Decided, none takes it: the directory goes.
+        let p = plan(false, true, &[(true, No), (false, Yes)]);
+        assert_eq!(p.keys, vec![Some(false), Some(false)]);
+        assert!(!p.write_dir && p.remove_dir && !p.waiting());
+
+        // Off is off, undecided or not.
+        let p = plan(false, false, &[(true, Undecided)]);
+        assert_eq!(p.keys, vec![Some(false)]);
+        assert!(p.remove_dir && !p.waiting());
+
+        // Unix: the directory is written with the switch on, as before.
+        let p = plan(true, true, &[(false, Yes)]);
+        assert!(p.write_dir && p.keys == vec![Some(false)]);
+    }
+
+    /// A WSL account's launchers (the Windows build's) run the Linux
+    /// Giverny in the distribution, by its link expanded there, then by
+    /// `PATH`; never a `giverny.exe` (giverny#546). Run here, as `sh` would
+    /// run it inside the distribution.
+    #[cfg(unix)]
+    #[test]
+    fn the_wsl_launcher_runs_the_linux_giverny_in_the_distribution() {
+        let text = wrapper(&[LINUX_LINK_WORD.to_string()], "manage");
+        assert!(!text.contains(".exe"), "{text}");
+        let home = scratch("wsl-launcher");
+        let bin = home.join(".config/giverny/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let launcher = home.join("giverny-manage");
+        std::fs::write(&launcher, &text).unwrap();
+        let fake = bin.join("giverny");
+        std::fs::write(&fake, "#!/bin/sh\necho \"linux giverny: $*\"\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run = |xdg: Option<&Path>| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg(&launcher)
+                .args(["plan", "x"])
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin");
+            match xdg {
+                Some(x) => cmd.env("XDG_CONFIG_HOME", x),
+                None => cmd.env_remove("XDG_CONFIG_HOME"),
+            };
+            let out = cmd.output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).to_string(),
+            )
+        };
+        assert_eq!(
+            run(None),
+            (Some(0), "linux giverny: manage plan x\n".to_string())
+        );
+        // `$XDG_CONFIG_HOME` moves it, as it moves Linux Giverny's own dir.
+        let (code, _) = run(Some(&home.join("elsewhere")));
+        assert_eq!(code, Some(127), "nothing there and nothing on PATH");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

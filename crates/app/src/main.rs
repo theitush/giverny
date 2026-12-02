@@ -577,10 +577,11 @@ fn main() -> eframe::Result {
     }
     if std::env::args().nth(1).as_deref() == Some("manage") {
         let args: Vec<String> = std::env::args().skip(2).collect();
-        std::process::exit(giverny_claude::manage::main(
-            &args,
-            &Paths::default_dirs().hook_spool(),
-        ));
+        // A Windows Giverny's WSL tab names the spool it reads
+        // (giverny#546); anywhere else it is this platform's own.
+        let spool = giverny_claude::hooks::spool_from_env()
+            .unwrap_or_else(|| Paths::default_dirs().hook_spool());
+        std::process::exit(giverny_claude::manage::main(&args, &spool));
     }
     // The transcript follower runs inside a tab and starts no Claude, so it
     // has no markers to clear — and no business announcing that it did.
@@ -1842,6 +1843,10 @@ fn bool_setting(cfg: &config::Config, key: &str) -> bool {
 /// path into the distribution's terms going in (`C:\…` → `/mnt/c/…`), so a
 /// feed writer inside WSL writes where the app reads.
 const FEED_DIR_WSLENV: &str = "GIVERNY_FEED_DIR/p";
+/// `GIVERNY_HOOK_SPOOL` as `%WSLENV%` lists it: a path too, translated the
+/// same way, so `giverny manage clear-done` inside WSL appends to the spool
+/// this app reads.
+const SPOOL_WSLENV: &str = "GIVERNY_HOOK_SPOOL/p";
 
 /// Environment every tab's shell inherits, so `claude` behaves the way the
 /// settings screen says however it is started — typed, resumed, or attached.
@@ -2096,6 +2101,31 @@ fn wslenv(inherited: Option<String>, ours: &[&str]) -> String {
         }
     }
     parts.join(":")
+}
+
+/// `%WSLENV%` for a tab in a distribution whose environment is `env`.
+fn wslenv_for(inherited: Option<String>, env: &[(String, String)]) -> String {
+    let shared: Vec<&str> = env
+        .iter()
+        .map(|(name, _)| name.as_str())
+        // Everything we actually set that the other side reads — and
+        // only what we set, since listing a name we did not set is what
+        // put an empty CLAUDE_CONFIG_DIR in front of Claude Code.
+        .filter(|name| name.starts_with("GIVERNY_") || name.starts_with("CLAUDE_"))
+        // A path, so it crosses translated.
+        .map(|name| {
+            if name == giverny_claude::feed::DIR_ENV {
+                FEED_DIR_WSLENV
+            } else if name == giverny_claude::hooks::SPOOL_ENV {
+                SPOOL_WSLENV
+            } else {
+                name
+            }
+        })
+        // These two come from the spawn itself rather than from here.
+        .chain(["GIVERNY_TAB_ID", "GIVERNY_NONCE"])
+        .collect();
+    wslenv(inherited, &shared)
 }
 
 impl App {
@@ -3197,24 +3227,27 @@ impl App {
         // (giverny#434).
         let category = category.map(|c| c.name.clone());
         let was_in = self.ws.tab(id).and_then(|t| t.cwd.clone());
-        let mut shape = self.tab_shape(profile_dir, category, was_in.as_deref());
-        if let Some(saved) = self.ws.tab(id).and_then(|t| t.agent_session.as_ref())
-            && let Some(distro) = &saved.wsl_distro
-        {
+        let saved = self.ws.tab(id).and_then(|t| t.agent_session.as_ref());
+        // A conversation restored into the distribution it ran in opens a
+        // tab shaped for that distribution: its account, its feed dir and
+        // its tab identity all cross by the one `%WSLENV%` (giverny#546; a
+        // second one here, listing only the tab identity, won over the
+        // first and left the rest behind).
+        let saved_in = saved.and_then(|s| Some((s.wsl_distro.clone()?, s.cwd.clone())));
+        let mut shape = self.tab_shape(
+            profile_dir,
+            category,
+            was_in.as_deref(),
+            saved_in.as_ref().map(|(distro, _)| distro.as_str()),
+        );
+        if let Some((distro, cwd)) = &saved_in {
             shape.shell = Some(wsl_shell(
                 distro,
                 wsl::default_distro().as_deref(),
-                saved.cwd.to_str(),
+                cwd.to_str(),
             ));
             shape.in_wsl = true;
             shape.config_dir = None;
-            shape.env.push((
-                "WSLENV".into(),
-                wslenv(
-                    std::env::var("WSLENV").ok(),
-                    &["GIVERNY_TAB_ID", "GIVERNY_NONCE"],
-                ),
-            ));
         }
         let in_wsl = shape.in_wsl;
         // A WSL shell is a world of its own — its paths, its home — and is
@@ -4952,11 +4985,17 @@ impl App {
     /// environment does not reach a process in a distribution at all unless
     /// `%WSLENV%` lists it, which is how the tab identity the hooks report
     /// gets there.
+    ///
+    /// `in_distro` opens the tab in that distribution whatever else says
+    /// otherwise: a restored conversation's, which ran there. An account the
+    /// category names outside it is then not the tab's; that distribution's
+    /// default is.
     fn tab_shape(
         &self,
         profile_dir: Option<PathBuf>,
         category: Option<String>,
         was_in: Option<&Path>,
+        in_distro: Option<&str>,
     ) -> TabShape {
         let mut env = self.claude_env();
         // Where a manager in this tab writes its management-panel feed
@@ -4976,10 +5015,18 @@ impl App {
         // The account the category names wins over the shell preference: an
         // account inside a distribution is only reachable from that
         // distribution, so that is where the tab opens.
-        let distro = profile_dir
-            .as_deref()
-            .and_then(wsl::split_unc)
-            .map(|(distro, _)| distro)
+        let profile_dir = match in_distro {
+            Some(want) => profile_dir.filter(|d| wsl::split_unc(d).is_some_and(|(d, _)| d == want)),
+            None => profile_dir,
+        };
+        let distro = in_distro
+            .map(str::to_string)
+            .or_else(|| {
+                profile_dir
+                    .as_deref()
+                    .and_then(wsl::split_unc)
+                    .map(|(distro, _)| distro)
+            })
             .or_else(|| {
                 pty::opens_wsl(self.cfg.behavior.windows_shell.as_str())
                     .then(wsl::default_distro)
@@ -5040,28 +5087,15 @@ impl App {
             // config dir can be attributed to an account at all.
             env.push(("GIVERNY_PROFILE_DIR".into(), account.display().to_string()));
         }
-        let shared: Vec<&str> = env
-            .iter()
-            .map(|(name, _)| name.as_str())
-            // Everything we actually set that the other side reads — and
-            // only what we set, since listing a name we did not set is what
-            // put an empty CLAUDE_CONFIG_DIR in front of Claude Code.
-            .filter(|name| name.starts_with("GIVERNY_") || name.starts_with("CLAUDE_"))
-            // A path, so it crosses translated.
-            .map(|name| {
-                if name == giverny_claude::feed::DIR_ENV {
-                    FEED_DIR_WSLENV
-                } else {
-                    name
-                }
-            })
-            // These two come from the spawn itself rather than from here.
-            .chain(["GIVERNY_TAB_ID", "GIVERNY_NONCE"])
-            .collect();
+        // Where the Linux `giverny manage clear-done` reaches this app: its
+        // own spool, which this app polls (giverny#546). A Linux Giverny's
+        // socket and spool are another app's.
         env.push((
-            "WSLENV".into(),
-            wslenv(std::env::var("WSLENV").ok(), &shared),
+            giverny_claude::hooks::SPOOL_ENV.into(),
+            self.paths.hook_spool().display().to_string(),
         ));
+        let crossing = wslenv_for(std::env::var("WSLENV").ok(), &env);
+        env.push(("WSLENV".into(), crossing));
         TabShape {
             shell: Some(wsl_shell(
                 &distro,
@@ -5368,7 +5402,10 @@ impl App {
     /// ([`Self::view_ask`]).
     fn plugin_way(&self, tab: TabId) -> bool {
         self.cfg.claude.management_panel
-            && giverny_claude::plugin::SUPPORTED
+            // The plugin is in a native account only where its launchers
+            // run (Unix); on Windows only a WSL tab's account has it.
+            && (giverny_claude::plugin::NATIVE
+                || self.ws.tab(tab).is_some_and(|t| t.wsl_distro.is_some()))
             && self
                 .rt
                 .get(&tab)
@@ -7725,6 +7762,14 @@ impl eframe::App for App {
             .iter()
             .filter_map(|t| Some((t.id, t.bg_job.clone()?)))
             .collect();
+        // Which tabs are inside WSL: a hook from one that names no account
+        // is on that distribution's (giverny#546).
+        self.claude.wsl_tabs = self
+            .ws
+            .tabs
+            .iter()
+            .filter_map(|t| Some((t.id, t.wsl_distro.clone()?)))
+            .collect();
         let shown = self.ws.visible();
         let effects = self
             .claude
@@ -8274,6 +8319,15 @@ fn doctor() {
                 None => {
                     println!("             claude  NOT FOUND — usage cannot refresh for this one")
                 }
+            }
+            // The Giverny the plugin's launchers run there (giverny#546).
+            match wsl::linux_giverny(distro) {
+                Some(bin) => {
+                    println!("             giverny {bin} (the management panel's plugin runs it)")
+                }
+                None => println!(
+                    "             giverny none — no management-panel plugin for this one's accounts"
+                ),
             }
             match wsl::account_dir(distro) {
                 Some(dir) if dir.is_dir() => {
@@ -8861,6 +8915,41 @@ mod tests {
             None
         );
         assert_eq!(wsl_start_dir("Ubuntu", None), None);
+    }
+
+    /// A WSL tab's `%WSLENV%` carries everything the Linux `giverny
+    /// manage` needs to write where this app reads: the feed dir and the
+    /// spool translated, the account, the tab identity (giverny#546).
+    #[test]
+    fn a_wsl_tabs_env_crosses_whole() {
+        let env: Vec<(String, String)> = [
+            ("GIVERNY_FEED_DIR", r"C:\x\feeds"),
+            ("GIVERNY_HOOK_SPOOL", r"C:\x\state\hook-spool.jsonl"),
+            ("CLAUDE_CONFIG_DIR", "/home/x/.claude-work"),
+            (
+                "GIVERNY_PROFILE_DIR",
+                r"\\wsl.localhost\U\home\x\.claude-work",
+            ),
+            ("CLAUDE_CODE_RESUME_THRESHOLD_MINUTES", "1"),
+            ("TERM", "xterm"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let got = wslenv_for(Some("WT_SESSION".into()), &env);
+        let parts: Vec<&str> = got.split(':').collect();
+        for want in [
+            "WT_SESSION",
+            "GIVERNY_FEED_DIR/p",
+            "GIVERNY_HOOK_SPOOL/p",
+            "CLAUDE_CONFIG_DIR",
+            "GIVERNY_PROFILE_DIR",
+            "GIVERNY_TAB_ID",
+            "GIVERNY_NONCE",
+        ] {
+            assert!(parts.contains(&want), "{want} missing from {got}");
+        }
+        assert!(!got.contains("TERM"), "{got}");
     }
 
     /// The variables a hook inside WSL needs, without dropping the ones the

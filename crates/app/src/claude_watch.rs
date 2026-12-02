@@ -507,6 +507,14 @@ pub struct ClaudeWatch {
     /// the app. Each scan looks their places up, with every tab's live
     /// session's, off the UI thread.
     pub place_sessions: Option<Vec<String>>,
+    /// The tabs open inside a WSL distribution, with its name, as the app
+    /// last knew them: a hook from one that names no account is on that
+    /// distribution's default account, not on Windows' `~/.claude`
+    /// (giverny#546). Empty off Windows.
+    pub wsl_tabs: HashMap<TabId, String>,
+    /// The last [`ClaudeWatch::set_management_panel`], when it left a WSL
+    /// account undecided: done again once a distribution answers.
+    plugin_pending: Option<PluginArgs>,
     /// What the last scan found for them: `Rotem's Workshop`, by session id.
     pub places: HashMap<String, String>,
     /// When the link was last checked for a target that is gone.
@@ -605,6 +613,17 @@ pub fn leaves_accounts_alone(value: Option<&std::ffi::OsStr>) -> bool {
 /// [`NO_ACCOUNT_SETUP_ENV`] as this process was started with.
 pub fn side_instance() -> bool {
     leaves_accounts_alone(std::env::var_os(NO_ACCOUNT_SETUP_ENV).as_deref())
+}
+
+/// What [`ClaudeWatch::set_management_panel`] was last asked, and how many
+/// distribution probes had answered then ([`wsl::probes_done`]).
+#[derive(Debug, Clone)]
+struct PluginArgs {
+    enable: bool,
+    skill: bool,
+    names: bool,
+    base: PathBuf,
+    probes_seen: u64,
 }
 
 /// What a write refused by a side instance reports, for the UI's log line.
@@ -976,6 +995,8 @@ impl ClaudeWatch {
             leave_accounts,
             feeds: giverny_claude::feed::feed_dir(),
             place_sessions: None,
+            wsl_tabs: HashMap::new(),
+            plugin_pending: None,
             places: HashMap::new(),
             #[cfg(unix)]
             last_link_check: Instant::now(),
@@ -1150,6 +1171,20 @@ impl ClaudeWatch {
         Some(wsl::canonical_config_dir(&reported, &known).unwrap_or(reported))
     }
 
+    /// The account a hook from `tab` ran under: the one it names
+    /// ([`Self::canonical_dir`]), else, for a tab inside WSL, that
+    /// distribution's default account. `None` leaves it to Claude Code's
+    /// default on this side (`management_live`).
+    fn config_dir_of(&self, tab: TabId, msg: &RelayMsg) -> Option<PathBuf> {
+        self.canonical_dir(msg.config_dir.as_deref()).or_else(|| {
+            let distro = msg
+                .wsl_distro
+                .as_deref()
+                .or_else(|| self.wsl_tabs.get(&tab).map(String::as_str))?;
+            wsl::account_dir(distro)
+        })
+    }
+
     /// Apply one hook message. `active` = the terminals on screen.
     pub fn handle_msg(
         &mut self,
@@ -1170,7 +1205,7 @@ impl ClaudeWatch {
         // Subagent-line ticks carry a tab's live workers, not its state.
         if msg.hook_event() == Some(hooks::SUBAGENT_LINE_EVENT) {
             if let Some(tab_id) = self.tab_of(msg) {
-                let config_dir = self.canonical_dir(msg.config_dir.as_deref());
+                let config_dir = self.config_dir_of(tab_id, msg);
                 self.agents.apply_live(tab_id, config_dir, &msg.event);
             }
             return;
@@ -1186,7 +1221,7 @@ impl ClaudeWatch {
         let Some(tab_id) = self.tab_of(msg) else {
             return;
         };
-        let config_dir = self.canonical_dir(msg.config_dir.as_deref());
+        let config_dir = self.config_dir_of(tab_id, msg);
         let account = self.account_of(config_dir.as_deref());
         let entry = self.tabs.entry(tab_id).or_default();
         entry.last_hook = Some(Instant::now());
@@ -1462,6 +1497,7 @@ impl ClaudeWatch {
         let active: Shown = active.into();
         let mut effects = WatchEffects::default();
         self.remember_peaks();
+        self.retry_management_panel();
 
         // Hook stream first (crisp transitions). A message this drain finds
         // was not there for the last one, so reached Giverny after it began.
@@ -2303,8 +2339,9 @@ impl ClaudeWatch {
     /// The same switch carries the `giverny` plugin: on, its
     /// marketplace is written under `base` (Giverny's config dir) and each
     /// account's `settings.json` gains the two keys that load it; off, the
-    /// keys go and so does the directory. Off Unix the plugin is always
-    /// off ([`giverny_claude::plugin::SUPPORTED`]). `skill` is
+    /// keys go and so does the directory. Off Unix it goes only into WSL
+    /// accounts whose distribution has a Linux Giverny to run
+    /// ([`giverny_claude::plugin::offered_for`], giverny#546). `skill` is
     /// `management_panel.manage_skill`: off, the plugin is written without
     /// its manage skill. `names` is `management_panel.ask_names`
     /// (giverny#343): on (with the pane), `<feeds>/names/on` tells the
@@ -2331,33 +2368,81 @@ impl ClaudeWatch {
             Err(err) => tracing::warn!("session names switch not written: {err}"),
         }
         let dir = giverny_claude::plugin::marketplace_dir(base);
-        // Unix only: its launchers are shell scripts.
-        let plugin = enable && giverny_claude::plugin::SUPPORTED;
-        if plugin {
+        let view = giverny_claude::view_ask::dir(base);
+        // Each account's say, before anything is written: on Windows the
+        // plugin serves only WSL accounts whose distribution has a Linux
+        // Giverny for its launchers to run, asked off this thread
+        // (giverny#546); one not answered yet is left as it is.
+        let warm = [dir.clone(), view.clone()];
+        let accounts: Vec<(PathBuf, bool, giverny_claude::plugin::Offer)> = self
+            .profiles
+            .iter()
+            .map(|p| {
+                let settings = p.config_dir.join("settings.json");
+                let hooked = enable && hooks::partly_installed_in(&settings);
+                let offer = if hooked {
+                    giverny_claude::plugin::offered_for(&settings, &warm)
+                } else {
+                    giverny_claude::plugin::Offer::No
+                };
+                (settings, hooked, offer)
+            })
+            .collect();
+        let plan = giverny_claude::plugin::plan(
+            giverny_claude::plugin::NATIVE,
+            enable,
+            &accounts
+                .iter()
+                .map(|(_, hooked, offer)| (*hooked, *offer))
+                .collect::<Vec<_>>(),
+        );
+        // Asked again at the tick after an answer comes in.
+        self.plugin_pending = plan.waiting().then(|| PluginArgs {
+            enable,
+            skill,
+            names,
+            base: base.to_path_buf(),
+            probes_seen: wsl::probes_done(),
+        });
+        if plan.write_dir {
+            // The hooks module reads its asks where the account's Claude
+            // can: a WSL one through `/mnt/<drive>`.
+            let view = accounts
+                .iter()
+                .zip(&plan.keys)
+                .find(|(_, keys)| **keys == Some(true))
+                .map(|((settings, _, _), _)| {
+                    PathBuf::from(giverny_claude::plugin::dir_for(settings, &view))
+                })
+                .unwrap_or(view);
             match giverny_claude::plugin::sync(
                 &dir,
                 &giverny_claude::plugin::exe_candidates(),
                 skill,
-                &giverny_claude::view_ask::dir(base),
+                &view,
             ) {
                 Ok(true) => tracing::info!("giverny plugin written to {}", dir.display()),
                 Ok(false) => {}
                 Err(err) => tracing::warn!("giverny plugin not written: {err}"),
             }
         }
-        for p in &self.profiles {
-            let settings = p.config_dir.join("settings.json");
-            let enable = enable && hooks::partly_installed_in(&settings);
-            match hooks::set_subagent_line(&settings, enable) {
+        for ((p, (settings, hooked, _)), keys) in self
+            .profiles
+            .iter()
+            .zip(accounts)
+            .zip(plan.keys.iter().copied())
+        {
+            match hooks::set_subagent_line(&settings, hooked) {
                 Ok(true) => tracing::info!(
                     "subagentStatusLine {} for {}",
-                    if enable { "installed" } else { "removed" },
+                    if hooked { "installed" } else { "removed" },
                     p.name
                 ),
                 Ok(false) => {}
                 Err(err) => tracing::info!("subagentStatusLine skipped for {}: {err}", p.name),
             }
-            let keys = enable && giverny_claude::plugin::SUPPORTED;
+            // Not decided yet: left as it is.
+            let Some(keys) = keys else { continue };
             match giverny_claude::plugin::set_plugin(&settings, &dir, keys) {
                 Ok(true) => tracing::info!(
                     "giverny plugin {} for {}",
@@ -2368,13 +2453,33 @@ impl ClaudeWatch {
                 Err(err) => tracing::info!("giverny plugin skipped for {}: {err}", p.name),
             }
         }
-        if !plugin {
+        if plan.remove_dir {
             match giverny_claude::plugin::remove_dir(&dir) {
                 Ok(true) => tracing::info!("giverny plugin removed from {}", dir.display()),
                 Ok(false) => {}
                 Err(err) => tracing::warn!("giverny plugin dir not removed: {err}"),
             }
         }
+    }
+
+    /// Follow up a [`Self::set_management_panel`] that left a WSL account
+    /// undecided, once a distribution's answer has come in (giverny#546):
+    /// called each tick, it costs a load of a counter until then.
+    fn retry_management_panel(&mut self) {
+        let Some(args) = &self.plugin_pending else {
+            return;
+        };
+        if wsl::probes_done() == args.probes_seen {
+            return;
+        }
+        let PluginArgs {
+            enable,
+            skill,
+            names,
+            base,
+            ..
+        } = args.clone();
+        self.set_management_panel(enable, skill, names, &base);
     }
 
     /// Do all profiles have the live-usage statusline?
@@ -2719,6 +2824,8 @@ impl ClaudeWatch {
                 jiff::Timestamp::now().as_nanosecond()
             )),
             place_sessions: None,
+            wsl_tabs: HashMap::new(),
+            plugin_pending: None,
             places: HashMap::new(),
         }
     }

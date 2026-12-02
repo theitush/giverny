@@ -387,6 +387,99 @@ pub fn claude_bin(distro: &str) -> Option<String> {
     }
 }
 
+/// The Linux Giverny inside a distribution, as a path there: Giverny's
+/// stable link (`${XDG_CONFIG_HOME:-~/.config}/giverny/bin/giverny`, which a
+/// Linux Giverny points at itself), else a `giverny` on a login shell's
+/// `PATH`. `None` when the distribution has neither, or did not answer.
+///
+/// A WSL account's `giverny manage`, `giverny eta` and `giverny hook` must
+/// run there, not as this `giverny.exe` through interop: they read `/proc`,
+/// start Linux commands, and take the session id Claude Code exports, which
+/// no `%WSLENV%` carries out (giverny#546).
+pub fn linux_giverny(distro: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        imp::linux_giverny(distro)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = distro;
+        None
+    }
+}
+
+/// What [`linux_giverny`] runs inside the distribution, as `sh -l` (where a
+/// `~/.local/bin` lands on `PATH`). Never a `giverny.exe`: `command -v`
+/// finds only the exact name.
+#[cfg(any(windows, test))]
+const LINUX_GIVERNY_SCRIPT: &str = r#"g="${XDG_CONFIG_HOME:-$HOME/.config}/giverny/bin/giverny"
+if [ -f "$g" ] && [ -x "$g" ]; then printf '%s\n' "$g"; exit 0; fi
+command -v giverny || echo none
+"#;
+
+/// What is known of a distribution's Linux Giverny ([`linux_giverny`])
+/// without waiting for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// There, at this path inside the distribution.
+    Yes(String),
+    /// The distribution answered: it has none.
+    No,
+    /// Not known yet: never asked, being asked, or the distribution did not
+    /// answer in time (a cold start). Nothing may be decided on it.
+    Undecided,
+}
+
+/// [`linux_giverny`] as far as it is known now, never waiting: a
+/// distribution not asked yet is asked on a thread of its own, and is
+/// [`Found::Undecided`] until it answers; [`probes_done`] then counts up.
+/// For the UI thread, where a `wsl.exe` launch is a frozen window — a cold
+/// distribution takes seconds (giverny#546). An answer of "none" is kept
+/// for a while and asked again; a path is kept for the run. `warm`: Windows
+/// paths the caller will want in the distribution's terms
+/// ([`to_wsl_path`], a `wsl.exe` of its own), asked on the same thread
+/// before a yes is told, so the caller's next look finds them answered.
+pub fn linux_giverny_now(distro: &str, warm: &[PathBuf]) -> Found {
+    #[cfg(windows)]
+    {
+        imp::linux_giverny_now(distro, warm)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (distro, warm);
+        Found::No
+    }
+}
+
+/// How many background [`linux_giverny_now`] probes have finished, with or
+/// without an answer: a caller that saw [`Found::Undecided`] looks again
+/// when this moves.
+pub fn probes_done() -> u64 {
+    PROBES_DONE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static PROBES_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What one run of [`LINUX_GIVERNY_SCRIPT`] said: `None` for no answer at
+/// all (the distribution did not run it, or not in time), which decides
+/// nothing.
+#[cfg(any(windows, test))]
+fn found_from(out: Option<&str>) -> Found {
+    match out {
+        None => Found::Undecided,
+        Some(text) => parse_linux_giverny(text).map_or(Found::No, Found::Yes),
+    }
+}
+
+/// The path [`LINUX_GIVERNY_SCRIPT`] printed, if it printed one.
+#[cfg(any(windows, test))]
+fn parse_linux_giverny(out: &str) -> Option<String> {
+    out.lines()
+        .map(str::trim)
+        .rfind(|l| l.starts_with('/'))
+        .map(str::to_string)
+}
+
 /// A Windows path as the distribution sees it.
 pub fn to_wsl_path(distro: &str, windows_path: &Path) -> Option<String> {
     #[cfg(windows)]
@@ -635,6 +728,72 @@ mod imp {
         capture(distro, &["sh", AT]).filter(|path| path.starts_with('/'))
     }
 
+    /// One run of the finder: the script travels as a file, as
+    /// [`super::tab_cwds_in`]'s does, for the same reason. Blocks.
+    fn ask_linux_giverny(distro: &str) -> super::Found {
+        const AT: &str = "/tmp/.giverny-which.sh";
+        if std::fs::write(super::unc_path(distro, AT), super::LINUX_GIVERNY_SCRIPT).is_err() {
+            return super::Found::Undecided;
+        }
+        super::found_from(capture(distro, &["sh", "-l", AT]).as_deref())
+    }
+
+    /// [`super::linux_giverny`]: asks, and waits (`giverny doctor`).
+    pub fn linux_giverny(distro: &str) -> Option<String> {
+        match ask_linux_giverny(distro) {
+            super::Found::Yes(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// Each distribution's last answer and when it came, or `None` while a
+    /// probe is out.
+    type Probes = Mutex<HashMap<String, Option<(super::Found, Instant)>>>;
+    static PROBES: LazyLock<Probes> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    /// [`super::linux_giverny_now`].
+    pub fn linux_giverny_now(distro: &str, warm: &[PathBuf]) -> super::Found {
+        let Ok(mut map) = PROBES.lock() else {
+            return super::Found::Undecided;
+        };
+        match map.get(distro) {
+            Some(None) => return super::Found::Undecided,
+            Some(Some((found @ super::Found::Yes(_), _))) => return found.clone(),
+            Some(Some((found, at))) if at.elapsed() < RETRY_AFTER => return found.clone(),
+            _ => {}
+        }
+        // What was known stands while it is asked again; a first ask is
+        // undecided until it answers.
+        let was = match map.get(distro) {
+            Some(Some((super::Found::No, _))) => super::Found::No,
+            _ => super::Found::Undecided,
+        };
+        map.insert(distro.to_string(), None);
+        drop(map);
+        let name = distro.to_string();
+        let warm = warm.to_vec();
+        let spawned = std::thread::Builder::new()
+            .name("wsl-giverny-probe".into())
+            .spawn(move || {
+                let found = ask_linux_giverny(&name);
+                if matches!(found, super::Found::Yes(_)) {
+                    for path in &warm {
+                        let _ = to_wsl_path(&name, path);
+                    }
+                }
+                if let Ok(mut map) = PROBES.lock() {
+                    map.insert(name, Some((found, Instant::now())));
+                }
+                super::PROBES_DONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
+        if spawned.is_err()
+            && let Ok(mut map) = PROBES.lock()
+        {
+            map.remove(distro);
+        }
+        was
+    }
+
     pub use super::mnt_guess;
 }
 
@@ -736,6 +895,59 @@ mod tests {
             assert!(!tab.is_empty());
             assert!(cwd.starts_with('/'), "{cwd}");
         }
+    }
+
+    /// The Linux Giverny's finder runs in any `sh`, and names a path only:
+    /// login noise before it is skipped, and no answer is no Giverny.
+    #[cfg(unix)]
+    #[test]
+    fn the_linux_giverny_finder_runs() {
+        let home = std::env::temp_dir().join(format!("giverny-which-{}", std::process::id()));
+        let bin = home.join(".config/giverny/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let run = || {
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(LINUX_GIVERNY_SCRIPT)
+                .env("HOME", &home)
+                .env_remove("XDG_CONFIG_HOME")
+                .env("PATH", "/nonexistent")
+                .output()
+                .expect("sh");
+            parse_linux_giverny(&String::from_utf8_lossy(&out.stdout))
+        };
+        assert_eq!(run(), None, "no link, nothing on PATH");
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(LINUX_GIVERNY_SCRIPT)
+            .env("HOME", &home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env("PATH", "/nonexistent")
+            .output()
+            .expect("sh");
+        assert_eq!(
+            found_from(Some(&String::from_utf8_lossy(&out.stdout))),
+            Found::No,
+            "an answer of none is a no, not silence"
+        );
+        let link = bin.join("giverny");
+        std::fs::write(&link, "#!/bin/sh\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(run(), Some(link.display().to_string()));
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(
+            parse_linux_giverny("Welcome to Ubuntu\n/usr/local/bin/giverny\n").as_deref(),
+            Some("/usr/local/bin/giverny")
+        );
+        assert_eq!(parse_linux_giverny(""), None);
+        // No answer decides nothing; "none" is a no; a path is a yes.
+        assert_eq!(found_from(None), Found::Undecided);
+        assert_eq!(found_from(Some("none")), Found::No);
+        assert_eq!(
+            found_from(Some("/home/x/.config/giverny/bin/giverny")),
+            Found::Yes("/home/x/.config/giverny/bin/giverny".into())
+        );
     }
 
     /// The pid list rides along with the same sweep, and is not mistaken for
