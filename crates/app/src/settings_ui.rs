@@ -438,7 +438,7 @@ fn widget(
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut buf)
                     .hint_text(*placeholder)
-                    .desired_width(220.0)
+                    .desired_width(ui.available_width().min(220.0))
                     .font(FontId::monospace(12.0)),
             );
             if resp.changed() {
@@ -471,7 +471,9 @@ fn list_widget(
     let add_key = format!("{}::add", def.key);
 
     ui.vertical(|ui| {
-        ui.set_width(300.0);
+        // At most what is left of the row: wider, it widens the column for
+        // every row after it.
+        ui.set_width(ui.available_width().min(300.0));
         // Say how many there are: the list scrolls, and a clipped 26-entry
         // list otherwise looks like a 4-entry one.
         if !items.is_empty() {
@@ -518,7 +520,7 @@ fn list_widget(
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut buf)
                     .hint_text("add…")
-                    .desired_width(160.0)
+                    .desired_width(ui.available_width().min(160.0))
                     .font(FontId::monospace(12.0)),
             );
             if resp.changed() {
