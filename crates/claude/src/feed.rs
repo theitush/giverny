@@ -439,6 +439,18 @@ impl Feed {
         f
     }
 
+    /// Every file path its rows name (`brief`, `log`), passed through `to`.
+    /// The writer's paths are its own side's: on Windows a feed written in
+    /// WSL names Linux paths, which [`crate::wsl::openable`] turns into ones
+    /// this side can open (giverny#551).
+    pub fn map_paths(&mut self, to: impl Fn(&Path) -> PathBuf) {
+        for row in &mut self.rows {
+            for path in [&mut row.brief, &mut row.log].into_iter().flatten() {
+                *path = to(path);
+            }
+        }
+    }
+
     /// Is this feed about `session` — by its own id or by an alias?
     pub fn names(&self, session: &str) -> bool {
         self.session.as_deref() == Some(session) || self.aliases.iter().any(|a| a == session)
@@ -1501,6 +1513,37 @@ mod tests {
         assert_eq!(r.note.as_deref(), Some("n"));
         assert_eq!(f.rows[1].ended_ms, Some(1_790_156_700_000));
         assert!(f.names("s-new") && f.names("s-old") && !f.names("s-x"));
+    }
+
+    /// A WSL-written feed's paths, as the Windows app opens them
+    /// (giverny#551): a brief and a log, each row's, and nothing else.
+    #[test]
+    fn map_paths_turns_every_rows_brief_and_log() {
+        let mut f = parse(
+            br#"{"version":1,"rows":[
+              {"key":"a","stage":"planned","brief":"/home/ita/briefs/a.md"},
+              {"key":"b","stage":"running","log":"/tmp/claude-1000/s/tasks/b.output",
+               "open":"claude --resume x"},
+              {"key":"c","stage":"done"}]}"#,
+        )
+        .unwrap();
+        f.map_paths(|p| crate::wsl::from_distro(p, || Some("Ubuntu".into())));
+        assert_eq!(
+            f.rows[0].brief.as_deref(),
+            Some(Path::new(r"\\wsl.localhost\Ubuntu\home\ita\briefs\a.md"))
+        );
+        assert_eq!(
+            f.rows[1].log.as_deref(),
+            Some(Path::new(
+                r"\\wsl.localhost\Ubuntu\tmp\claude-1000\s\tasks\b.output"
+            ))
+        );
+        // A command is run where it was written, never rewritten.
+        assert_eq!(f.rows[1].open.as_deref(), Some("claude --resume x"));
+        assert_eq!(
+            (f.rows[2].brief.clone(), f.rows[2].log.clone()),
+            (None, None)
+        );
     }
 
     #[test]

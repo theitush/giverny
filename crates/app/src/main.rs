@@ -6068,7 +6068,11 @@ impl App {
                 .session_id
                 .as_deref()
                 .and_then(|sid| giverny_claude::feed::find(&giverny_claude::feed::feed_dir(), sid))
-                .map(|(_, f)| f);
+                .map(|(_, mut f)| {
+                    let config = tracker.config_dir.as_deref();
+                    f.map_paths(|p| giverny_claude::wsl::openable(p, config));
+                    f
+                });
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
@@ -6155,7 +6159,12 @@ impl App {
                             .and_then(|sid| {
                                 giverny_claude::feed::find(&giverny_claude::feed::feed_dir(), sid)
                             })
-                            .map(|(_, f)| f);
+                            .map(|(_, mut f)| {
+                                // Its paths as the pane opens them (giverny#551).
+                                let config = tracker.config_dir.as_deref();
+                                f.map_paths(|p| giverny_claude::wsl::openable(p, config));
+                                f
+                            });
                         // Each row's own command, as the pane reads it
                         // (giverny#545).
                         let sid = tracker.session_id.as_deref().unwrap_or_default();

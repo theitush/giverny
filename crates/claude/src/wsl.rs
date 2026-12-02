@@ -45,6 +45,64 @@ pub fn unc_path(distro: &str, unix_path: &str) -> PathBuf {
     PathBuf::from(format!("{}{distro}\\{tail}", UNC_PREFIXES[0]))
 }
 
+/// A path a process inside a distribution wrote down — a feed row's `brief`
+/// or `log` from a `giverny manage` running in WSL (giverny#551) — as
+/// Windows opens it: `/mnt/<drive>/…` back on its drive, any other absolute
+/// unix path under the distribution's share. `distro` is asked only for the
+/// latter; with no answer, or for a path that is not an absolute unix one
+/// (a Windows path, a relative one), the path is returned as it is.
+///
+/// Pure, so it is tested everywhere; [`openable`] is where it applies.
+pub fn from_distro(path: &Path, distro: impl FnOnce() -> Option<String>) -> PathBuf {
+    let Some(text) = path.to_str().filter(|t| t.starts_with('/')) else {
+        return path.to_path_buf();
+    };
+    if let Some(on_drive) = mnt_drive_path(text) {
+        return on_drive;
+    }
+    match distro() {
+        Some(distro) if !distro.is_empty() => unc_path(&distro, text),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// `/mnt/c/Users/x` → `C:\Users\x`; `None` for anything not on a drive.
+fn mnt_drive_path(text: &str) -> Option<PathBuf> {
+    let rest = text.strip_prefix("/mnt/")?;
+    let (drive, tail) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut chars = drive.chars();
+    let letter = chars.next().filter(char::is_ascii_alphabetic)?;
+    if chars.next().is_some() {
+        return None;
+    }
+    let tail = tail.trim_end_matches('/').replace('/', "\\");
+    Some(PathBuf::from(format!(
+        "{}:\\{tail}",
+        letter.to_ascii_uppercase()
+    )))
+}
+
+/// A path a WSL session wrote, as this app can open it: on Windows,
+/// [`from_distro`] in the distribution `config_dir` lives in (a session's
+/// canonical config dir, a UNC path for one inside WSL), else in the
+/// default one. Unchanged off Windows, where a unix path is already right.
+pub fn openable(path: &Path, config_dir: Option<&Path>) -> PathBuf {
+    #[cfg(windows)]
+    {
+        from_distro(path, || {
+            config_dir
+                .and_then(split_unc)
+                .map(|(distro, _)| distro)
+                .or_else(default_distro)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = config_dir;
+        path.to_path_buf()
+    }
+}
+
 /// Does this path live inside a WSL distribution?
 pub fn is_wsl_path(path: &Path) -> bool {
     split_unc(path).is_some()
@@ -811,6 +869,77 @@ mod tests {
         assert_eq!(distro, "Ubuntu");
         assert_eq!(unix, "/home/itay/.claude");
         assert_eq!(unc_path(&distro, &unix), dir);
+    }
+
+    /// What a WSL `giverny manage` writes into a feed row, as the Windows
+    /// app opens it (giverny#551).
+    #[test]
+    fn a_feed_rows_linux_path_opens_under_its_distribution() {
+        let ubuntu = || Some("Ubuntu".to_string());
+        assert_eq!(
+            from_distro(
+                Path::new("/tmp/claude-1000/-home-ita-giverny/s/tasks/by0gphexv.output"),
+                ubuntu
+            ),
+            PathBuf::from(
+                r"\\wsl.localhost\Ubuntu\tmp\claude-1000\-home-ita-giverny\s\tasks\by0gphexv.output"
+            )
+        );
+        assert_eq!(
+            from_distro(Path::new("/home/ita/giverny/.claude/briefs/551.md"), ubuntu),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\ita\giverny\.claude\briefs\551.md")
+        );
+        // Round trip with the share's own reading.
+        let (distro, unix) = split_unc(&from_distro(Path::new("/var/log/x.log"), ubuntu)).unwrap();
+        assert_eq!(
+            (distro.as_str(), unix.as_str()),
+            ("Ubuntu", "/var/log/x.log")
+        );
+    }
+
+    #[test]
+    fn a_path_on_a_mounted_drive_goes_back_to_the_drive() {
+        let never = || -> Option<String> { panic!("no distribution needed for a drive") };
+        assert_eq!(
+            from_distro(Path::new("/mnt/c/Users/ita/AppData/x.log"), never),
+            PathBuf::from(r"C:\Users\ita\AppData\x.log")
+        );
+        assert_eq!(
+            from_distro(Path::new("/mnt/d"), never),
+            PathBuf::from(r"D:\")
+        );
+        // Not a drive letter: an ordinary directory under /mnt.
+        assert_eq!(
+            from_distro(Path::new("/mnt/wslg/weston.log"), || Some("Ubuntu".into())),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\mnt\wslg\weston.log")
+        );
+    }
+
+    #[test]
+    fn windows_and_relative_paths_and_no_distribution_stay_as_they_are() {
+        let ubuntu = || Some("Ubuntu".to_string());
+        for p in [
+            r"C:\Users\ita\brief.md",
+            r"\\wsl.localhost\Ubuntu\home\ita\brief.md",
+            "briefs/551.md",
+        ] {
+            assert_eq!(from_distro(Path::new(p), ubuntu), PathBuf::from(p));
+        }
+        assert_eq!(
+            from_distro(Path::new("/home/ita/brief.md"), || None),
+            PathBuf::from("/home/ita/brief.md")
+        );
+    }
+
+    /// Off Windows a unix path is already the one to open.
+    #[cfg(not(windows))]
+    #[test]
+    fn off_windows_nothing_is_translated() {
+        let config = Path::new(r"\\wsl.localhost\Ubuntu\home\ita\.claude");
+        assert_eq!(
+            openable(Path::new("/home/ita/brief.md"), Some(config)),
+            PathBuf::from("/home/ita/brief.md")
+        );
     }
 
     /// The older spelling is still what plenty of machines use.

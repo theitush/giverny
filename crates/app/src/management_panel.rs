@@ -318,7 +318,15 @@ impl View {
                 root.clone()
             })
         });
-        self.feed_now = session.and_then(|_| self.feed.poll_any(&dir, &ids).cloned());
+        // Its rows' files as this side opens them: a feed written in WSL
+        // names Linux paths, which the Windows app reads over the share
+        // (giverny#551). The pane, a click and its page all see these.
+        self.feed_now = session
+            .and_then(|_| self.feed.poll_any(&dir, &ids).cloned())
+            .map(|mut f| {
+                f.map_paths(|p| giverny_claude::wsl::openable(p, config));
+                f
+            });
         if self.since.as_ref().map(|s| s.0.as_str()) != session {
             self.since = session.map(|s| (s.to_string(), Instant::now()));
         }
