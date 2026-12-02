@@ -86,6 +86,13 @@ pub enum Plan {
     Run { title: String, command: String },
     /// Show text on the page.
     Show { title: String, body: Body },
+    /// Show the tail of a row's own command's output (giverny#545); `live`
+    /// follows it while the command runs.
+    Log {
+        title: String,
+        path: PathBuf,
+        live: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +191,16 @@ pub fn plan(click: &RowClick) -> Plan {
                 };
             }
             let id = agent_id(click);
+            // No worker, its own command's output instead (giverny#545).
+            if id.is_none()
+                && let Some(path) = &click.log
+            {
+                return Plan::Log {
+                    title,
+                    path: path.clone(),
+                    live: click.stage == Stage::Running && click.cmd_running,
+                };
+            }
             if live
                 && id.is_none()
                 && let Some(cmd) = open
@@ -2310,6 +2327,8 @@ mod tests {
             transcript: None,
             open: None,
             brief: None,
+            log: None,
+            cmd_running: false,
             note: None,
             review: None,
             facts: Vec::new(),

@@ -136,6 +136,24 @@ Then spawn **one subagent for this task** with the Agent tool. One task, one
 agent is the default; to reuse an idle worker instead, see
 [Giving a worker its next task](#giving-a-worker-its-next-task).
 
+**A long command you run yourself needs no worker.** When the task is a
+command (a backtest, a build), spawn nobody just to follow its log: run it
+under the task and the row is Running with its clock while it runs, and
+opening it shows the command's output.
+
+- `giverny-manage run <task> -- <command>` (in the background for a long one):
+  the row is Running while any `run` of the task is.
+- A command started some other way (`nohup … > out.log 2>&1 &`, a script that
+  calls `run` itself between steps): tie the row to it with
+  `giverny-manage start <task> --cmd $! --log out.log`, which keeps it Running
+  while that process lives.
+
+When the command ends, Giverny tells you (`<task>'s command finished …`), as
+for a worker that finished: check its output and land it. The row never lands
+itself, and `land` refuses while the command still runs. A row that later gets
+a real worker (`start <task> --agent <id>`, or a spawn naming it) is that
+worker's, as usual.
+
 When you spawn one:
 
 - Its `description` must contain the task name as a whole word, e.g.

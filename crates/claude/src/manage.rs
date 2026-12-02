@@ -48,8 +48,16 @@ usage: giverny manage <command> [args] [--session <id>]
                               call: the reason shows on its row; tell the user
   unhold <task>               end the hold (also `release-hold`)
   start <task> [--eta <dur> [--gut <dur>]] [--title T] [--agent <id> [--heavy-ok]]
-               [--note N] [--brief FILE] [--repo R]
+               [--note N] [--brief FILE] [--repo R] [--cmd <pid> [--log FILE]]
                               the task's worker is starting now (Running);
+                              --cmd: no worker, the row runs as that command
+                              (one you started yourself, e.g. `nohup … &`
+                              then `--cmd $!`): Running while it runs, its
+                              page the --log FILE's tail; when it ends you
+                              are told to land it. A `run` command of the
+                              task keeps its row Running the same way, with
+                              no --cmd: spawn no worker just to follow a
+                              command;
                               --agent hands it to a worker that already holds
                               another task, refused for one carrying more
                               context than the reuse limit (200k unless set in
@@ -254,6 +262,12 @@ pub struct Flags {
     pub cpu_ignored: bool,
     /// `run`: the command, everything after `--`.
     pub command: Vec<String>,
+    /// `start --cmd <pid>`: the row runs as this command, no worker needed
+    /// (giverny#545, [`crate::manage_cmd`]).
+    pub cmd_pid: Option<u32>,
+    /// `start --log FILE`: the row's own command's output, what its page
+    /// shows.
+    pub log: Option<String>,
     /// `ask`: the asker's own task, when the ledger does not make it plain.
     pub task: Option<String>,
     /// `claim --wait`: re-claim while queued, until granted or refused.
@@ -391,6 +405,23 @@ pub fn parse_args(args: &[String]) -> Result<(Cmd, Flags), String> {
                 );
             }
             "--agent" => flags.agent = Some(val("--agent")?),
+            "--cmd" => {
+                let v = val("--cmd")?;
+                flags.cmd_pid = Some(
+                    v.trim()
+                        .parse()
+                        .map_err(|_| format!("--cmd: not a pid: {v}"))?,
+                );
+            }
+            "--log" => {
+                // The pane reads it from its own directory: keep it absolute.
+                let v = val("--log")?;
+                flags.log = Some(
+                    std::path::absolute(&v)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or(v),
+                );
+            }
             "--heavy-ok" => flags.heavy_ok = true,
             "--outcome" => flags.outcome = Some(val("--outcome")?),
             "--review" => flags.review = Some(val("--review")?),
@@ -1398,11 +1429,26 @@ pub fn apply(
                     "held",
                     "held_at",
                     "unheld",
+                    "cmd",
+                    "log",
                 ] {
                     row.remove(k);
                 }
                 format!("started {key}")
             };
+            // Tied to a command started some other way: Running while it
+            // runs, no worker needed (giverny#545).
+            let msg = match f.cmd_pid {
+                Some(pid) => {
+                    row.insert("cmd".into(), crate::manage_cmd::record(pid, &stamp(now))?);
+                    format!(
+                        "{msg}, running as pid {pid}: Running while it runs, no worker needed; \
+                         Giverny tells you when it ends"
+                    )
+                }
+                None => msg,
+            };
+            set_str(row, "log", &f.log);
             if let Some(eta) = f.eta_s {
                 row.insert("eta_s".into(), json!(eta));
                 // When the figure was given: the hook's near-the-end ask
@@ -2210,6 +2256,9 @@ pub fn pause_report(task: &str, s: &StillRuns, now: u64) -> String {
             if let Some(w) = &s.worker {
                 out.push_str(&format!("\n  {w}"));
             }
+            if let Some(c) = &s.cmd {
+                out.push_str(&format!("\n  {}", cmd_line(c, now)));
+            }
             out
         }
     };
@@ -2239,12 +2288,38 @@ pub struct StillRuns {
     pub working: Option<(String, u64)>,
     pub runs: Vec<crate::run_live::LiveRun>,
     pub shells: Vec<crate::bg_shells::Live>,
+    /// The command `start --cmd` tied its row to, while it runs
+    /// (giverny#545).
+    pub cmd: Option<crate::manage_cmd::RowCmd>,
 }
 
 impl StillRuns {
     pub fn is_empty(&self) -> bool {
-        self.worker.is_none() && self.runs.is_empty() && self.shells.is_empty()
+        self.worker.is_none()
+            && self.runs.is_empty()
+            && self.shells.is_empty()
+            && self.cmd.is_none()
     }
+}
+
+/// The line for a row's `start --cmd` command still running (giverny#545):
+/// what it is, how long it has run, and how to stop it.
+fn cmd_line(c: &crate::manage_cmd::RowCmd, now: u64) -> String {
+    let what = c
+        .line
+        .as_deref()
+        .map_or("(command not recorded)".into(), short_cmd);
+    let ran = c.started_ms.map_or(String::new(), |t| {
+        format!(
+            ", {} in",
+            feed::fmt_span((now.saturating_sub(t) / 1000) as i64)
+        )
+    });
+    format!(
+        "its command (start --cmd) {what}{ran}, pid {pid}, still runs: wait for it to end, or \
+         `kill {pid}` stops it",
+        pid = c.pid
+    )
 }
 
 /// The line for a task's worker that keeps it from landing, or none: one
@@ -2293,6 +2368,9 @@ pub fn refusal(head: &str, again: &str, s: &StillRuns, now: u64) -> Option<Strin
     if let Some(w) = &s.worker {
         out.push_str(&format!("\n  {w}"));
     }
+    if let Some(c) = &s.cmd {
+        out.push_str(&format!("\n  {}", cmd_line(c, now)));
+    }
     if !s.shells.is_empty() {
         let what = match s.shells.len() {
             1 => "1 background shell its worker started still runs".to_string(),
@@ -2336,6 +2414,12 @@ fn still_runs(
 ) -> StillRuns {
     let runs = crate::run_live::task_runs(&crate::run_live::runs_dir(ledger), session, task);
     let shells = crate::bg_shells::task_shells(dir, session, task, &crate::bg_shells::System);
+    let cmd = worker
+        .and_then(|(doc, _)| {
+            let rows = doc.get("rows").and_then(Value::as_array)?;
+            crate::manage_cmd::of_row(rows.get(find(rows, task)?)?)
+        })
+        .filter(crate::manage_cmd::RowCmd::alive);
     let worker = worker.and_then(|(doc, cfg)| {
         let agent = current_worker(doc, task)?;
         {
@@ -2371,6 +2455,7 @@ fn still_runs(
         working,
         runs,
         shells,
+        cmd,
     }
 }
 
@@ -3554,6 +3639,41 @@ mod tests {
         let shown = run(&dir, "show", T0 + 61 * MIN).unwrap();
         assert!(shown.contains("auth-fix"), "{shown}");
         assert!(shown.contains("(+5m)"), "{shown}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `start --cmd <pid>` ties the row to a command with no worker
+    /// (giverny#545): kept on the row with its log; `land` refuses while it
+    /// lives and goes through once it is gone; a pid with no process is
+    /// refused.
+    #[test]
+    fn a_row_tied_to_a_command_lands_only_once_it_ends() {
+        let dir = scratch("cmd-row");
+        let mut child = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let said = run(
+            &dir,
+            &format!("start bt --eta 1h --cmd {pid} --log /tmp/bt.log"),
+            T0,
+        )
+        .unwrap();
+        assert!(said.contains(&format!("running as pid {pid}")), "{said}");
+        let f = read_feed(&dir);
+        assert_eq!(f.rows[0].stage(), feed::Stage::Running);
+        assert_eq!(f.rows[0].cmd.as_ref().map(|c| c.pid), Some(pid));
+        assert_eq!(f.rows[0].log.as_deref(), Some(Path::new("/tmp/bt.log")));
+        let e = run(&dir, "land bt", T0 + MIN).unwrap_err();
+        assert!(e.contains("its command (start --cmd)"), "{e}");
+        assert!(e.contains(&format!("kill {pid}")), "{e}");
+        assert_eq!(read_feed(&dir).rows[0].stage(), feed::Stage::Running);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        run(&dir, "land bt", T0 + 2 * MIN).unwrap();
+        assert_eq!(read_feed(&dir).rows[0].stage(), feed::Stage::Done);
+        assert!(run(&dir, "start gone --cmd 4194400", T0).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

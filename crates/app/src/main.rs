@@ -5942,6 +5942,10 @@ impl App {
                                 giverny_claude::feed::find(&giverny_claude::feed::feed_dir(), sid)
                             })
                             .map(|(_, f)| f);
+                        // Each row's own command, as the pane reads it
+                        // (giverny#545).
+                        let sid = tracker.session_id.as_deref().unwrap_or_default();
+                        let feed = feed.map(|f| management_panel::with_cmds(f, &[sid], now));
                         let table = management_panel::build(feed.as_ref(), tracker.rows(), now);
                         let row = table.lines.into_iter().find(|l| {
                             l.id == arg
@@ -6270,6 +6274,7 @@ impl App {
                 transcript,
                 live,
             } => WorkerPage::transcript(parent, title, transcript, live),
+            Plan::Log { title, path, live } => WorkerPage::log(parent, title, path, live),
             Plan::Show { title, body } => match body {
                 // A brief is what the worker will be given: drawn as its
                 // prompt, as Claude Code draws one (giverny#477).

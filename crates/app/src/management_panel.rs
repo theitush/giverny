@@ -72,7 +72,7 @@ use eframe::egui::{self, Color32, CursorIcon, Sense, Ui};
 use giverny_claude::agent_eta::{self, Etas};
 use giverny_claude::bg_shells;
 use giverny_claude::feed::{
-    self, Drawn, Feed, FeedCache, LeaseState, PaneRow, RowLease, RowUsage, Stage,
+    self, Drawn, Feed, FeedCache, FeedRow, LeaseState, PaneRow, RowLease, RowUsage, Stage,
 };
 use giverny_claude::manage_chores::{self, Chore};
 use giverny_claude::resources::{self, Ledger};
@@ -421,15 +421,16 @@ impl Views {
                 Some(f) => {
                     let cleared = tracker.done_cleared_ms.map(|c| f.without_done_by(c));
                     let f = cleared.as_ref().unwrap_or(f);
-                    let leased = ledger.as_ref().map(|l| {
-                        let mut sessions: Vec<&str> =
-                            f.session.iter().map(String::as_str).collect();
-                        sessions.extend(f.aliases.iter().map(String::as_str));
-                        sessions.push(&session);
-                        sessions.extend(tracker.aliases.iter().map(String::as_str));
-                        with_ledger(f, &sessions, l)
-                    });
+                    let mut sessions: Vec<&str> = f.session.iter().map(String::as_str).collect();
+                    sessions.extend(f.aliases.iter().map(String::as_str));
+                    sessions.push(&session);
+                    sessions.extend(tracker.aliases.iter().map(String::as_str));
+                    let leased = ledger.as_ref().map(|l| with_ledger(f, &sessions, l));
                     let f = leased.as_ref().unwrap_or(f);
+                    // Its own command, running or ended (giverny#545): a
+                    // row it keeps Running has no worker to want, and one
+                    // whose command ended is its manager's to land.
+                    let f = &with_cmds(f.clone(), &sessions, now);
                     let due = due_chores(
                         drawn,
                         f,
@@ -847,6 +848,87 @@ pub fn with_live(mut feed: Feed, sessions: &[&str], live: &[TaskLive]) -> Feed {
     feed
 }
 
+/// NOW of a row whose own command, with no worker on it, ended (giverny#545):
+/// [`Unworked::Finished`]'s `how`. One that exited non-zero failed.
+pub const CMD_FINISHED: &str = "command finished";
+pub const CMD_FAILED: &str = "command failed";
+
+/// How long what [`with_cmds`] read of the `run` commands stands.
+const CMDS_EVERY: Duration = Duration::from_secs(1);
+
+/// Each session's live `run` commands, as last read, and when.
+type RunsBySession = HashMap<String, (Instant, Vec<(String, giverny_claude::run_live::LiveRun)>)>;
+static RUNS_SEEN: Mutex<Option<RunsBySession>> = Mutex::new(None);
+/// When the pane first saw each row's `start --cmd` command gone, by key
+/// and pid: its end, when its log does not say.
+static CMD_GONE: Mutex<Option<HashMap<(String, u32), u64>>> = Mutex::new(None);
+
+/// `feed` with each row's own command (giverny#545): whether it runs now —
+/// a `giverny manage run` of its task under any of `sessions` (read from
+/// the `.live` files, which every platform writes, not from the sampled
+/// use) or its `start --cmd` process — and, when none does, when the last
+/// one ended: the `cmd`'s end (its log's last write, else when the pane
+/// first saw it gone), else its last `run`'s since the row started.
+pub fn with_cmds(mut feed: Feed, sessions: &[&str], now_ms: u64) -> Feed {
+    let runs_dir = giverny_claude::run_live::runs_dir(&ledger_file());
+    let mut runs: Vec<(String, giverny_claude::run_live::LiveRun)> = Vec::new();
+    {
+        let mut seen = RUNS_SEEN.lock().unwrap_or_else(|p| p.into_inner());
+        let seen = seen.get_or_insert_with(HashMap::new);
+        for s in sessions {
+            let fresh = seen
+                .get(*s)
+                .is_some_and(|(at, _)| at.elapsed() < CMDS_EVERY);
+            if !fresh {
+                let now = giverny_claude::run_live::session_runs(&runs_dir, s);
+                seen.insert(s.to_string(), (Instant::now(), now));
+            }
+            if let Some((_, r)) = seen.get(*s) {
+                runs.extend(r.iter().cloned());
+            }
+        }
+    }
+    let mut gone = CMD_GONE.lock().unwrap_or_else(|p| p.into_inner());
+    let gone = gone.get_or_insert_with(HashMap::new);
+    for row in &mut feed.rows {
+        let run = runs.iter().find(|(t, _)| *t == row.key);
+        let cmd_alive = row.cmd.as_ref().is_some_and(|c| c.alive());
+        row.cmd_running = run.is_some() || cmd_alive;
+        if row.cmd_running {
+            continue;
+        }
+        let since = row.spawned_ms.or(row.started_ms).unwrap_or(0);
+        row.cmd_ended_ms = match &row.cmd {
+            Some(c) => {
+                let seen = *gone.entry((row.key.clone(), c.pid)).or_insert(now_ms);
+                let wrote = row
+                    .log
+                    .as_deref()
+                    .and_then(giverny_claude::manage_cmd::modified_ms);
+                Some(wrote.unwrap_or(seen).min(seen))
+            }
+            None => row
+                .usage
+                .as_ref()
+                .filter(|u| u.runs > 0)
+                .and_then(|u| u.last_at_ms)
+                .filter(|&end| end >= since),
+        };
+    }
+    feed
+}
+
+/// How a row's own command ended ([`Unworked::Finished`]'s `how`): a `run`
+/// that exited non-zero failed; a `start --cmd` process's exit is not known.
+fn cmd_how(f: &FeedRow) -> &'static str {
+    let failed = f.cmd.is_none()
+        && f.usage
+            .as_ref()
+            .and_then(|u| u.last_exit)
+            .is_some_and(|e| e != 0);
+    if failed { CMD_FAILED } else { CMD_FINISHED }
+}
+
 /// `feed` with each row whose worker's processes were measured showing
 /// them: everything its Bash commands started ([`giverny_claude::worker_pids`]),
 /// whether or not they ran under `giverny manage run`. A run of the row's
@@ -1225,6 +1307,11 @@ pub struct RowClick {
     pub open: Option<String>,
     /// The feed's `brief` (Planned).
     pub brief: Option<PathBuf>,
+    /// The row's own command's output (giverny#545): what a row with no
+    /// worker opens on.
+    pub log: Option<PathBuf>,
+    /// That command still runs: its log is followed.
+    pub cmd_running: bool,
     /// The feed's `note`.
     pub note: Option<String>,
     /// The feed's `review` line (Done): shown at the overlay's top as is.
@@ -1770,11 +1857,12 @@ fn benched(row: &PaneRow<'_, SubagentRow>, now_ms: u64) -> bool {
     match unworked(row, now_ms) {
         Some(Unworked::NoWorker { .. }) => true,
         Some(Unworked::Finished {
-            how: "finished", ..
+            how: "finished" | CMD_FINISHED | CMD_FAILED,
+            ..
         }) => set_aside,
         // Just started or handed on, no worker on it yet: set aside, none
         // is to come.
-        None => set_aside && f.live.is_none() && row.live.is_none_or(|l| !l.running()),
+        None => set_aside && !f.own_command_runs() && row.live.is_none_or(|l| !l.running()),
         _ => false,
     }
 }
@@ -2225,8 +2313,20 @@ fn format_row(
                 Some(Unworked::Finished { .. }) if asleep.is_some() => {
                     asleep_now(asleep.unwrap_or_default(), waiting, now_ms)
                 }
+                // Its own command ended (giverny#545).
+                Some(Unworked::Finished {
+                    how: how @ (CMD_FINISHED | CMD_FAILED),
+                    ended_ms,
+                }) => match ended_ms {
+                    Some(e) => format!("{how} {}", clock_at(e, now_ms, &clock.tz)),
+                    None => how.to_string(),
+                },
                 Some(Unworked::Finished { ended_ms, .. }) => {
                     turn_ended(ended_ms, waiting, now_ms, &clock.tz)
+                }
+                // Its own command runs, no worker on it (giverny#545).
+                None if l.is_none() && f.is_some_and(FeedRow::own_command_runs) => {
+                    CMD_RUNS.to_string()
                 }
                 _ => l
                     .filter(|l| l.running())
@@ -2294,8 +2394,11 @@ fn format_row(
                     }
                     w
                 }
-                None if f.is_some_and(|f| f.live.is_some()) => {
-                    "no worker; its own commands run".into()
+                None if f.is_some_and(FeedRow::own_command_runs) => {
+                    "no worker; its own command runs — click to see its output".into()
+                }
+                None if f.is_some_and(|f| f.cmd_ended_ms.is_some()) => {
+                    "no worker; its own command ran".into()
                 }
                 None => "no worker on it".into(),
             };
@@ -2312,6 +2415,16 @@ fn format_row(
                     Some(Unworked::Finished { ended_ms, .. }) if asleep.is_some() => Some(
                         asleep_why(asleep.unwrap_or_default(), ended_ms, now_ms, &clock.tz),
                     ),
+                    Some(Unworked::Finished {
+                        how: how @ (CMD_FINISHED | CMD_FAILED),
+                        ended_ms,
+                    }) => Some(match ended_ms {
+                        Some(e) => format!(
+                            "its {how} at {} — not landed yet: its manager is told to land it",
+                            clock_at(e, now_ms, &clock.tz)
+                        ),
+                        None => format!("its {how} — not landed yet"),
+                    }),
                     Some(Unworked::Finished { how, ended_ms }) => Some(match ended_ms {
                         Some(e) => format!(
                             "its worker {how} at {} — not landed yet; nothing works on it \
@@ -2410,6 +2523,8 @@ fn format_row(
             transcript: l.and_then(|l| l.transcript.clone()),
             open: f.and_then(|f| f.open.clone()),
             brief: f.and_then(|f| f.brief.clone()),
+            log: f.and_then(|f| f.log.clone()),
+            cmd_running: f.is_some_and(FeedRow::own_command_runs),
             note: f.and_then(|f| f.note.clone()),
             review: f.and_then(|f| f.review.clone()),
             facts,
@@ -2485,9 +2600,21 @@ fn unworked(row: &PaneRow<'_, SubagentRow>, now_ms: u64) -> Option<Unworked> {
         return Some(Unworked::Finished { how, ended_ms });
     }
     let f = row.feed?;
+    // Its own command runs: no worker needed (giverny#545).
+    if f.own_command_runs() {
+        return None;
+    }
+    // Its own command ended, and no worker came: done as a worker's
+    // finish is, for its manager to land.
+    if let Some(end) = f.cmd_ended_ms {
+        return Some(Unworked::Finished {
+            how: cmd_how(f),
+            ended_ms: Some(end),
+        });
+    }
     let started = f.started_ms?;
     let fresh = now_ms < started.saturating_add(feed::HANDOFF_WINDOW_MS);
-    (!fresh && f.live.is_none()).then_some(Unworked::NoWorker { since: started })
+    (!fresh).then_some(Unworked::NoWorker { since: started })
 }
 
 /// What a Next up row's NOW says ([`planned_wait`]).
@@ -2686,6 +2813,10 @@ pub const IDLE_WHY: &str = "not started — waits on nothing; its manager is to 
 
 /// NOW of a Running row with no worker, drawn under Next up ([`benched`]).
 pub const NO_WORKER_YET: &str = "no worker yet";
+
+/// NOW of a Running row whose own command runs, with no worker on it
+/// (giverny#545).
+pub const CMD_RUNS: &str = "its command runs";
 
 /// NOW of a paused Running row whose worker finished, drawn under Next up
 /// ([`benched`], giverny#379): its work is done, its manager's to land or
@@ -3146,6 +3277,15 @@ pub fn show(
         _ => None,
     };
     let feed = leased.as_ref().or(feed);
+    // Each row's own command, running or ended (giverny#545).
+    let commanded = feed.map(|f| {
+        let mut sessions: Vec<&str> = f.session.iter().map(String::as_str).collect();
+        sessions.extend(f.aliases.iter().map(String::as_str));
+        sessions.extend(tracker.session_id.as_deref());
+        sessions.extend(tracker.aliases.iter().map(String::as_str));
+        with_cmds(f.clone(), &sessions, now)
+    });
+    let feed = commanded.as_ref().or(feed);
     if std::mem::take(&mut view.logs_due) {
         poll_logs(&mut view.logs, tracker.rows());
     }
@@ -4003,6 +4143,70 @@ mod tests {
         let mut t = Tracker::new(None);
         t.apply_live(&LiveSnapshot::parse(json), T0);
         t.rows().to_vec()
+    }
+
+    /// A manager's own command, with no worker on it (giverny#545): Running
+    /// while it runs, wanting no worker; once it ends, finished and its
+    /// manager's to land, never landed by itself.
+    #[test]
+    fn a_row_running_its_own_command_needs_no_worker() {
+        let row = |pid: u32| {
+            feed(&format!(
+                r#"{{"version":1,"session":"s","writer":"giverny/manage","rows":[
+                    {{"key":"bt","stage":"running","started":{},"eta_s":3600,
+                      "cmd":{{"pid":{pid},"started":{}}}}}]}}"#,
+                T0 - 30 * 60_000,
+                T0 - 30 * 60_000
+            ))
+        };
+        let table = |f: &Feed, now: u64| {
+            build_with(
+                Some(f),
+                &[],
+                now,
+                &Clock::plain(),
+                &Logs::new(),
+                DoneRows::All,
+                Drawn::Manager,
+                &HashSet::new(),
+            )
+        };
+        let todo = |f: &Feed, now: u64| {
+            chores(
+                Drawn::Manager,
+                Some(f),
+                &[],
+                &Logs::new(),
+                &Shells::new(),
+                now,
+            )
+            .into_iter()
+            .filter(|c| c.is_due(now))
+            .map(|c| (c.kind, c.how))
+            .collect::<Vec<_>>()
+        };
+        // Running: this test's own process stands for the command.
+        let running = with_cmds(row(std::process::id()), &[], T0);
+        let t = table(&running, T0);
+        assert_eq!(t.lines.len(), 1);
+        assert_eq!(t.lines[0].stage, Stage::Running);
+        assert_eq!(t.lines[0].now, CMD_RUNS);
+        assert!(t.lines[0].click.cmd_running);
+        assert_eq!(todo(&running, T0), vec![]);
+        // Ended: still Running, read finished, its manager told to land it.
+        let ended = with_cmds(row(4_194_400), &[], T0);
+        let t = table(&ended, T0 + 60_000);
+        assert_eq!(t.lines[0].stage, Stage::Running);
+        assert!(
+            t.lines[0].now.starts_with(CMD_FINISHED),
+            "{}",
+            t.lines[0].now
+        );
+        let later = T0 + manage_chores::LAND_GRACE_MS;
+        assert_eq!(
+            todo(&ended, later),
+            vec![(manage_chores::Kind::Land, Some(CMD_FINISHED.to_string()))]
+        );
     }
 
     #[test]

@@ -174,6 +174,19 @@ impl Chore {
         let key = &self.key;
         let ago = feed::fmt_span((now.saturating_sub(self.since) / 1000) as i64);
         match self.kind {
+            // Its own command, with no worker on it, ended (giverny#545).
+            Kind::Land
+                if self
+                    .how
+                    .as_deref()
+                    .is_some_and(|h| h.starts_with("command ")) =>
+            {
+                let how = self.how.as_deref().unwrap_or_default();
+                format!(
+                    "Giverny: `{key}`'s {how} {ago} ago (no worker on it): check its output \
+                     and `giverny-manage land {key}`."
+                )
+            }
             Kind::Land => {
                 let how = match self.how.as_deref() {
                     None | Some("finished") => "finished",
