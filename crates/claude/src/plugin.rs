@@ -132,9 +132,10 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
-/// A `bin/` launcher: runs `<the binary that wrote it> <sub>`.
+/// A `bin/` launcher: runs `<the binary that wrote it> <sub>`. `exes` are
+/// shell words ([`exe_candidates`]), tried in order.
 fn wrapper(exes: &[String], sub: &str) -> String {
-    let list: Vec<String> = exes.iter().map(|e| sh_quote(e)).collect();
+    let list = exes;
     format!(
         "#!/bin/sh\n\
          # Written by Giverny {VERSION}; rewritten each time it starts with the\n\
@@ -300,38 +301,61 @@ pub fn files(exes: &[String], skill: bool, view_dir: &Path) -> Vec<(&'static str
     out
 }
 
-/// Whether this build installs the plugin at all. Its launchers
+/// Whether this build's own, native accounts get the plugin. Its launchers
 /// (`bin/giverny-manage`, `bin/giverny-eta`, `bin/giverny-hook`) are
 /// `#!/bin/sh` scripts, which native-Windows Claude Code cannot run; there
-/// the plugin is neither written nor named in any account, and what an older
-/// build wrote is taken back as the switch's off does.
-pub const SUPPORTED: bool = cfg!(unix);
+/// the plugin is named only in WSL accounts ([`offered_for`]), and what an
+/// older build wrote into a native one is taken back as the switch's off does.
+pub const NATIVE: bool = cfg!(unix);
+
+/// Does the account whose settings are at `settings_path` get the plugin?
+/// Every account on Unix. On Windows only an account inside a WSL
+/// distribution that has a Linux Giverny of its own
+/// ([`crate::wsl::linux_giverny`]): the launchers run that one, since
+/// `giverny manage` and the hook read `/proc`, start Linux commands and
+/// take the session id Claude Code exports, none of which reach a
+/// `giverny.exe` run through interop (giverny#546). A distribution with no
+/// Linux Giverny is left without it, as a native account is.
+pub fn offered_for(settings_path: &Path) -> bool {
+    if NATIVE {
+        return true;
+    }
+    crate::wsl::split_unc(settings_path)
+        .is_some_and(|(distro, _)| crate::wsl::linux_giverny(&distro).is_some())
+}
 
 /// Where the manage skill sits in the marketplace.
 pub const SKILL_PATH: &str = "plugins/giverny/skills/manage/SKILL.md";
 
-/// The binary as the wrapper should name it: this one, and on Windows also
-/// its path from inside WSL (a WSL account's Claude runs it through interop).
+/// Where a WSL account's launchers look for Giverny, as a shell word expanded
+/// inside the distribution when the launcher runs: the stable link a Linux
+/// Giverny points at itself ([`crate::hooks::link_path`] as Linux has it).
+/// The launcher's own fallback, `giverny` on `PATH`, comes after it.
+pub const LINUX_LINK_WORD: &str = r#""${XDG_CONFIG_HOME:-$HOME/.config}/giverny/bin/giverny""#;
+
+/// The binary as the wrapper should name it, as shell words: this one.
+///
+/// On Windows the marketplace serves only WSL accounts ([`offered_for`]),
+/// whose Claude must run a Linux Giverny inside its own distribution, never
+/// this `giverny.exe` through interop: the launchers name that
+/// distribution's stable link ([`LINUX_LINK_WORD`]), then fall back to
+/// `giverny` on its `PATH` (giverny#546).
 pub fn exe_candidates() -> Vec<String> {
-    let mut out = Vec::new();
+    if !NATIVE {
+        return vec![LINUX_LINK_WORD.to_string()];
+    }
     // The stable link when there is one ([`crate::hooks::link_path`]): the
     // wrapper then stays byte-identical across rebuilds and reinstalls.
     #[cfg(unix)]
     if let Some(link) = crate::hooks::link_path()
         && link.exists()
     {
-        return vec![link.display().to_string()];
+        return vec![sh_quote(&link.display().to_string())];
     }
-    if let Some(exe) = crate::hooks::running_exe() {
-        out.push(exe.display().to_string());
-        #[cfg(windows)]
-        if let Some(distro) = crate::wsl::default_distro()
-            && let Some(inside) = crate::wsl::to_wsl_path(&distro, &exe)
-        {
-            out.push(inside);
-        }
-    }
-    out
+    crate::hooks::running_exe()
+        .map(|exe| sh_quote(&exe.display().to_string()))
+        .into_iter()
+        .collect()
 }
 
 /// Write the marketplace into `dir`, touching only files whose bytes differ,
@@ -660,6 +684,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// A WSL account's launchers (the Windows build's) run the Linux
+    /// Giverny in the distribution, by its link expanded there, then by
+    /// `PATH`; never a `giverny.exe` (giverny#546). Run here, as `sh` would
+    /// run it inside the distribution.
+    #[cfg(unix)]
+    #[test]
+    fn the_wsl_launcher_runs_the_linux_giverny_in_the_distribution() {
+        let text = wrapper(&[LINUX_LINK_WORD.to_string()], "manage");
+        assert!(!text.contains(".exe"), "{text}");
+        let home = scratch("wsl-launcher");
+        let bin = home.join(".config/giverny/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let launcher = home.join("giverny-manage");
+        std::fs::write(&launcher, &text).unwrap();
+        let fake = bin.join("giverny");
+        std::fs::write(&fake, "#!/bin/sh\necho \"linux giverny: $*\"\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run = |xdg: Option<&Path>| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg(&launcher)
+                .args(["plan", "x"])
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin");
+            match xdg {
+                Some(x) => cmd.env("XDG_CONFIG_HOME", x),
+                None => cmd.env_remove("XDG_CONFIG_HOME"),
+            };
+            let out = cmd.output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout).to_string(),
+            )
+        };
+        assert_eq!(
+            run(None),
+            (Some(0), "linux giverny: manage plan x\n".to_string())
+        );
+        // `$XDG_CONFIG_HOME` moves it, as it moves Linux Giverny's own dir.
+        let (code, _) = run(Some(&home.join("elsewhere")));
+        assert_eq!(code, Some(127), "nothing there and nothing on PATH");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

@@ -343,6 +343,45 @@ pub fn claude_bin(distro: &str) -> Option<String> {
     }
 }
 
+/// The Linux Giverny inside a distribution, as a path there: Giverny's
+/// stable link (`${XDG_CONFIG_HOME:-~/.config}/giverny/bin/giverny`, which a
+/// Linux Giverny points at itself), else a `giverny` on a login shell's
+/// `PATH`. `None` when the distribution has neither, or did not answer.
+///
+/// A WSL account's `giverny manage`, `giverny eta` and `giverny hook` must
+/// run there, not as this `giverny.exe` through interop: they read `/proc`,
+/// start Linux commands, and take the session id Claude Code exports, which
+/// no `%WSLENV%` carries out (giverny#546).
+pub fn linux_giverny(distro: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        imp::linux_giverny(distro)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = distro;
+        None
+    }
+}
+
+/// What [`linux_giverny`] runs inside the distribution, as `sh -l` (where a
+/// `~/.local/bin` lands on `PATH`). Never a `giverny.exe`: `command -v`
+/// finds only the exact name.
+#[cfg(any(windows, test))]
+const LINUX_GIVERNY_SCRIPT: &str = r#"g="${XDG_CONFIG_HOME:-$HOME/.config}/giverny/bin/giverny"
+if [ -f "$g" ] && [ -x "$g" ]; then printf '%s\n' "$g"; exit 0; fi
+command -v giverny
+"#;
+
+/// The path [`LINUX_GIVERNY_SCRIPT`] printed, if it printed one.
+#[cfg(any(windows, test))]
+fn parse_linux_giverny(out: &str) -> Option<String> {
+    out.lines()
+        .map(str::trim)
+        .rfind(|l| l.starts_with('/'))
+        .map(str::to_string)
+}
+
 /// A Windows path as the distribution sees it.
 pub fn to_wsl_path(distro: &str, windows_path: &Path) -> Option<String> {
     #[cfg(windows)]
@@ -591,6 +630,18 @@ mod imp {
         capture(distro, &["sh", AT]).filter(|path| path.starts_with('/'))
     }
 
+    static GIVERNYS: LazyLock<Answers> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    /// [`super::linux_giverny`]: the script travels as a file, as
+    /// [`super::tab_cwds_in`]'s does, for the same reason.
+    pub fn linux_giverny(distro: &str) -> Option<String> {
+        cached(&GIVERNYS, distro, || {
+            const AT: &str = "/tmp/.giverny-which.sh";
+            std::fs::write(super::unc_path(distro, AT), super::LINUX_GIVERNY_SCRIPT).ok()?;
+            super::parse_linux_giverny(&capture(distro, &["sh", "-l", AT])?)
+        })
+    }
+
     pub use super::mnt_guess;
 }
 
@@ -692,6 +743,39 @@ mod tests {
             assert!(!tab.is_empty());
             assert!(cwd.starts_with('/'), "{cwd}");
         }
+    }
+
+    /// The Linux Giverny's finder runs in any `sh`, and names a path only:
+    /// login noise before it is skipped, and no answer is no Giverny.
+    #[cfg(unix)]
+    #[test]
+    fn the_linux_giverny_finder_runs() {
+        let home = std::env::temp_dir().join(format!("giverny-which-{}", std::process::id()));
+        let bin = home.join(".config/giverny/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let run = || {
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(LINUX_GIVERNY_SCRIPT)
+                .env("HOME", &home)
+                .env_remove("XDG_CONFIG_HOME")
+                .env("PATH", "/nonexistent")
+                .output()
+                .expect("sh");
+            parse_linux_giverny(&String::from_utf8_lossy(&out.stdout))
+        };
+        assert_eq!(run(), None, "no link, nothing on PATH");
+        let link = bin.join("giverny");
+        std::fs::write(&link, "#!/bin/sh\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&link, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(run(), Some(link.display().to_string()));
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(
+            parse_linux_giverny("Welcome to Ubuntu\n/usr/local/bin/giverny\n").as_deref(),
+            Some("/usr/local/bin/giverny")
+        );
+        assert_eq!(parse_linux_giverny(""), None);
     }
 
     /// The pid list rides along with the same sweep, and is not mistaken for
