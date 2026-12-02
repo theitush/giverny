@@ -100,7 +100,9 @@ fn windows_side(distro: &str, path: &Path) -> PathBuf {
     }
 }
 
-/// A Linux Giverny's saved tabs as tabs of `distro`, rail order kept.
+/// A Linux Giverny's saved tabs as tabs of `distro`, in its rail order:
+/// category by category, so the categories made for them come in the
+/// order they had there.
 ///
 /// The folder stays the unix one — a WSL tab's is ([`Tab::wsl_distro`]) —
 /// and everything Giverny itself opens from Windows (the account, the
@@ -109,36 +111,34 @@ fn windows_side(distro: &str, path: &Path) -> PathBuf {
 /// and a split row comes over as its terminals, one row each.
 pub fn incoming(save: &SaveState, distro: &str) -> Vec<Incoming> {
     let ws = &save.workspace;
-    ws.tabs
+    ws.categories
         .iter()
-        .filter(|t| t.bg_job.is_none())
-        .filter_map(|t| {
-            let cat = ws.category(t.category)?;
-            Some(Incoming {
-                wsl_id: t.id.0,
-                category: IncomingCategory {
-                    name: cat.name.clone(),
-                    color_index: cat.color_index,
-                    collapsed: cat.collapsed,
-                    profile_dir: cat.profile_dir.as_deref().map(|p| windows_side(distro, p)),
-                },
-                tab: Tab {
-                    claude_config_dir: t
-                        .claude_config_dir
-                        .as_deref()
-                        .map(|p| windows_side(distro, p)),
-                    git_repo: t.git_repo.as_deref().map(|p| windows_side(distro, p)),
-                    wsl_distro: Some(distro.to_string()),
-                    agent_session: t.agent_session.clone().map(|mut s| {
-                        s.wsl_distro = Some(distro.to_string());
-                        s
-                    }),
-                    bg_job: None,
-                    group: None,
-                    ..t.clone()
-                },
-                snapshot: None,
-            })
+        .flat_map(|cat| ws.tabs_in(cat.id).map(move |t| (cat, t)))
+        .filter(|(_, t)| t.bg_job.is_none())
+        .map(|(cat, t)| Incoming {
+            wsl_id: t.id.0,
+            category: IncomingCategory {
+                name: cat.name.clone(),
+                color_index: cat.color_index,
+                collapsed: cat.collapsed,
+                profile_dir: cat.profile_dir.as_deref().map(|p| windows_side(distro, p)),
+            },
+            tab: Tab {
+                claude_config_dir: t
+                    .claude_config_dir
+                    .as_deref()
+                    .map(|p| windows_side(distro, p)),
+                git_repo: t.git_repo.as_deref().map(|p| windows_side(distro, p)),
+                wsl_distro: Some(distro.to_string()),
+                agent_session: t.agent_session.clone().map(|mut s| {
+                    s.wsl_distro = Some(distro.to_string());
+                    s
+                }),
+                bg_job: None,
+                group: None,
+                ..t.clone()
+            },
+            snapshot: None,
         })
         .collect()
 }
@@ -577,8 +577,14 @@ mod tests {
     /// the account and repository named as Windows opens them.
     #[test]
     fn a_linux_tab_comes_over_as_a_tab_of_the_distribution() {
-        let got = incoming(&linux_save(), "Ubuntu");
+        let mut save = linux_save();
+        // Rail order is the categories' order, whatever order the tabs
+        // were made in.
+        save.workspace.categories.reverse();
+        let got = incoming(&save, "Ubuntu");
         assert_eq!(got.len(), 2, "the background agent's tab stays behind");
+        assert_eq!(got[0].category.name, "work");
+        let got: Vec<Incoming> = got.into_iter().rev().collect();
         let a = &got[0];
         assert_eq!(a.category.name, "main");
         assert_eq!(a.tab.wsl_distro.as_deref(), Some("Ubuntu"));

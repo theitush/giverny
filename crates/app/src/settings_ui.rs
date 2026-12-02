@@ -1213,49 +1213,56 @@ fn wsl_import_block(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>, c: 
     };
     ui.add_space(18.0);
     heading(ui, "from Giverny in WSL", c);
-    note(
-        ui,
-        "Settings, saved tabs and manager history from a Linux Giverny.          The WSL side is left as it is; running it again brings only what is new."
-            .into(),
-    );
-    ui.add_space(6.0);
-    if let Some(plan) = &imp.plan {
-        ui.label(mono(format!(
-            "from {} ({}):",
-            plan.source.distro,
-            plan.source.dir.display()
-        )));
-        for line in plan.summary() {
-            ui.label(mono(format!("  {line}")));
-        }
+    // Wrapped to what is in view: the rows above (a long config path) can
+    // make this column wider than the screen.
+    let in_view = (ui.clip_rect().right() - ui.cursor().left() - 12.0).max(200.0);
+    ui.scope(|ui| {
+        ui.set_max_width(in_view);
+        note(
+            ui,
+            "Settings, saved tabs and manager history from a Linux Giverny.".into(),
+        );
+        note(
+            ui,
+            "The WSL side is left as it is; running it again brings only what is new.".into(),
+        );
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            if ui.button(mono("import".into())).clicked() {
-                actions.push(Action::WslImportRun);
+        if let Some(plan) = &imp.plan {
+            let from = giverny_claude::wsl::split_unc(&plan.source.dir)
+                .map_or_else(|| plan.source.dir.display().to_string(), |(_, unix)| unix);
+            ui.label(mono(format!("from {}, {from}:", plan.source.distro)));
+            for line in plan.summary() {
+                ui.label(mono(line));
             }
-            if ui.button(mono("cancel".into())).clicked() {
-                actions.push(Action::WslImportCancel);
-            }
-        });
-    } else if imp.planning() {
-        note(ui, "looking at what it has…".into());
-    } else {
-        for source in sources {
-            if ui
-                .button(mono(format!(
-                    "import from Giverny in WSL ({})…",
-                    source.distro
-                )))
-                .on_hover_text(source.dir.display().to_string())
-                .clicked()
-            {
-                actions.push(Action::WslImportAsk(source.clone()));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button(mono("import".into())).clicked() {
+                    actions.push(Action::WslImportRun);
+                }
+                if ui.button(mono("cancel".into())).clicked() {
+                    actions.push(Action::WslImportCancel);
+                }
+            });
+        } else if imp.planning() {
+            note(ui, "looking at what it has…".into());
+        } else {
+            for source in sources {
+                if ui
+                    .button(mono(format!(
+                        "import from Giverny in WSL ({})…",
+                        source.distro
+                    )))
+                    .on_hover_text(source.dir.display().to_string())
+                    .clicked()
+                {
+                    actions.push(Action::WslImportAsk(source.clone()));
+                }
             }
         }
-    }
-    for line in &imp.status {
-        note(ui, line.clone());
-    }
+        for line in &imp.status {
+            note(ui, line.clone());
+        }
+    });
 }
 
 fn footer(ui: &mut egui::Ui, actions: &mut Vec<Action>, close: &mut bool, c: Chrome) {

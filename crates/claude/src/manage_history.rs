@@ -272,13 +272,20 @@ pub fn load(file: &Path) -> Vec<Record> {
 
 /// Another history's lines merged into `ours` (giverny#549): the whole
 /// file, oldest first by when each task ended, and how many lines were new.
-/// A line is the same task's when key, session and start agree — what
-/// one landing writes once — so merging the same history again adds
-/// nothing. Lines of theirs that do not parse are left behind; ours are
+/// A line is the same as one already there when key, session, start and
+/// end all agree — one landing; a task reopened and landed again is a
+/// second line, as it is in the history it came from — so merging the same
+/// history again adds nothing. Lines of theirs that do not parse are left behind; ours are
 /// kept as they are.
 pub fn merge(ours: &str, theirs: &str) -> (String, usize) {
-    fn id(r: &Record) -> (String, Option<String>, Option<String>) {
-        (r.key.clone(), r.session.clone(), r.started.clone())
+    type Id = (String, Option<String>, Option<String>, Option<String>);
+    fn id(r: &Record) -> Id {
+        (
+            r.key.clone(),
+            r.session.clone(),
+            r.started.clone(),
+            r.ended.clone(),
+        )
     }
     let mut lines: Vec<(Option<String>, String)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -782,21 +789,23 @@ mod tests {
             line("g#3", "2026-10-03T10:00:00Z", "2026-10-03T11:00:00Z"),
             "not json".to_string(),
             line("g#4", "2026-10-04T10:00:00Z", "2026-10-04T11:00:00Z"),
+            // g#4 reopened and landed again: a landing of its own.
+            line("g#4", "2026-10-04T10:00:00Z", "2026-10-04T12:00:00Z"),
         ]
         .join("\n");
         let (merged, added) = merge(&ours, &theirs);
-        assert_eq!(added, 2);
+        assert_eq!(added, 3);
         let keys: Vec<String> = merged
             .lines()
             .map(|l| serde_json::from_str::<Record>(l).unwrap().key)
             .collect();
-        assert_eq!(keys, ["g#1", "g#2", "g#3", "g#4"]);
+        assert_eq!(keys, ["g#1", "g#2", "g#3", "g#4", "g#4"]);
         let (again, added) = merge(&merged, &theirs);
         assert_eq!(added, 0);
         assert_eq!(again, merged);
         // Into nothing: theirs, as it was, less what does not parse.
         let (fresh, added) = merge("", &theirs);
-        assert_eq!(added, 3);
+        assert_eq!(added, 4);
         assert!(!fresh.contains("not json"));
     }
 
