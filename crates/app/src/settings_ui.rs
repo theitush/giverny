@@ -298,7 +298,9 @@ fn row(
 
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.set_width(230.0);
+            // Narrower in a narrow window, so the value column keeps room
+            // to wrap in.
+            ui.set_width((ui.available_width() - 260.0).clamp(140.0, 230.0));
             ui.label(RichText::new(def.label).font(FontId::monospace(12.5)));
             // The key, so the screen teaches the file.
             ui.label(
@@ -520,7 +522,8 @@ fn list_widget(
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut buf)
                     .hint_text("add…")
-                    .desired_width(ui.available_width().min(160.0))
+                    // Room left for its `+` beside it.
+                    .desired_width((ui.available_width() - 28.0).clamp(40.0, 160.0))
                     .font(FontId::monospace(12.0)),
             );
             if resp.changed() {
