@@ -921,10 +921,35 @@ fn exe_for(settings_path: &Path) -> String {
         && let Ok(exe) = std::env::current_exe()
         && let Some(inside) = crate::wsl::to_wsl_path(&distro, &exe)
     {
-        return shell_quote(&inside);
+        return wsl_launcher(&inside);
     }
     let _ = settings_path;
     exe_path()
+}
+
+/// The start of a hook or status line command in a WSL account of the
+/// Windows app: the distribution's own Linux Giverny when it has one (the
+/// link a Linux Giverny keeps, else `giverny` on `PATH`, as
+/// [`crate::wsl::linux_giverny`] looks), else `exe` — this `giverny.exe` as
+/// the distribution names it — through interop.
+///
+/// Claude Code runs the status line every second and the relay on every
+/// event, in every session. Through interop each run is a Windows process
+/// start, a vmbus channel, a udev worker and a 9P round trip: about 0.5 s
+/// and a burst of system CPU each, which with a handful of sessions stalled
+/// the whole machine (giverny#556). The Linux one costs a fork. It reaches
+/// the app the same way: `GIVERNY_HOOK_SPOOL`, which the tab sets, names
+/// the app's own spool ([`spool_from_env`]).
+///
+/// Decided by the shell each run, not here, so the command is the same
+/// string on every start, whether or not the distribution has answered yet,
+/// and a Linux Giverny installed or removed later is picked up at once.
+#[cfg(any(windows, test))]
+fn wsl_launcher(exe: &str) -> String {
+    format!(
+        r#"G="${{XDG_CONFIG_HOME:-$HOME/.config}}/giverny/bin/giverny"; [ -x "$G" ] || G=$(command -v giverny) || G={}; exec "$G""#,
+        shell_quote(exe)
+    )
 }
 
 /// A path as one word for the shell Claude Code runs hook commands with.
@@ -1313,7 +1338,17 @@ pub fn viewing_of(spool: &Path, tab_id: &str) -> Option<Viewing> {
 /// Where the app leaves its chrome's accent colour for the status line: beside
 /// its socket, so a test instance's stays its own.
 pub fn statusline_accent_path() -> PathBuf {
-    socket_path().with_extension("accent")
+    match spool_from_env() {
+        Some(spool) => statusline_accent_beside(&spool),
+        None => socket_path().with_extension("accent"),
+    }
+}
+
+/// Where the Windows app leaves its accent for the status lines of its WSL
+/// tabs: beside the spool it names them ([`SPOOL_ENV`]), since its socket's
+/// directory is not theirs to read (giverny#556).
+pub fn statusline_accent_beside(spool: &Path) -> PathBuf {
+    spool.with_file_name("statusline.accent")
 }
 
 /// Record the app's accent colour (`#rrggbb`) for the status line to draw a
@@ -2246,6 +2281,46 @@ mod tests {
                 .trim_end()
                 .ends_with("statusline")
         );
+    }
+
+    /// A WSL account's commands run the distribution's Linux Giverny when
+    /// there is one, and the Windows app's `giverny.exe` only when there is
+    /// not (giverny#556).
+    #[cfg(unix)]
+    #[test]
+    fn a_wsl_account_runs_the_linux_giverny_first() {
+        let d = std::env::temp_dir().join(format!("giverny-wsl-launch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let bin = d.join("cfg/giverny/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = d.join("giverny exe");
+        std::fs::write(&exe, "#!/bin/sh\necho exe \"$@\"\n").unwrap();
+        let run = |cmd: &str| {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .env("XDG_CONFIG_HOME", d.join("cfg"))
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cmd = format!(
+            "{} relay --subagent-line",
+            wsl_launcher(&exe.to_string_lossy())
+        );
+        assert!(cmd.contains("giverny") && cmd.ends_with(SUBAGENT_LINE_FLAG));
+        assert_eq!(run(&cmd), "exe relay --subagent-line");
+        let linux = bin.join("giverny");
+        std::fs::write(&linux, "#!/bin/sh\necho linux \"$@\"\n").unwrap();
+        std::fs::set_permissions(&linux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(run(&cmd), "linux relay --subagent-line");
+        let status = format!("{} statusline", wsl_launcher(&exe.to_string_lossy()));
+        assert!(is_our_statusline(&status));
+        assert_eq!(run(&status), "linux statusline");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[cfg(unix)]

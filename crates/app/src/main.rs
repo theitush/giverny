@@ -100,13 +100,39 @@ fn category_for_agent(ws: &mut Workspace, cwd: Option<&Path>) -> CategoryId {
 }
 
 /// Leave the chrome's accent beside the socket, where each tab's status line
-/// takes the colour its manager's name is drawn in (giverny#330).
+/// takes the colour its manager's name is drawn in (giverny#330). On Windows
+/// also beside the spool, where a WSL tab's Linux status line looks
+/// (giverny#556).
 fn record_accent(chrome: &chrome::Chrome) {
     let c = chrome.accent;
-    let path = giverny_claude::hooks::statusline_accent_path();
-    if let Err(err) = giverny_claude::hooks::write_statusline_accent(&path, [c.r(), c.g(), c.b()]) {
-        tracing::debug!("accent: {}: {err}", path.display());
+    let mut paths = vec![giverny_claude::hooks::statusline_accent_path()];
+    if cfg!(windows) {
+        paths.push(giverny_claude::hooks::statusline_accent_beside(
+            &Paths::default_dirs().hook_spool(),
+        ));
     }
+    for path in paths {
+        if let Err(err) =
+            giverny_claude::hooks::write_statusline_accent(&path, [c.r(), c.g(), c.b()])
+        {
+            tracing::debug!("accent: {}: {err}", path.display());
+        }
+    }
+}
+
+/// The spool a hook delivers to and the Giverny config beside it: the ones
+/// the tab names ([`giverny_claude::hooks::spool_from_env`]) when it names
+/// one — a Windows app's WSL tab, whose Linux relay writes straight to that
+/// app's spool and reads that app's settings (giverny#556) — else this
+/// Giverny's own.
+fn hook_spool_and_base() -> (PathBuf, PathBuf) {
+    let paths = Paths::default_dirs();
+    if let Some(spool) = giverny_claude::hooks::spool_from_env()
+        && let Some(base) = spool.parent().and_then(Path::parent)
+    {
+        return (spool.clone(), base.to_path_buf());
+    }
+    (paths.hook_spool(), paths.base().to_path_buf())
 }
 
 /// The theme a name means right now. Only Rouen cares when now is: its light
@@ -595,16 +621,13 @@ fn main() -> eframe::Result {
     // Subcommands that never open a window.
     match std::env::args().nth(1).as_deref() {
         Some("relay") => {
-            let paths = Paths::default_dirs();
+            let (spool, base) = hook_spool_and_base();
             if std::env::args().nth(2).as_deref() == Some(giverny_claude::hooks::SUBAGENT_LINE_FLAG)
             {
-                let cfg = config::load(paths.base());
-                giverny_claude::hooks::run_subagent_line(
-                    &paths.hook_spool(),
-                    management_panel_on(&cfg),
-                );
+                let cfg = config::load(&base);
+                giverny_claude::hooks::run_subagent_line(&spool, management_panel_on(&cfg));
             } else {
-                giverny_claude::hooks::run_relay(&paths.hook_spool());
+                giverny_claude::hooks::run_relay(&spool);
             }
             return Ok(());
         }
@@ -616,7 +639,7 @@ fn main() -> eframe::Result {
             return Ok(());
         }
         Some("statusline") => {
-            giverny_claude::hooks::run_statusline(&Paths::default_dirs().hook_spool());
+            giverny_claude::hooks::run_statusline(&hook_spool_and_base().0);
             return Ok(());
         }
         Some("welcome") => {
