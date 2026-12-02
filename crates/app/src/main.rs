@@ -35,6 +35,7 @@ mod walk_log;
 mod wayland_dnd;
 mod windows;
 mod worker_page;
+mod wsl_import;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 mod wslg;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
@@ -1069,6 +1070,12 @@ pub enum Action {
     SetSetting(String, giverny_core::settings::Value),
     /// Open config.toml in $EDITOR, in a tab.
     EditConfig,
+    /// Work out what importing from this WSL Giverny would bring
+    /// (`wsl_import`, giverny#549), to show before anything is done.
+    WslImportAsk(wsl_import::Source),
+    /// Do the import on screen; or put it away.
+    WslImportRun,
+    WslImportCancel,
     /// Attach a tab to a background agent: its directory, its account, its
     /// conversation.
     AttachJob(Box<giverny_claude::jobs::Job>),
@@ -1515,6 +1522,8 @@ pub struct App {
     /// Theme-derived colours for Giverny's own chrome.
     pub chrome: chrome::Chrome,
     pub settings: Option<settings_ui::SettingsState>,
+    /// Settings → about's import from a Linux Giverny in WSL (giverny#549).
+    pub wsl_import: wsl_import::Importer,
     pub keys_overlay: Option<keymap::KeysOverlay>,
     capture: Option<capture::Capture>,
     /// Last scrollback written per live tab.
@@ -2452,6 +2461,7 @@ impl App {
             update_stalled: false,
             chrome,
             settings: None,
+            wsl_import: wsl_import::Importer::default(),
             keys_overlay: None,
             capture: capture::Capture::from_env(),
             snapshots: HashMap::new(),
@@ -3059,6 +3069,16 @@ impl App {
                 }
                 self.job_ends.start(ctx, id, dir, how);
             }
+            Action::WslImportAsk(source) => {
+                let here = wsl_import::Here {
+                    paths: self.paths.clone(),
+                    feed_dir: giverny_claude::feed::feed_dir(),
+                    ws: self.ws.clone(),
+                };
+                self.wsl_import.ask(source, here, ctx);
+            }
+            Action::WslImportCancel => self.wsl_import.plan = None,
+            Action::WslImportRun => self.run_wsl_import(ctx),
             Action::EditConfig => {
                 let editor = std::env::var("VISUAL")
                     .or_else(|_| std::env::var("EDITOR"))
@@ -3299,11 +3319,18 @@ impl App {
         // second one here, listing only the tab identity, won over the
         // first and left the rest behind).
         let saved_in = saved.and_then(|s| Some((s.wsl_distro.clone()?, s.cwd.clone())));
+        // A tab last seen inside a distribution — or brought over from a
+        // Linux Giverny there (giverny#549) — opens in it again: its folder
+        // and the conversation it resumes are that distribution's.
+        let tab_in = self.ws.tab(id).and_then(|t| t.wsl_distro.clone());
         let mut shape = self.tab_shape(
             profile_dir,
             category,
             was_in.as_deref(),
-            saved_in.as_ref().map(|(distro, _)| distro.as_str()),
+            saved_in
+                .as_ref()
+                .map(|(distro, _)| distro.as_str())
+                .or(tab_in.as_deref()),
         );
         if let Some((distro, cwd)) = &saved_in {
             shape.shell = Some(wsl_shell(
@@ -4859,6 +4886,44 @@ impl App {
             self.held
                 .insert(id, walk::Preview::new(id, dump.as_deref()));
         }
+    }
+
+    /// Carry out the import the settings screen showed (giverny#549): the
+    /// files, then the tabs, which join the running workspace and start the
+    /// way a restored tab does when first shown.
+    fn run_wsl_import(&mut self, ctx: &egui::Context) {
+        let Some(plan) = self.wsl_import.plan.take() else {
+            return;
+        };
+        let mut said = wsl_import::write_files(&plan, &self.paths);
+        if plan.config.is_some() {
+            self.reload_config(ctx);
+            self.cfg_mtime = config_mtime(&self.paths);
+        }
+        let distro = plan.source.distro.clone();
+        let done = wsl_import::read_record(&self.paths, &distro);
+        let fresh = wsl_import::still_new(&plan.tabs, &self.ws, &done);
+        let made = wsl_import::adopt(&mut self.ws, &fresh);
+        for (inc, (_, id)) in fresh.iter().zip(&made) {
+            // A fresh id can still name an old tab's leftovers.
+            history::remove(&self.paths, *id);
+            match &inc.snapshot {
+                Some(screen) => {
+                    let _ = state::save_snapshot(&self.paths, *id, screen);
+                }
+                None => state::remove_snapshot(&self.paths, *id),
+            }
+        }
+        wsl_import::note_imported(&self.paths, &distro, made.iter().map(|(w, _)| *w));
+        if !made.is_empty() {
+            said.push(format!("tabs: {} opened in {distro}", made.len()));
+            self.state_dirty = true;
+        }
+        tracing::info!("imported from WSL {distro}: {}", said.join("; "));
+        if said.is_empty() {
+            said.push("nothing new to bring over".into());
+        }
+        self.wsl_import.status = said;
     }
 
     /// Queue the auto-resume command for a freshly restored tab.

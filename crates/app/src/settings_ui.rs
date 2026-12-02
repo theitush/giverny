@@ -108,6 +108,10 @@ pub fn settings_ui(app: &mut App, ui: &mut egui::Ui) -> Vec<Action> {
         }
     });
 
+    app.wsl_import.poll();
+    if state.section == Section::About {
+        app.wsl_import.scan(&ctx);
+    }
     let cfg = app.cfg.clone();
     let c = app.chrome;
     let machine = machine(&ctx);
@@ -1186,6 +1190,71 @@ fn about_section(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>, c: Chr
         .clicked()
     {
         actions.push(Action::EditConfig);
+    }
+    wsl_import_block(app, ui, actions, c);
+}
+
+/// "import from Giverny in WSL" (giverny#549): only on Windows, and only
+/// when a distribution has a Linux Giverny's folder. It says what it will
+/// bring first, and does it on a second click.
+fn wsl_import_block(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>, c: Chrome) {
+    let imp = &app.wsl_import;
+    let sources = imp.sources.as_deref().unwrap_or_default();
+    if sources.is_empty() && imp.plan.is_none() && imp.status.is_empty() {
+        return;
+    }
+    let mono = |text: String| RichText::new(text).font(FontId::monospace(11.5));
+    let note = |ui: &mut egui::Ui, text: String| {
+        ui.label(
+            RichText::new(text)
+                .font(FontId::monospace(10.5))
+                .color(c.dim),
+        );
+    };
+    ui.add_space(18.0);
+    heading(ui, "from Giverny in WSL", c);
+    note(
+        ui,
+        "Settings, saved tabs and manager history from a Linux Giverny.          The WSL side is left as it is; running it again brings only what is new."
+            .into(),
+    );
+    ui.add_space(6.0);
+    if let Some(plan) = &imp.plan {
+        ui.label(mono(format!(
+            "from {} ({}):",
+            plan.source.distro,
+            plan.source.dir.display()
+        )));
+        for line in plan.summary() {
+            ui.label(mono(format!("  {line}")));
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button(mono("import".into())).clicked() {
+                actions.push(Action::WslImportRun);
+            }
+            if ui.button(mono("cancel".into())).clicked() {
+                actions.push(Action::WslImportCancel);
+            }
+        });
+    } else if imp.planning() {
+        note(ui, "looking at what it has…".into());
+    } else {
+        for source in sources {
+            if ui
+                .button(mono(format!(
+                    "import from Giverny in WSL ({})…",
+                    source.distro
+                )))
+                .on_hover_text(source.dir.display().to_string())
+                .clicked()
+            {
+                actions.push(Action::WslImportAsk(source.clone()));
+            }
+        }
+    }
+    for line in &imp.status {
+        note(ui, line.clone());
     }
 }
 

@@ -35,6 +35,12 @@ On Windows, Claude Code usually lives in a WSL distribution, and `~/.claude` the
 
 A tab whose category names a WSL account opens in that account's distribution. `giverny doctor` prints, per distribution, the `claude` it found and the account directory.
 
+**Moving over from a Linux Giverny in WSL.** Settings → about → *import from Giverny in WSL*, shown when a distribution has a `~/.config/giverny`, brings its settings, saved tabs and manager history to the Windows Giverny. It first says what it will bring, writes nothing on the WSL side, and a second run brings only what is new:
+
+- **Settings:** its `config.toml` replaces this one (kept as `config.toml.before-import`), except the options that belong to the install — `behavior.windows_shell`, `behavior.prefer_x11`, `behavior.extra_profile_dirs`, `codex.executable`, `codex.home`, `font.family` — which stay as they are. Keys this build does not know are left out.
+- **Tabs:** each saved tab opens as a tab of that distribution, in its folder, category and name, its conversation resumed and its last screen shown. A split row comes over as its terminals.
+- **Manager history:** `history.jsonl` is merged in time order without duplicates, and the `names/` and `agent-etas/` files this side lacks are copied; the live feed files stay. From then on the Linux `giverny manage` in WSL tabs writes to the Windows feeds (`GIVERNY_FEED_DIR`, through `%WSLENV%`).
+
 ## Resume
 
 Tabs remember `(session id, config dir)`. On restore Giverny finds the transcript on disk (searching every profile, so a lost account association self-heals), reads the conversation's own recorded `cwd` from it, and injects:

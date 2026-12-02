@@ -1102,6 +1102,156 @@ pub fn write(base: &Path, def: &SettingDef, value: &Value) -> anyhow::Result<()>
     write_atomic(&path, doc.to_string().as_bytes())
 }
 
+/// Options that belong to the install rather than to the person, kept as
+/// they are when another Giverny's settings are brought in (giverny#549): a
+/// shell only Windows has, an X11 switch only Linux has, and paths and font
+/// names that name things on one system and not the other.
+pub const PER_INSTALL: &[&str] = &[
+    "behavior.windows_shell",
+    "behavior.prefer_x11",
+    "behavior.extra_profile_dirs",
+    "codex.executable",
+    "codex.home",
+    "font.family",
+];
+
+/// Another Giverny's `config.toml`, made into this one's.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Imported {
+    /// The new file: theirs, comments and all, less what this build cannot
+    /// read, with this install's [`PER_INSTALL`] options put back.
+    pub text: String,
+    /// Options whose value it changes, by key.
+    pub changed: Vec<String>,
+    /// Keys of theirs left out: unknown to this build (an unknown key makes
+    /// the file fail to load, giverny#130), or holding a value it cannot take.
+    pub dropped: Vec<String>,
+}
+
+/// Bring `theirs` (another Giverny's `config.toml`) over `ours` (this one's,
+/// `None` when there is none yet). Everything comes from theirs except
+/// [`PER_INSTALL`], which stays as ours has it; what this build does not
+/// know is dropped rather than written. `Err` only when theirs is not TOML.
+pub fn import(theirs: &str, ours: Option<&str>) -> Result<Imported, String> {
+    let defaults = Config::default();
+    let parsed = config::parse_over(theirs, &defaults).map_err(|e| e.to_string())?;
+    let mut doc: toml_edit::DocumentMut = theirs.parse().map_err(|e| format!("{e}"))?;
+    let mut dropped: Vec<String> = parsed
+        .unknown
+        .iter()
+        .cloned()
+        .chain(parsed.invalid.iter().map(|(key, _)| key.clone()))
+        .collect();
+    for key in &dropped {
+        remove_key(&mut doc, key);
+    }
+    let own = ours.and_then(|t| t.parse::<toml_edit::DocumentMut>().ok());
+    // A value of ours this build cannot take is not worth keeping either.
+    let own_invalid = ours
+        .and_then(|t| config::parse_over(t, &defaults).ok())
+        .map(|p| p.invalid)
+        .unwrap_or_default();
+    for key in PER_INSTALL {
+        remove_key(&mut doc, key);
+        let bad = own_invalid
+            .iter()
+            .any(|(k, _)| k == key || key.starts_with(&format!("{k}.")));
+        if let Some(value) = own
+            .as_ref()
+            .and_then(|d| get_value(d, key))
+            .filter(|_| !bad)
+        {
+            set_value(&mut doc, key, value);
+        }
+    }
+    let text = doc.to_string();
+    let after = config::parse_over(&text, &defaults).map_err(|e| e.to_string())?;
+    // Nothing above should leave anything unreadable; should it, it goes
+    // too rather than into the file.
+    if !after.unknown.is_empty() || !after.invalid.is_empty() {
+        let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+        for key in after
+            .unknown
+            .iter()
+            .chain(after.invalid.iter().map(|(k, _)| k))
+        {
+            remove_key(&mut doc, key);
+            dropped.push(key.clone());
+        }
+        return finish(doc.to_string(), ours, dropped);
+    }
+    finish(text, ours, dropped)
+}
+
+fn finish(text: String, ours: Option<&str>, dropped: Vec<String>) -> Result<Imported, String> {
+    let defaults = Config::default();
+    let new = config::parse_over(&text, &defaults)
+        .map_err(|e| e.to_string())?
+        .config;
+    let old = ours
+        .and_then(|t| config::parse_over(t, &defaults).ok())
+        .map(|p| p.config)
+        .unwrap_or_default();
+    let changed = SETTINGS
+        .iter()
+        .filter(|d| current(&old, d) != current(&new, d))
+        .map(|d| d.key.to_string())
+        .collect();
+    Ok(Imported {
+        text,
+        changed,
+        dropped,
+    })
+}
+
+/// The plain value at a dotted path, through tables, inline or not.
+fn get_value(doc: &toml_edit::DocumentMut, key: &str) -> Option<toml_edit::Value> {
+    let mut item = doc.as_item();
+    for part in key.split('.') {
+        item = item.get(part)?;
+    }
+    item.as_value().cloned()
+}
+
+/// Take the key at a dotted path out of the document, wherever it sits.
+fn remove_key(doc: &mut toml_edit::DocumentMut, key: &str) {
+    let parts: Vec<&str> = key.split('.').collect();
+    let Some((leaf, parents)) = parts.split_last() else {
+        return;
+    };
+    let mut item = doc.as_item_mut();
+    for part in parents {
+        let Some(next) = item.get_mut(*part) else {
+            return;
+        };
+        item = next;
+    }
+    if let Some(table) = item.as_table_like_mut() {
+        table.remove(leaf);
+    }
+}
+
+/// Set a plain value at a dotted path, making the tables above it.
+fn set_value(doc: &mut toml_edit::DocumentMut, key: &str, value: toml_edit::Value) {
+    let parts: Vec<&str> = key.split('.').collect();
+    let Some((leaf, parents)) = parts.split_last() else {
+        return;
+    };
+    let mut node = doc.as_table_mut() as &mut dyn toml_edit::TableLike;
+    for (i, part) in parents.iter().enumerate() {
+        if node.get(part).is_none() {
+            let mut table = toml_edit::Table::new();
+            table.set_implicit(i + 1 < parents.len());
+            node.insert(part, toml_edit::Item::Table(table));
+        }
+        let Some(next) = node.get_mut(part).and_then(|i| i.as_table_like_mut()) else {
+            return;
+        };
+        node = next;
+    }
+    node.insert(leaf, toml_edit::Item::Value(value));
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -1201,6 +1351,61 @@ pub fn markdown() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// giverny#549: theirs wins, ours keeps what is the install's, and
+    /// nothing this build cannot read reaches the file.
+    #[test]
+    fn an_import_takes_theirs_keeps_our_install_and_drops_the_unknown() {
+        let theirs = "# my settings\n\
+             [font]\nfamily = \"DejaVu Sans Mono\"\nsize = 12.0\n\
+             [theme]\nname = \"ink\"  # the dark one\n\
+             [behavior]\nprefer_x11 = true\nscrollback_lines = 5000\n\
+             extra_profile_dirs = [\"/home/me/.claude-work\"]\n\
+             from_the_future = 1\n\
+             [rail]\nanimate = \"sometimes\"\n\
+             [someday]\nwhat = true\n";
+        let ours = "[behavior]\nwindows_shell = \"powershell\"\nscrollback_lines = 20000\n\
+             extra_profile_dirs = ['C:\\Users\\me\\.claude-work']\n\
+             [font]\nfamily = \"Cascadia Mono\"\n";
+        let got = import(theirs, Some(ours)).unwrap();
+        let (cfg, unknown) = config::parse(&got.text).expect("the new file loads");
+        assert!(unknown.is_empty(), "{unknown:?}");
+        assert_eq!(cfg.theme.name, "ink");
+        assert_eq!(cfg.font.size, 12.0);
+        assert_eq!(cfg.behavior.scrollback_lines, 5000);
+        // The install's own, as they were here.
+        assert_eq!(cfg.behavior.windows_shell, config::WindowsShell::Powershell);
+        assert_eq!(cfg.font.family, "Cascadia Mono");
+        assert_eq!(
+            cfg.behavior.extra_profile_dirs,
+            vec![std::path::PathBuf::from(r"C:\Users\me\.claude-work")]
+        );
+        // Theirs, absent here: back to the default, not carried over.
+        assert!(!cfg.behavior.prefer_x11);
+        // Unknown keys and a value that does not fit go; comments stay.
+        for key in ["behavior.from_the_future", "someday", "rail.animate"] {
+            assert!(got.dropped.iter().any(|d| d == key), "{key}: {got:?}");
+        }
+        assert!(!got.text.contains("from_the_future") && !got.text.contains("someday"));
+        assert!(got.text.contains("# the dark one"));
+        assert!(got.changed.iter().any(|k| k == "theme.name"));
+        assert!(got.changed.iter().any(|k| k == "behavior.scrollback_lines"));
+        assert!(!got.changed.iter().any(|k| k == "behavior.windows_shell"));
+        // Twice is once: importing over the result changes nothing more.
+        let again = import(theirs, Some(&got.text)).unwrap();
+        assert_eq!(again.text, got.text);
+        assert!(again.changed.is_empty(), "{:?}", again.changed);
+    }
+
+    #[test]
+    fn an_import_with_nothing_here_yet_still_leaves_out_the_install_keys() {
+        let theirs = "[behavior]\nprefer_x11 = true\nnotifications = false\n";
+        let got = import(theirs, None).unwrap();
+        let (cfg, _) = config::parse(&got.text).unwrap();
+        assert!(!cfg.behavior.prefer_x11);
+        assert!(!cfg.behavior.notifications);
+        assert!(import("not = [toml", None).is_err());
+    }
 
     #[test]
     fn generated_template_parses_to_exactly_the_defaults() {
