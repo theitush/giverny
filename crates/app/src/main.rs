@@ -30,6 +30,7 @@ mod translucency;
 mod update;
 mod view_header;
 mod walk;
+mod walk_log;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 mod wayland_dnd;
 mod windows;
@@ -1607,6 +1608,13 @@ struct AttachJob {
     /// the timing line a finished walk logs (giverny#495).
     times: Vec<(&'static str, Duration)>,
     keys: usize,
+    /// The plugin's Button clicks sent.
+    clicks: usize,
+    /// What the walk did when, from [`Self::started`] (the `walk +…` debug
+    /// lines): kept for its line in the walk log ([`walk_log`]).
+    events: Vec<String>,
+    /// Events past [`walk_log::MAX_EVENTS`], counted, not kept.
+    more_events: usize,
     /// The relay has been told it may hide the strip's rows again, and
     /// the nudge set on bringing that forward.
     hide_asked: bool,
@@ -1667,8 +1675,49 @@ impl AttachJob {
             phase: "start",
             times: vec![("start", Duration::ZERO)],
             keys: 0,
+            clicks: 0,
+            events: Vec::new(),
+            more_events: 0,
             hide_asked: false,
         }
+    }
+
+    /// One step of the walk, `at` from its start: a debug line, and an
+    /// event in its line of the walk log.
+    fn note(&mut self, at: Duration, what: impl Into<String>) {
+        let what = what.into();
+        tracing::debug!("walk +{at:?}: {what}");
+        if self.events.len() < walk_log::MAX_EVENTS {
+            self.events.push(format!("+{at:.0?} {what}"));
+        } else {
+            self.more_events += 1;
+        }
+    }
+
+    /// The walk's line in the walk log, once it has ended as `outcome`:
+    /// `2026-12-02T09:52:08.123Z tab 1 → main by the plugin: stopped TimedOut
+    /// in landing after 3.3s | start 9ms, ask 400ms, …; 0 keys, 2 clicks |
+    /// +9ms start -> ask; …`.
+    fn log_line(&self, outcome: &str) -> String {
+        let route = if self.driver.on_plugin_route() {
+            "by the plugin"
+        } else if self.events.iter().any(|e| e.ends_with(" by the strip")) {
+            "by the strip, after the plugin"
+        } else {
+            "by the strip"
+        };
+        format!(
+            "{} tab {} → {} {route}: {outcome} after {:.1?} | {}, {} clicks | {}",
+            jiff::Timestamp::now()
+                .round(jiff::Unit::Millisecond)
+                .unwrap_or_else(|_| jiff::Timestamp::now()),
+            self.tab.0,
+            self.driver.target(),
+            self.started.elapsed(),
+            self.timing(),
+            self.clicks,
+            walk_log::events(&self.events, self.more_events),
+        )
     }
 
     /// The walk's phases with how long each took, and the keys it typed:
@@ -5226,21 +5275,9 @@ impl App {
     }
 
     /// A second click on the viewed worker's row: walk the tab home. A walk
-    /// still on its way into that worker gives way first.
+    /// still on its way into that worker gives way first, and one home
+    /// starts again ([`Self::back_to_main`]).
     fn walk_home(&mut self, ctx: &egui::Context, tab: TabId) {
-        if let Some(job) = &self.attach
-            && job.tab == tab
-            && matches!(job.driver.goal, agent_open::Goal::Worker { .. })
-        {
-            let old = self.attach.take().expect("checked above");
-            if old.nudge.is_narrow()
-                && let Some(session) = self.rt.get(&tab).and_then(|rt| rt.session.as_ref())
-            {
-                session.nudge_width(false);
-            }
-            self.release_picture(tab);
-            self.sync_strip_asks();
-        }
         if self.ws.active != Some(tab) {
             self.apply(ctx, Action::Select(tab));
         }
@@ -5347,12 +5384,7 @@ impl App {
             }
         }
         // A walk under way gives way; its pty width goes back first.
-        if let Some(old) = self.attach.take()
-            && old.nudge.is_narrow()
-            && let Some(session) = self.rt.get(&old.tab).and_then(|rt| rt.session.as_ref())
-        {
-            session.nudge_width(false);
-        }
+        self.drop_attach("a row's click");
         // Where the worker stands among the tab's running workers by start:
         // a strip whose rows name none of them by description may still
         // list them in that order (the view it opens is checked).
@@ -5389,7 +5421,7 @@ impl App {
             && let Some(session) = self.rt.get(&parent).and_then(|rt| rt.session.as_ref())
             && job.nudge.tick(Instant::now(), true) == Some(agent_open::Width::Narrow)
         {
-            tracing::debug!("walk +{:?}: nudge narrow", job.started.elapsed());
+            job.note(job.started.elapsed(), "nudge narrow");
             session.nudge_width(true);
         }
         ctx.request_repaint();
@@ -5397,12 +5429,27 @@ impl App {
     }
 
     /// Esc or the back button in a tab on a worker's view:
-    /// walk it back to the manager's view. A walk already under way
-    /// finishes first.
+    /// walk it back to the manager's view. A walk under way that has not
+    /// landed home gives way, and the walk home starts afresh: a second
+    /// ask is never dropped while the first one is stuck (giverny#548).
     fn back_to_main(&mut self, ctx: &egui::Context, tab: TabId) {
-        if self.attach.is_some() || !self.tab_is_live(tab) {
+        if !self.tab_is_live(tab) {
             return;
         }
+        let under_way = self.attach.as_ref().map(|j| agent_open::UnderWay {
+            same_tab: j.tab == tab,
+            home: matches!(j.driver.goal, agent_open::Goal::Main),
+            landed: j.settle.is_some(),
+        });
+        let again = match agent_open::home_ask(under_way) {
+            agent_open::HomeAsk::Wait => return,
+            agent_open::HomeAsk::Start => false,
+            agent_open::HomeAsk::Restart => {
+                // Its ask is withdrawn before the new one is written.
+                self.drop_attach("an ask for home");
+                true
+            }
+        };
         let mut walk = agent_open::Walk::home(Instant::now());
         let ask = self.view_ask(tab, None);
         if let Some(a) = &ask {
@@ -5410,8 +5457,34 @@ impl App {
         }
         let mut job = AttachJob::new(tab, "Back to the manager".into(), walk);
         job.ask = ask;
+        if again {
+            job.note(Duration::ZERO, "started again: the walk before gave way");
+        }
         self.attach = Some(job);
+        if again {
+            self.sync_strip_asks();
+        }
         ctx.request_repaint();
+    }
+
+    /// The walk under way, if any, gives way to another: its pty width
+    /// back, its plugin ask taken back (dropping it withdraws it), its
+    /// tab's picture let go, and its line in the walk log. The relay's
+    /// strip ask follows at the next [`Self::sync_strip_asks`].
+    fn drop_attach(&mut self, to: &str) {
+        let Some(old) = self.attach.take() else {
+            return;
+        };
+        if old.nudge.is_narrow()
+            && let Some(session) = self.rt.get(&old.tab).and_then(|rt| rt.session.as_ref())
+        {
+            session.nudge_width(false);
+        }
+        let line = old.log_line(&format!("gave way in {} to {to}", old.phase));
+        walk_log::append(&walk_log::path(self.paths.base()), &line);
+        let tab = old.tab;
+        drop(old);
+        self.release_picture(tab);
     }
 
     /// Whether a walk in `tab` tries the plugin's Button first
@@ -5532,6 +5605,13 @@ impl App {
             {
                 session.nudge_width(false);
             }
+            let why = if session.is_none() {
+                "the tab's terminal is gone"
+            } else {
+                "the tab went off screen"
+            };
+            let line = job.log_line(&format!("dropped in {}, {why}", job.phase));
+            walk_log::append(&walk_log::path(self.paths.base()), &line);
             self.attach = None;
             return;
         };
@@ -5556,11 +5636,11 @@ impl App {
         let at = job.started.elapsed();
         match job.nudge.tick(now, waiting) {
             Some(agent_open::Width::Narrow) => {
-                tracing::debug!("walk +{at:?}: nudge narrow");
+                job.note(at, "nudge narrow");
                 session.nudge_width(true)
             }
             Some(agent_open::Width::Restore) => {
-                tracing::debug!("walk +{at:?}: nudge restore");
+                job.note(at, "nudge restore");
                 session.nudge_width(false)
             }
             None => {}
@@ -5592,7 +5672,7 @@ impl App {
             // Gone by the strip: the plugin's ask is taken back, and a
             // claude that drew no Button is left to the strip a while.
             if !job.driver.on_plugin_route() && job.ask.take().is_some() {
-                tracing::debug!("walk +{at:?}: by the strip");
+                job.note(at, "by the strip");
                 if job.driver.plugin_missed()
                     && let Some(sid) = self.ws.tab(job.tab).and_then(|t| t.claude_session.clone())
                 {
@@ -5601,14 +5681,14 @@ impl App {
             }
             let phase = job.driver.phase_name();
             if phase != job.phase {
-                tracing::debug!("walk +{at:?}: {} -> {phase}", job.phase);
+                job.note(at, format!("{} -> {phase}", job.phase));
                 job.phase = phase;
                 job.times.push((phase, at));
             }
             // The focus is off the strip: the relay may hide its rows now
             // (`sync_strip_asks`, this frame), while the walk finishes.
             if to_worker && !job.hide_asked && !job.driver.wants_strip() {
-                tracing::debug!("walk +{at:?}: strip may go");
+                job.note(at, "strip may go");
                 job.hide_asked = true;
                 job.nudge.ask(now);
             }
@@ -5618,7 +5698,7 @@ impl App {
                         Tick::Repeat(_, n) => n,
                         _ => 1,
                     };
-                    tracing::debug!("walk +{at:?}: key {key:?} x{n}");
+                    job.note(at, format!("key {key:?} x{n}"));
                     job.keys += usize::from(n);
                     let mode = session.mode();
                     let bytes = agent_open::keystroke_bytes(key, |k, m| {
@@ -5627,7 +5707,8 @@ impl App {
                     session.write(bytes.repeat(usize::from(n)));
                 }
                 Tick::Click { row, col } => {
-                    tracing::debug!("walk +{at:?}: click the plugin's button at {row},{col}");
+                    job.note(at, format!("click the plugin's button at {row},{col}"));
+                    job.clicks += 1;
                     let mode = session.mode();
                     let (col, row) = (
                         u16::try_from(col).unwrap_or(u16::MAX),
@@ -5659,7 +5740,7 @@ impl App {
                 }
                 Tick::Wait => {}
                 Tick::Done => {
-                    tracing::debug!("walk +{at:?}: done, settling");
+                    job.note(at, "done, settling");
                     job.times.push(("settle", at));
                     job.settle = Some(agent_open::Settle::new(&job.driver.goal, now));
                     if !job.hide_asked {
@@ -5668,7 +5749,14 @@ impl App {
                     }
                 }
                 Tick::Stuck(why) => {
-                    tracing::info!("management panel: walk stopped: {why:?}");
+                    tracing::info!(
+                        "management panel: walk to {} stopped in {}: {why:?} ({})",
+                        job.driver.target(),
+                        job.phase,
+                        job.timing()
+                    );
+                    let line = job.log_line(&format!("stopped {why:?} in {}", job.phase));
+                    walk_log::append(&walk_log::path(self.paths.base()), &line);
                     if job.nudge.is_narrow() {
                         session.nudge_width(false);
                     }
@@ -5715,6 +5803,7 @@ impl App {
                 job.started.elapsed(),
                 job.timing()
             );
+            walk_log::append(&walk_log::path(self.paths.base()), &job.log_line("shown"));
             self.attach = None;
             self.release_picture(tab);
         }

@@ -1211,6 +1211,13 @@ pub struct Walk {
     plugin: Option<String>,
     /// The plugin's Button never came: the tab's claude has no module.
     plugin_missed: bool,
+    /// The label on the prompt's rule of the worker's view the walk set
+    /// out from: home is a view without it. Not merely one without a
+    /// label, as a session with a title carries it there on its main view
+    /// (`/rename`, or a session Giverny named once it is resumed:
+    /// `─── Rotem Giverny · Fix the login redirect ─`), and a walk home
+    /// waiting for no label at all timed out on every one (giverny#548).
+    left: Option<String>,
     deadline: Instant,
 }
 
@@ -1283,6 +1290,7 @@ impl Walk {
             off_strip: false,
             plugin: None,
             plugin_missed: false,
+            left: None,
             deadline: now + WALK_DEADLINE,
         }
     }
@@ -1354,10 +1362,15 @@ impl Walk {
         giverny_claude::view_ask::find_label(screen, &label)
     }
 
-    /// The view on screen is the goal's.
+    /// The view on screen is the goal's. Home is the main view: no
+    /// worker's view on the strip, and not the label of the worker's view
+    /// the walk left on the prompt's rule (a half-drawn screen of it), though
+    /// maybe the session's own name.
     fn arrived(&self, screen: &str, label: Option<&str>) -> bool {
         match &self.goal {
-            Goal::Main => !viewing_worker(screen) && label.is_none(),
+            Goal::Main => {
+                !viewing_worker(screen) && (label.is_none() || label != self.left.as_deref())
+            }
             Goal::Worker { description, .. } => {
                 viewing_worker(screen) && label.is_some_and(|l| label_matches(l, description))
             }
@@ -1386,6 +1399,9 @@ impl Walk {
                 if prompt.is_none() || matches!(view, View::List(_) | View::Detail(_) | View::Other)
                 {
                     return Tick::Stuck(Stuck::NoPrompt);
+                }
+                if viewing_worker(screen) {
+                    self.left = label.clone();
                 }
                 if self.arrived(screen, label.as_deref()) {
                     // Already there: only the focus to see to.
@@ -1584,6 +1600,52 @@ impl Walk {
                 }
             }
         }
+    }
+}
+
+// ----------------------------------------------------------- home ask ----
+
+/// A walk under way when the person asks for home again (the back button,
+/// a second click on the viewed worker's row), as far as [`home_ask`] cares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnderWay {
+    /// It is in the tab asked about.
+    pub same_tab: bool,
+    /// It is a walk home.
+    pub home: bool,
+    /// It has landed: its view is up and only its final screen is waited
+    /// for ([`Settle`]), for at most [`SETTLE_MAX`].
+    pub landed: bool,
+}
+
+/// What an ask for home does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeAsk {
+    /// Nothing in the way: walk home.
+    Start,
+    /// The walk under way gives way (its pty width back, its plugin ask
+    /// taken back, its picture let go) and a walk home starts afresh.
+    Restart,
+    /// The tab is already home, its final screen moments away: nothing
+    /// more to do.
+    Wait,
+}
+
+/// What an ask for home does with the walk `under_way`, if any. A walk home
+/// that has not landed is started again rather than the ask dropped: a
+/// stuck one is otherwise waited out to [`WALK_DEADLINE`], and the person's
+/// second click did nothing for those 20 s (giverny#548). A walk into a
+/// worker's view, in this tab or another, gives way as it does to another
+/// row's click.
+pub fn home_ask(under_way: Option<UnderWay>) -> HomeAsk {
+    match under_way {
+        None => HomeAsk::Start,
+        Some(UnderWay {
+            same_tab: true,
+            home: true,
+            landed: true,
+        }) => HomeAsk::Wait,
+        Some(_) => HomeAsk::Restart,
     }
 }
 
@@ -2251,6 +2313,80 @@ mod tests {
         let ok = Ok(());
         let main = cc325(RULE, "(shift+tab to cycle) · ← 2 agents", "●", &BUSY);
         assert_eq!(w.tick(t0 + ms(100), look(&main, Some(&ok))), Tick::Done);
+    }
+
+    /// A named session's main view carries its name on the prompt's rule
+    /// (`/rename`, Giverny's session names): home all the same. Waiting for
+    /// a rule with no label timed out every walk home in such a tab
+    /// (giverny#548, reproduced on Claude Code 2.1.334).
+    #[test]
+    fn home_is_home_in_a_named_session() {
+        let named = "──────────────────── Rotem Giverny ─";
+        let main = cc325(named, "(shift+tab to cycle) · ← 2 agents", "●", &BUSY);
+        let worker = |hint: &str| cc325("─── beta probe ───────────────", hint, "◯", &BUSY[1..]);
+        let ok = Ok(());
+
+        // By the plugin's Button.
+        let t0 = Instant::now();
+        let mut w = Walk::home(t0).via_plugin("h2");
+        let button = worker(&format!("· {}", giverny_claude::view_ask::label("h2")));
+        assert_eq!(w.tick(t0, look(&button, None)), Tick::Wait);
+        assert!(matches!(
+            w.tick(t0 + BUTTON_CALM, look(&button, None)),
+            Tick::Click { .. }
+        ));
+        // Half drawn: the strip's `◯ main` row not yet there, the worker's
+        // rule still is. Not home yet.
+        let half = worker("(shift+tab to cycle)").replace("  ◯ main\n", "");
+        assert!(!viewing_worker(&half));
+        assert_eq!(w.tick(t0 + ms(400), look(&half, Some(&ok))), Tick::Wait);
+        assert_eq!(w.phase_name(), "landing");
+        assert_eq!(w.tick(t0 + ms(500), look(&main, Some(&ok))), Tick::Done);
+
+        // Asked for home while already there: nothing to walk.
+        let mut w = Walk::home(t0).via_plugin("h3");
+        assert_eq!(w.tick(t0, look(&main, None)), Tick::Done);
+
+        // By the strip: Enter on `main`, then the main view, named.
+        let mut w = Walk::home(t0);
+        let on_main = worker("(shift+tab to cycle)");
+        assert_eq!(
+            w.tick(t0, look(&on_main, None)),
+            Tick::Repeat(Keystroke::Down, 2)
+        );
+        let strip = format!(
+            "{TRANSCRIPT}─── beta probe ───\n❯ hello draft text\n{RULE}\n  Haiku 5.5\n  \
+             ↑/↓ to select · Enter to view\n\n  ❯ ◯ main\n"
+        );
+        assert_eq!(
+            w.tick(t0 + ms(100), look(&strip, None)),
+            Tick::Send(Keystroke::Enter)
+        );
+        assert_eq!(w.tick(t0 + ms(200), look(&main, None)), Tick::Wait);
+        assert_eq!(w.phase_name(), "landing");
+        assert_eq!(w.tick(t0 + ms(220), look(&main, None)), Tick::Done);
+    }
+
+    #[test]
+    fn a_second_ask_for_home_starts_a_stuck_walk_again() {
+        let walk = |same_tab, home, landed| {
+            home_ask(Some(UnderWay {
+                same_tab,
+                home,
+                landed,
+            }))
+        };
+        assert_eq!(home_ask(None), HomeAsk::Start);
+        // A walk home still on its way: started again, never dropped.
+        assert_eq!(walk(true, true, false), HomeAsk::Restart);
+        // One already home, its final screen moments away: left to finish.
+        assert_eq!(walk(true, true, true), HomeAsk::Wait);
+        // A walk into a worker's view gives way, landed or not.
+        assert_eq!(walk(true, false, false), HomeAsk::Restart);
+        assert_eq!(walk(true, false, true), HomeAsk::Restart);
+        // Another tab's walk too: the person is looking at this one.
+        assert_eq!(walk(false, true, false), HomeAsk::Restart);
+        assert_eq!(walk(false, true, true), HomeAsk::Restart);
     }
 
     #[test]
