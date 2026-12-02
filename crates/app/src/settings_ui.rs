@@ -310,7 +310,10 @@ fn row(
 
         ui.vertical(|ui| {
             widget(ui, state, def, &value, suggestions, actions, c);
-            ui.horizontal(|ui| {
+            // Wrapped: a label in a plain horizontal row never wraps, and
+            // one too wide for the column widens every row after it, so
+            // their wrapping runs off the screen too.
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(def.doc)
                         .font(FontId::monospace(10.0))
@@ -602,7 +605,8 @@ fn about_section(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>, c: Chr
                     .font(FontId::monospace(11.5))
                     .color(c.dim),
             );
-            ui.label(RichText::new(v).font(FontId::monospace(11.5)));
+            // A long path wraps rather than widening the column.
+            ui.add(egui::Label::new(RichText::new(v).font(FontId::monospace(11.5))).wrap());
         });
     };
     line(ui, "version", crate::update::CURRENT.to_string());
