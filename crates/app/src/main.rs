@@ -1947,10 +1947,17 @@ fn claude_env(claude: &config::ClaudeConfig) -> Vec<(String, String)> {
 /// Arguments reach `CreateProcess` joined with spaces and no quoting added
 /// (`escape_args: false`, so that a shell command can carry its own), which
 /// makes quoting a distribution called "Ubuntu 22.04" this function's job.
+///
+/// `marks` — the user's bash there and Giverny's rcfile there
+/// ([`wsl::shell_marks`]) — starts that bash on the rcfile rather than the
+/// login shell `wsl.exe` would start, so the tab hears where each command
+/// starts and ends (giverny#554). `--exec`, so no shell reads the command
+/// line first.
 fn wsl_shell(
     distro: &str,
     default: Option<&str>,
     start_dir: Option<&str>,
+    marks: Option<&(String, String)>,
 ) -> (String, Vec<String>) {
     let mut args: Vec<String> = Vec::new();
     if default.is_none_or(|d| d != distro) {
@@ -1964,13 +1971,31 @@ fn wsl_shell(
         }
         // The shorthand, where it is the whole argument list and therefore
         // means what it says.
-        None if args.is_empty() => args.push("~".into()),
+        None if args.is_empty() && marks.is_none() => args.push("~".into()),
         None => {
             args.push("--cd".into());
             args.push("~".into());
         }
     }
+    if let Some((bash, rcfile)) = marks {
+        args.push("--exec".into());
+        args.push(wsl_arg(bash));
+        args.push("--rcfile".into());
+        args.push(wsl_arg(rcfile));
+        args.push("-i".into());
+    }
     ("wsl.exe".to_string(), args)
+}
+
+/// A tab's shell inside `distro`: [`wsl_shell`], marking its commands where
+/// the distribution's shell is bash. Blocks: it asks WSL.
+fn wsl_tab_shell(distro: &str, start_dir: Option<&str>) -> (String, Vec<String>) {
+    wsl_shell(
+        distro,
+        wsl::default_distro().as_deref(),
+        start_dir,
+        wsl::shell_marks(distro).as_ref(),
+    )
 }
 
 /// One argument for a command line that is joined without escaping.
@@ -2046,11 +2071,7 @@ fn prepare_spawn(ask: SpawnAsk) -> Prepared {
             .or(ask.tab_in.as_deref()),
     );
     if let Some((distro, cwd)) = &ask.saved_in {
-        shape.shell = Some(wsl_shell(
-            distro,
-            wsl::default_distro().as_deref(),
-            cwd.to_str(),
-        ));
+        shape.shell = Some(wsl_tab_shell(distro, cwd.to_str()));
         shape.in_wsl = true;
         shape.config_dir = None;
     }
@@ -2180,9 +2201,8 @@ fn tab_shape(
     let crossing = wslenv_for(std::env::var("WSLENV").ok(), &env);
     env.push(("WSLENV".into(), crossing));
     TabShape {
-        shell: Some(wsl_shell(
+        shell: Some(wsl_tab_shell(
             &distro,
-            wsl::default_distro().as_deref(),
             wsl_start_dir(&distro, was_in).as_deref(),
         )),
         config_dir: None,
@@ -9269,12 +9289,12 @@ mod tests {
     #[test]
     fn a_wsl_tab_opens_in_the_home_directory() {
         assert_eq!(
-            wsl_shell("Ubuntu", Some("Ubuntu"), None),
+            wsl_shell("Ubuntu", Some("Ubuntu"), None, None),
             ("wsl.exe".into(), vec!["~".to_string()]),
             "the default distribution takes the shorthand that works"
         );
         assert_eq!(
-            wsl_shell("Debian", Some("Ubuntu"), None),
+            wsl_shell("Debian", Some("Ubuntu"), None, None),
             (
                 "wsl.exe".into(),
                 vec![
@@ -9287,21 +9307,62 @@ mod tests {
             "naming one needs the flag, not the shorthand"
         );
         // Arguments are joined unquoted, so a name with a space is quoted here.
-        let (_, args) = wsl_shell("Ubuntu 22.04", Some("Ubuntu"), None);
+        let (_, args) = wsl_shell("Ubuntu 22.04", Some("Ubuntu"), None, None);
         assert_eq!(args[1], "\"Ubuntu 22.04\"");
+    }
+
+    /// A tab whose distribution's shell is bash starts it on Giverny's
+    /// rcfile, so it marks its commands (giverny#554): never by the `~`
+    /// shorthand, which a command after it would turn into the command.
+    #[test]
+    fn a_wsl_bash_tab_starts_on_the_marks_rcfile() {
+        let marks = ("/bin/bash".to_string(), wsl::marks_rcfile());
+        let tail = |args: &[String]| args[args.len() - 5..].to_vec();
+        let want_tail = vec![
+            "--exec".to_string(),
+            "/bin/bash".to_string(),
+            "--rcfile".to_string(),
+            wsl::marks_rcfile(),
+            "-i".to_string(),
+        ];
+        let (program, args) = wsl_shell("Ubuntu", Some("Ubuntu"), None, Some(&marks));
+        assert_eq!(program, "wsl.exe");
+        assert_eq!(args[..2], ["--cd".to_string(), "~".to_string()]);
+        assert_eq!(tail(&args), want_tail);
+        let (_, args) = wsl_shell(
+            "Ubuntu 22.04",
+            Some("Ubuntu"),
+            Some("/home/x/my proj"),
+            Some(&marks),
+        );
+        assert_eq!(
+            args[..4],
+            [
+                "-d".to_string(),
+                "\"Ubuntu 22.04\"".to_string(),
+                "--cd".to_string(),
+                "\"/home/x/my proj\"".to_string()
+            ]
+        );
+        assert_eq!(tail(&args), want_tail);
+        assert_eq!(args.len(), 9);
+        // A bash somewhere with a space in its path is one argument still.
+        let odd = ("/opt/my bash/bash".to_string(), wsl::marks_rcfile());
+        let (_, args) = wsl_shell("Ubuntu", Some("Ubuntu"), None, Some(&odd));
+        assert_eq!(args[3], "\"/opt/my bash/bash\"");
     }
 
     /// Reopening where the tab was, which is the whole point of remembering.
     #[test]
     fn a_wsl_tab_reopens_where_it_was() {
         assert_eq!(
-            wsl_shell("Ubuntu", Some("Ubuntu"), Some("/home/ita/proj")),
+            wsl_shell("Ubuntu", Some("Ubuntu"), Some("/home/ita/proj"), None),
             (
                 "wsl.exe".into(),
                 vec!["--cd".to_string(), "/home/ita/proj".to_string()]
             )
         );
-        let (_, args) = wsl_shell("Ubuntu", Some("Ubuntu"), Some("/home/ita/my proj"));
+        let (_, args) = wsl_shell("Ubuntu", Some("Ubuntu"), Some("/home/ita/my proj"), None);
         assert_eq!(args[1], "\"/home/ita/my proj\"");
 
         // A Windows path is not somewhere a distribution can be sent, and a
