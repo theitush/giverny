@@ -421,7 +421,8 @@ fn columns_row(
         .collect();
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.set_width(230.0);
+            // As wide as the other rows' label column.
+            ui.set_width((ui.available_width() - 260.0).clamp(140.0, 230.0));
             ui.label(RichText::new("columns").font(FontId::monospace(12.5)));
             ui.label(
                 RichText::new(COLUMNS.trim_end_matches('.'))
@@ -497,7 +498,9 @@ fn row(
 
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.set_width(230.0);
+            // Narrower in a narrow window, so the value column keeps room
+            // to wrap in.
+            ui.set_width((ui.available_width() - 260.0).clamp(140.0, 230.0));
             ui.label(RichText::new(def.label).font(FontId::monospace(12.5)));
             // The key, so the screen teaches the file.
             ui.label(
@@ -517,7 +520,10 @@ fn row(
                 return lease_widget(ui, state, machine, def, field, &value, actions, c);
             }
             widget(ui, state, def, &value, suggestions, actions, c);
-            ui.horizontal(|ui| {
+            // Wrapped: a label in a plain horizontal row never wraps, and
+            // one too wide for the column widens every row after it, so
+            // their wrapping runs off the screen too.
+            ui.horizontal_wrapped(|ui| {
                 // The Management panel page is bare figures and switches; the
                 // doc stays on the def for search (and on hover).
                 if def.section != Section::ManagementPanel {
@@ -659,7 +665,7 @@ fn widget(
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut buf)
                     .hint_text(*placeholder)
-                    .desired_width(220.0)
+                    .desired_width(ui.available_width().min(220.0))
                     .font(FontId::monospace(12.0)),
             );
             if resp.changed() {
@@ -1009,7 +1015,9 @@ fn list_widget(
     let add_key = format!("{}::add", def.key);
 
     ui.vertical(|ui| {
-        ui.set_width(300.0);
+        // At most what is left of the row: wider, it widens the column for
+        // every row after it.
+        ui.set_width(ui.available_width().min(300.0));
         // Say how many there are: the list scrolls, and a clipped 26-entry
         // list otherwise looks like a 4-entry one.
         if !items.is_empty() {
@@ -1056,7 +1064,8 @@ fn list_widget(
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut buf)
                     .hint_text("add…")
-                    .desired_width(160.0)
+                    // Room left for its `+` beside it.
+                    .desired_width((ui.available_width() - 28.0).clamp(40.0, 160.0))
                     .font(FontId::monospace(12.0)),
             );
             if resp.changed() {
@@ -1143,7 +1152,8 @@ fn about_section(app: &App, ui: &mut egui::Ui, actions: &mut Vec<Action>, c: Chr
                     .font(FontId::monospace(11.5))
                     .color(c.dim),
             );
-            ui.label(RichText::new(v).font(FontId::monospace(11.5)));
+            // A long path wraps rather than widening the column.
+            ui.add(egui::Label::new(RichText::new(v).font(FontId::monospace(11.5))).wrap());
         });
     };
     line(ui, "version", crate::update::CURRENT.to_string());
