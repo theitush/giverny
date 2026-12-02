@@ -1037,6 +1037,8 @@ pub enum Action {
     SetCategoryColor(CategoryId, usize),
     MoveTab(TabId, CategoryId),
     InstallHooks,
+    /// Point the hooks another Giverny took at this one again (giverny#547).
+    TakeHooksBack,
     CodexHooks(giverny_codex::Target, bool),
     RefreshCodexUsage,
     ConfirmCodexResume(TabId),
@@ -2248,6 +2250,7 @@ impl App {
         let wake_ctx = cc.egui_ctx.clone();
         let (claude, spooled) = claude_watch::ClaudeWatch::new(
             &paths.hook_spool(),
+            paths.base(),
             &cfg.behavior.extra_profile_dirs,
             move || wake_ctx.request_repaint(),
         );
@@ -2821,6 +2824,19 @@ impl App {
                     Err(e) => tracing::error!("hook install: {e}"),
                 }
                 // The hooks are the consent the management panel's keys wait for.
+                self.claude.set_management_panel(
+                    management_panel_on(&self.cfg),
+                    manage_skill_on(&self.cfg),
+                    names_on(&self.cfg),
+                    self.paths.base(),
+                );
+            }
+            Action::TakeHooksBack => {
+                match self.claude.take_hooks_back() {
+                    Ok(n) => tracing::info!("hooks taken back into {n} account(s)"),
+                    Err(e) => tracing::error!("hook take-back: {e}"),
+                }
+                // The plugin's keys and the subagent line, pointed here too.
                 self.claude.set_management_panel(
                     management_panel_on(&self.cfg),
                     manage_skill_on(&self.cfg),

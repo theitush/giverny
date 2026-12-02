@@ -1417,7 +1417,7 @@ pub fn subagent_line_command_for(settings_path: &Path) -> String {
 }
 
 /// Is this `subagentStatusLine` command ours, whatever binary path it names?
-fn is_our_subagent_line(command: &str) -> bool {
+pub(crate) fn is_our_subagent_line(command: &str) -> bool {
     command.contains("giverny") && command.trim_end().ends_with(SUBAGENT_LINE_FLAG)
 }
 
@@ -1667,7 +1667,7 @@ pub fn set_subagent_line(settings_path: &Path, enable: bool) -> anyhow::Result<b
 /// Is this statusLine command ours? Giverny only ever writes its binary
 /// followed by ` statusline`. A command that just mentions giverny, like a
 /// script of the user's under `~/giverny-tools/`, is theirs.
-fn is_our_statusline(command: &str) -> bool {
+pub(crate) fn is_our_statusline(command: &str) -> bool {
     command.contains("giverny") && command.trim_end().ends_with(" statusline")
 }
 

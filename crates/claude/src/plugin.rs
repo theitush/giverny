@@ -507,7 +507,7 @@ pub fn dir_for(settings_path: &Path, dir: &Path) -> String {
 
 /// Is this `extraKnownMarketplaces` entry (or `known_marketplaces.json`
 /// entry) Giverny's: a directory source ending in `giverny/claude-plugin`?
-fn is_our_source(entry: &Value) -> bool {
+pub(crate) fn is_our_source(entry: &Value) -> bool {
     let src = entry.get("source");
     src.and_then(|s| s.get("source")).and_then(Value::as_str) == Some("directory")
         && src
@@ -549,10 +549,19 @@ pub fn installed_in(settings_path: &Path) -> bool {
 /// when ours, a map we emptied goes with them, and Claude Code's own record
 /// of the marketplace (`plugins/known_marketplaces.json`) loses its entry
 /// too, as `claude plugin marketplace remove` would; so do our allow rules.
+///
+/// On, Claude Code's record of our marketplace is pointed at `dir` too when
+/// it names another Giverny's: a Giverny that took the keys took that with
+/// them, and its stale plugin kept loading (giverny#547).
 pub fn set_plugin(settings_path: &Path, dir: &Path, enable: bool) -> anyhow::Result<bool> {
     let changed = set_keys(settings_path, dir, enable)?;
-    if !enable && let Some(config) = settings_path.parent() {
-        forget_known(&config.join("plugins").join("known_marketplaces.json"));
+    if let Some(config) = settings_path.parent() {
+        let known = config.join("plugins").join("known_marketplaces.json");
+        if enable {
+            point_known(&known, &dir_for(settings_path, dir));
+        } else {
+            forget_known(&known);
+        }
     }
     Ok(changed)
 }
@@ -663,6 +672,36 @@ fn set_allow_rules(obj: &mut serde_json::Map<String, Value>, enable: bool) {
     perms.remove("allow");
     if perms.is_empty() {
         obj.remove("permissions");
+    }
+}
+
+/// Point our entry in Claude Code's `known_marketplaces.json` at `path`
+/// when it is ours and names another directory. No entry, or one that is
+/// someone else's, is left alone: Claude Code adds its own from the keys.
+fn point_known(path: &Path, want: &str) {
+    let Some(mut root) = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    else {
+        return;
+    };
+    let Some(entry) = root.get_mut(MARKETPLACE).filter(|e| is_our_source(e)) else {
+        return;
+    };
+    if entry["source"]["path"].as_str() == Some(want) {
+        return;
+    }
+    entry["source"]["path"] = json!(want);
+    if entry.get("installLocation").is_some() {
+        entry["installLocation"] = json!(want);
+    }
+    let tmp = path.with_extension("json.giverny-tmp");
+    if serde_json::to_vec_pretty(&root)
+        .ok()
+        .and_then(|b| std::fs::write(&tmp, b).ok())
+        .is_some()
+    {
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 
@@ -877,6 +916,17 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
+        // Another Giverny's directory in that record (giverny#547) is
+        // pointed back here with the keys; someone else's entry stays.
+        let elsewhere = json!({"source": {"source": "directory", "path": "/mnt/c/u/giverny/claude-plugin"}, "installLocation": "/mnt/c/u/giverny/claude-plugin"});
+        let mut taken: Value = serde_json::from_slice(&std::fs::read(&known).unwrap()).unwrap();
+        taken["giverny"] = elsewhere;
+        std::fs::write(&known, serde_json::to_vec(&taken).unwrap()).unwrap();
+        set_plugin(&s, &dir, true).unwrap();
+        let k: Value = serde_json::from_slice(&std::fs::read(&known).unwrap()).unwrap();
+        assert_eq!(k["giverny"]["source"]["path"], dir.display().to_string());
+        assert_eq!(k["giverny"]["installLocation"], dir.display().to_string());
+        assert_eq!(k["theirs"]["source"]["repo"], "a/b");
         assert!(set_plugin(&s, &dir, false).unwrap());
         assert!(!installed_in(&s));
         let v: Value = serde_json::from_slice(&std::fs::read(&s).unwrap()).unwrap();
