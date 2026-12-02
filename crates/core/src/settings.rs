@@ -1275,12 +1275,11 @@ fn put_value(
 ) {
     if get_value(doc, key).is_none() {
         set_value(doc, key, value);
-        if let Some(decor) = decor {
-            if let Some((mut k, _)) =
+        if let Some(decor) = decor
+            && let Some((mut k, _)) =
                 parent_mut(doc, key).and_then(|(table, leaf)| table.get_key_value_mut(leaf))
-            {
-                *k.leaf_decor_mut() = decor;
-            }
+        {
+            *k.leaf_decor_mut() = decor;
         }
         return;
     }
