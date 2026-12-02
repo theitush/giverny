@@ -1152,16 +1152,24 @@ pub fn import(theirs: &str, ours: Option<&str>) -> Result<Imported, String> {
         .map(|p| p.invalid)
         .unwrap_or_default();
     for key in PER_INSTALL {
-        remove_key(&mut doc, key);
         let bad = own_invalid
             .iter()
             .any(|(k, _)| k == key || key.starts_with(&format!("{k}.")));
-        if let Some(value) = own
+        match own
             .as_ref()
             .and_then(|d| get_value(d, key))
             .filter(|_| !bad)
         {
-            set_value(&mut doc, key, value);
+            // In place: a key theirs has keeps its spot and the comments
+            // above it ("Takes effect when Giverny restarts"), and one only
+            // ours has brings ours' comments along.
+            Some(value) => put_value(
+                &mut doc,
+                key,
+                value,
+                own.as_ref().and_then(|d| key_decor(d, key)),
+            ),
+            None => remove_key(&mut doc, key),
         }
     }
     let text = doc.to_string();
@@ -1228,6 +1236,60 @@ fn remove_key(doc: &mut toml_edit::DocumentMut, key: &str) {
     }
     if let Some(table) = item.as_table_like_mut() {
         table.remove(leaf);
+    }
+}
+
+/// The comments around the key at a dotted path.
+fn key_decor(doc: &toml_edit::DocumentMut, key: &str) -> Option<toml_edit::Decor> {
+    let (parents, leaf) = key.rsplit_once('.').unwrap_or(("", key));
+    let mut item = doc.as_item();
+    for part in parents.split('.').filter(|p| !p.is_empty()) {
+        item = item.get(part)?;
+    }
+    let (k, _) = item.as_table_like()?.get_key_value(leaf)?;
+    Some(k.leaf_decor().clone())
+}
+
+/// The table holding the key at a dotted path, and the key's last part.
+fn parent_mut<'d>(
+    doc: &'d mut toml_edit::DocumentMut,
+    key: &'d str,
+) -> Option<(&'d mut dyn toml_edit::TableLike, &'d str)> {
+    let (parents, leaf) = key.rsplit_once('.').unwrap_or(("", key));
+    let mut item = doc.as_item_mut();
+    for part in parents.split('.').filter(|p| !p.is_empty()) {
+        item = item.get_mut(part)?;
+    }
+    Some((item.as_table_like_mut()?, leaf))
+}
+
+/// Put a plain value at a dotted path without moving it: a value already
+/// there is swapped in its place, its key's comments and its own spacing
+/// kept (giverny#549 took the key out and put it back, which lost the
+/// comments above it). A new key goes in with `decor` around it.
+fn put_value(
+    doc: &mut toml_edit::DocumentMut,
+    key: &str,
+    value: toml_edit::Value,
+    decor: Option<toml_edit::Decor>,
+) {
+    if get_value(doc, key).is_none() {
+        set_value(doc, key, value);
+        if let Some(decor) = decor
+            && let Some((mut k, _)) =
+                parent_mut(doc, key).and_then(|(table, leaf)| table.get_key_value_mut(leaf))
+        {
+            *k.leaf_decor_mut() = decor;
+        }
+        return;
+    }
+    if let Some(slot) = parent_mut(doc, key)
+        .and_then(|(table, leaf)| table.get_mut(leaf))
+        .and_then(|item| item.as_value_mut())
+    {
+        let spacing = slot.decor().clone();
+        *slot = value;
+        *slot.decor_mut() = spacing;
     }
 }
 
@@ -1395,6 +1457,37 @@ mod tests {
         let again = import(theirs, Some(&got.text)).unwrap();
         assert_eq!(again.text, got.text);
         assert!(again.changed.is_empty(), "{:?}", again.changed);
+    }
+
+    /// giverny#549: an install key stays where it was, under its comments
+    /// ("Takes effect when Giverny restarts"), and one only ours has comes
+    /// back with ours' comments rather than bare.
+    #[test]
+    fn an_import_keeps_the_install_keys_comments() {
+        let theirs = "[font]\n# Preferred family.\n# Takes effect when Giverny restarts.\n\
+             family = \"\"\nsize = 12.0\n\
+             [behavior]\nscrollback_lines = 5000\n";
+        let ours = "[font]\n# Preferred family.\n# Takes effect when Giverny restarts.\n\
+             family = \"Consolas\"  # mine\nsize = 13.0\n\
+             [behavior]\n# Run under X11.\nprefer_x11 = true\n";
+        let got = import(theirs, Some(ours)).unwrap();
+        assert!(
+            got.text.contains(
+                "# Takes effect when Giverny restarts.\nfamily = \"Consolas\"\nsize = 12.0\n"
+            ),
+            "{}",
+            got.text
+        );
+        assert!(
+            got.text.contains("# Run under X11.\nprefer_x11 = true\n"),
+            "{}",
+            got.text
+        );
+        let (cfg, unknown) = config::parse(&got.text).unwrap();
+        assert!(unknown.is_empty());
+        assert_eq!(cfg.font.family, "Consolas");
+        assert!(cfg.behavior.prefer_x11);
+        assert_eq!(import(theirs, Some(&got.text)).unwrap().text, got.text);
     }
 
     #[test]
