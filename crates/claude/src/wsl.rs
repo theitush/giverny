@@ -445,6 +445,107 @@ pub fn claude_bin(distro: &str) -> Option<String> {
     }
 }
 
+/// bash's `--rcfile` for a tab inside a distribution: the user's own startup,
+/// then the marks that tell the tab where each command starts and how it
+/// ended (OSC 133 C, and D with the exit code), which a WSL bash sends no
+/// terminal by itself (giverny#554).
+///
+/// `wsl.exe` starts a login shell, and bash reads no `--rcfile` as one, so
+/// the tab's bash is an interactive non-login one and this file runs a login
+/// shell's files itself, in its order: `/etc/profile`, then the first of
+/// `~/.bash_profile`, `~/.bash_login` and `~/.profile`. bash does not run
+/// `~/.bashrc` beside an `--rcfile`, so it runs once, where those run it, as
+/// in a login shell. History is the user's: `HISTFILE` is not named and
+/// nothing is added but the marks. bash reads `/etc/bash.bashrc` (where it
+/// was built to) before this file, so a distribution whose `/etc/profile`
+/// runs it too (Debian, Ubuntu) runs that one twice.
+///
+/// The D mark goes first in `PROMPT_COMMAND`, so it reads the command's own
+/// `$?`, which it hands on. Both marks expand to nothing where
+/// `__giverny_marks` is unset, so an exported `PROMPT_COMMAND` carries
+/// nothing a nested shell trips over.
+pub const MARKS_BASHRC: &str = r#"# Written by Giverny for a terminal tab in WSL and named by its contents:
+# edits here do not last. It runs your startup files as a login shell would,
+# then adds the marks that tell the tab when a command runs and how it ended.
+# Nothing of yours is changed.
+if [ -f /etc/profile ]; then . /etc/profile; fi
+if [ -f ~/.bash_profile ]; then . ~/.bash_profile
+elif [ -f ~/.bash_login ]; then . ~/.bash_login
+elif [ -f ~/.profile ]; then . ~/.profile
+fi
+__giverny_marks=1
+__giverny_mark_done() {
+    local s=$?
+    builtin printf '\e]133;D;%s\a' "$s" >&2
+    return "$s"
+}
+PS0+='${__giverny_marks:+\e]133;C\a}'
+PROMPT_COMMAND='${__giverny_marks:+__giverny_mark_done}'$'\n'"${PROMPT_COMMAND-}"
+"#;
+
+/// Where [`MARKS_BASHRC`] lives inside a distribution. Named by its
+/// contents, so two apps — the running one and a test instance, or two
+/// builds — that write different files never share a name, and an app that
+/// finds the file there finds its own.
+pub fn marks_rcfile() -> String {
+    format!("/tmp/.giverny-marks-{:016x}.sh", fnv(MARKS_BASHRC))
+}
+
+/// 64-bit FNV-1a: a name that stays the same from build to build.
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Whether a login shell, as `/etc/passwd` names it, is bash.
+pub fn is_bash(login_shell: &str) -> bool {
+    login_shell.rsplit('/').next() == Some("bash")
+}
+
+/// Put `contents` at `path` unless they are there already, whole: written
+/// beside it under a name of this call's own and renamed into place, so a
+/// shell starting on the file, or another app putting the same file, never
+/// reads it half written.
+#[cfg(any(windows, test))]
+fn put_whole(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if std::fs::read_to_string(path).is_ok_and(|now| now == contents) {
+        return Ok(());
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!(
+        "{name}.{}-{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, contents)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// How a tab's shell inside `distro` is started so that it marks its
+/// commands: the user's bash there, and [`MARKS_BASHRC`]'s path there, put
+/// in place. `None` where the user's login shell is not bash, the
+/// distribution did not say, or the file could not be put there: such a tab
+/// starts as it always has. Blocks on a first ask per distribution.
+pub fn shell_marks(distro: &str) -> Option<(String, String)> {
+    #[cfg(windows)]
+    {
+        imp::shell_marks(distro)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = distro;
+        None
+    }
+}
+
 /// The Linux Giverny inside a distribution, as a path there: Giverny's
 /// stable link (`${XDG_CONFIG_HOME:-~/.config}/giverny/bin/giverny`, which a
 /// Linux Giverny points at itself), else a `giverny` on a login shell's
@@ -715,6 +816,27 @@ mod imp {
     static BINS: LazyLock<Answers> = LazyLock::new(|| Mutex::new(HashMap::new()));
     static EXES: LazyLock<Answers> = LazyLock::new(|| Mutex::new(HashMap::new()));
     static NAMES: LazyLock<Answers> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    static SHELLS: LazyLock<Answers> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    /// The login shell of the distribution's default user, which WSL puts
+    /// in `$SHELL` from `/etc/passwd`.
+    fn login_shell(distro: &str) -> Option<String> {
+        cached(&SHELLS, distro, || {
+            capture(distro, &["sh", "-c", "printf %s \"$SHELL\""]).filter(|p| p.starts_with('/'))
+        })
+    }
+
+    /// [`super::shell_marks`]. The file is put in place on every start, not
+    /// once: a distribution that restarted took `/tmp` with it.
+    pub fn shell_marks(distro: &str) -> Option<(String, String)> {
+        let bash = login_shell(distro).filter(|s| super::is_bash(s))?;
+        let at = super::marks_rcfile();
+        if let Err(err) = super::put_whole(&super::unc_path(distro, &at), super::MARKS_BASHRC) {
+            tracing::warn!("no command marks for tabs in {distro}: {err}");
+            return None;
+        }
+        Some((bash, at))
+    }
 
     /// The distribution `wsl.exe` opens with no `-d`: the one a tab lands in
     /// unless something says otherwise. Asked, because the listing order is
@@ -1185,5 +1307,143 @@ mod tests {
         assert!(!is_wsl_path(Path::new(r"C:\Users\itay\.claude")));
         assert!(!is_wsl_path(Path::new("/home/itay/.claude")));
         assert!(!is_wsl_path(Path::new(r"\\server\share\.claude")));
+    }
+
+    /// The rcfile's name follows its contents, so a changed file is a new
+    /// name, and stays the same from build to build.
+    #[test]
+    fn the_marks_rcfile_is_named_by_its_contents() {
+        let at = marks_rcfile();
+        assert!(
+            at.starts_with("/tmp/.giverny-marks-") && at.ends_with(".sh"),
+            "{at}"
+        );
+        assert_eq!(at.len(), "/tmp/.giverny-marks-.sh".len() + 16);
+        assert_eq!(fnv(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv("a"), 0xaf63_dc4c_8601_ec8c);
+        assert_ne!(fnv(MARKS_BASHRC), fnv(&format!("{MARKS_BASHRC}\n")));
+    }
+
+    #[test]
+    fn only_bash_is_bash() {
+        assert!(is_bash("/bin/bash"));
+        assert!(is_bash("/usr/bin/bash"));
+        assert!(!is_bash("/usr/bin/zsh"));
+        assert!(!is_bash("/usr/bin/fish"));
+        assert!(!is_bash("/bin/sh"));
+        assert!(!is_bash("/opt/bashful"));
+    }
+
+    /// Put whole, kept when it is there already, replaced when it differs,
+    /// and nothing left beside it.
+    #[test]
+    fn a_script_is_put_whole() {
+        let dir = std::env::temp_dir().join(format!("giverny-put-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = dir.join(".giverny-x.sh");
+        put_whole(&at, "one\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&at).unwrap(), "one\n");
+        let before = std::fs::metadata(&at).unwrap().modified().unwrap();
+        put_whole(&at, "one\n").unwrap();
+        assert_eq!(std::fs::metadata(&at).unwrap().modified().unwrap(), before);
+        std::fs::write(&at, "on").unwrap();
+        put_whole(&at, "one\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&at).unwrap(), "one\n");
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(names.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The rcfile, run by a real interactive bash with a home of the test's
+    /// own: a login shell's files once each and in its order, the user's
+    /// prompt command still running and still seeing the command's `$?`,
+    /// history as it was, and a C and a D with the exit code per command.
+    #[cfg(unix)]
+    #[test]
+    fn the_marks_rcfile_runs_a_login_shells_files_and_marks_commands() {
+        use std::io::Write;
+        let Some(bash) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|d| d.join("bash"))
+            .find(|p| p.is_file())
+        else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("giverny-marks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let rc = dir.join("rc.sh");
+        std::fs::write(&rc, MARKS_BASHRC).unwrap();
+        std::fs::write(
+            home.join(".profile"),
+            "echo profile >>\"$HOME/log\"\n[ -f \"$HOME/.bashrc\" ] && . \"$HOME/.bashrc\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".bashrc"),
+            "echo bashrc >>\"$HOME/log\"\nalias hi='echo hi-alias >>\"$HOME/log\"'\n\
+             PROMPT_COMMAND='echo \"pc $?\" >>\"$HOME/log\"'\n",
+        )
+        .unwrap();
+        let run = || {
+            let mut child = std::process::Command::new(&bash)
+                .args(["--rcfile".as_ref(), rc.as_os_str(), "-i".as_ref()])
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .current_dir(&home)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(
+                    b"true\nfalse\n(exit 3)\nhi\necho \"hf $HISTFILE\" >>\"$HOME/log\"\nexit\n",
+                )
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            let log = std::fs::read_to_string(home.join("log")).unwrap_or_default();
+            let _ = std::fs::remove_file(home.join("log"));
+            (String::from_utf8_lossy(&out.stderr).into_owned(), log)
+        };
+
+        let (err, log) = run();
+        let hf = format!("hf {}/.bash_history", home.display());
+        assert_eq!(
+            log.lines().collect::<Vec<_>>(),
+            [
+                "profile", "bashrc", "pc 0", "pc 0", "pc 1", "pc 3", "hi-alias", "pc 0", &hf,
+                "pc 0"
+            ],
+            "{err}"
+        );
+        let marks: Vec<&str> = err
+            .split('\x1b')
+            .filter_map(|m| m.strip_prefix("]133;"))
+            .map(|m| m.split('\x07').next().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                "D;0", "C", "D;0", "C", "D;1", "C", "D;3", "C", "D;0", "C", "D;0", "C"
+            ],
+            "{err}"
+        );
+
+        // A ~/.bash_profile is read instead of ~/.profile (and so, here,
+        // instead of ~/.bashrc), as a login shell reads it.
+        std::fs::write(
+            home.join(".bash_profile"),
+            "echo bash_profile >>\"$HOME/log\"\n",
+        )
+        .unwrap();
+        let (_, log) = run();
+        assert_eq!(log.lines().collect::<Vec<_>>(), ["bash_profile", &hf]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
