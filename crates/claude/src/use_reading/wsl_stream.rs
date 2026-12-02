@@ -26,6 +26,14 @@
 //!   output file ([`Reading::held`], for [`crate::bg_shells`]), and the
 //!   machine the shares are of, WSL's VM ([`Reading::machine`]).
 //!
+//! And what the app cannot do from Windows, the stream does for it: its
+//! sampler is the Linux app's capping one ([`super::Sampler::capping_tabs_for`]),
+//! so each tab's claude goes into its scope in `giverny-claude.slice`, with
+//! what it starts, on the pass that first sees it under a tab's stand-in
+//! ([`crate::tab_cap`], giverny#553). The escapes its sweep finds go to the
+//! app's feed dir, the one `--runs` is in ([`feeds_of_runs`]), where the
+//! tabs' hooks read them.
+//!
 //! A distribution with no Linux Giverny, or one too old to know
 //! `use-stream`, answers nothing: its stream ends and is tried again a
 //! minute later, and the app shows no figures for it, as before.
@@ -126,6 +134,21 @@ pub fn output_key(target: &str) -> Option<String> {
     (!session.is_empty() && !id.is_empty()).then(|| format!("{session}/{id}"))
 }
 
+/// The feed dir whose `giverny manage run` records are `runs`
+/// (`<feeds>/resources/runs`, [`crate::resources::ledger_path`]): the
+/// app's, which its tabs' hooks read. `None` for any other shape (a ledger
+/// moved by `$GIVERNY_LEDGER`).
+pub fn feeds_of_runs(runs: &std::path::Path) -> Option<std::path::PathBuf> {
+    if runs.file_name()? != "runs" {
+        return None;
+    }
+    let resources = runs.parent()?;
+    if resources.file_name()? != "resources" {
+        return None;
+    }
+    Some(resources.parent()?.to_path_buf())
+}
+
 /// Two disjoint groups' use together.
 fn plus(a: Use, b: Use) -> Use {
     fn sum<T: std::ops::Add<Output = T>>(x: Option<T>, y: Option<T>) -> Option<T> {
@@ -183,7 +206,14 @@ pub fn parse_line(line: &str) -> Option<Reading> {
 pub struct Seen {
     tabs: HashMap<(u32, u64), Option<String>>,
     held: HashMap<(u32, u64), (Vec<String>, u8)>,
+    /// The one tab sampled, when [`ONLY_TAB_ENV`] names one.
+    only: Option<String>,
 }
+
+/// Names the one tab a `use-stream` samples, and caps: for trying it on a
+/// tab of one's own beside the person's (giverny#553). Unset, every tab.
+#[cfg(target_os = "linux")]
+pub const ONLY_TAB_ENV: &str = "GIVERNY_USE_STREAM_ONLY_TAB";
 
 /// How many passes a process under a claude is looked at for an output
 /// file before it is taken to hold none: a wrapper may open it a moment
@@ -207,6 +237,7 @@ impl Sampler {
         self.tabs_seen.tabs.retain(|k, _| alive.contains(k));
         self.tabs_seen.held.retain(|k, _| alive.contains(k));
         let seen = &mut self.tabs_seen.tabs;
+        let only = self.tabs_seen.only.as_deref();
         let tab_of: HashMap<u32, String> = procs
             .iter()
             .filter_map(|p| {
@@ -215,7 +246,8 @@ impl Sampler {
                         .ok()
                         .and_then(|e| tab_of_environ(&e))
                 });
-                Some((p.pid, tab.clone()?))
+                let tab = tab.clone().filter(|t| only.is_none_or(|o| o == t))?;
+                Some((p.pid, tab))
             })
             .collect();
         let stand_ins = graft(&mut procs, &tab_of, std::process::id());
@@ -303,7 +335,13 @@ pub fn main(args: &[String]) -> i32 {
         .unwrap_or_else(|| {
             crate::run_live::runs_dir(&crate::resources::ledger_path(&crate::feed::feed_dir()))
         });
-    let mut sampler = Sampler::default();
+    // The app's tabs are capped here as the Linux app caps its own: the
+    // Windows app cannot see them (giverny#553).
+    let feeds = feeds_of_runs(&runs).unwrap_or_else(crate::feed::feed_dir);
+    let mut sampler = Sampler::capping_tabs_for(feeds);
+    sampler.tabs_seen.only = std::env::var(ONLY_TAB_ENV)
+        .ok()
+        .filter(|t| !t.trim().is_empty());
     let mut out = std::io::stdout().lock();
     let mut next = std::time::Instant::now();
     loop {
@@ -594,6 +632,72 @@ mod tests {
         assert_eq!(r.by_tab["giverny-7"].cpu_pct, 0);
         assert_eq!(r.total.cpu_pct, 25);
         assert_eq!(r.command_tabs.iter().collect::<Vec<_>>(), vec!["giverny-3"]);
+    }
+
+    /// The Windows app's tabs, grafted, are capped as the Linux app's are
+    /// (giverny#553): the claude under a tab's stand-in is the one the
+    /// adopter takes, with its build; the tab's shell, a plain shell tab
+    /// and a claude in no tab are not, nor a claude inside the claude.
+    #[test]
+    fn a_tabs_claude_in_the_grafted_tree_is_adopted_and_nothing_else() {
+        let mut procs = vec![
+            p(1, 0),
+            p(10, 1),  // relay
+            p(11, 10), // tab 3's shell
+            p(12, 11), // its claude
+            p(13, 12), // a build
+            p(14, 13), // a claude the build started
+            p(20, 1),  // relay
+            p(21, 20), // tab 7's shell, no claude
+            p(22, 21), // a plain command in it
+            p(30, 1),  // a claude in no tab
+            p(31, 30), // its child
+        ];
+        let tab_of: HashMap<u32, String> = [
+            (11, "giverny-3"),
+            (12, "giverny-3"),
+            (13, "giverny-3"),
+            (14, "giverny-3"),
+            (21, "giverny-7"),
+            (22, "giverny-7"),
+        ]
+        .into_iter()
+        .map(|(p, t)| (p, t.to_string()))
+        .collect();
+        graft(&mut procs, &tab_of, 999);
+        // What the pass hands the adopter: the claudes in the app's tree.
+        let is_claude = |pid: u32| [12, 14, 30].contains(&pid);
+        let claudes: HashSet<u32> = super::super::subtree(&procs, APP)
+            .into_iter()
+            .filter(|&p| is_claude(p))
+            .collect();
+        assert_eq!(claudes, [12, 14].into_iter().collect());
+        let adopt = crate::tab_cap::outermost(&procs, &claudes, &HashMap::new());
+        assert_eq!(adopt, vec![12], "the tab's claude, alone");
+        let same_cgroup = |_| Some("0::/init.scope\n".to_string());
+        assert_eq!(
+            crate::tab_cap::moved_with(&procs, 12, same_cgroup),
+            vec![12, 13, 14],
+            "what it started goes with it, its shell does not"
+        );
+        // Seen once, it is not moved again.
+        let seen: HashMap<u32, u64> = [(12, 12)].into_iter().collect();
+        assert!(crate::tab_cap::outermost(&procs, &claudes, &seen).is_empty());
+    }
+
+    #[test]
+    fn the_feed_dir_is_the_one_the_runs_dir_is_in() {
+        use std::path::{Path, PathBuf};
+        assert_eq!(
+            feeds_of_runs(Path::new(
+                "/mnt/c/Users/x/AppData/Roaming/giverny/feeds/resources/runs"
+            )),
+            Some(PathBuf::from(
+                "/mnt/c/Users/x/AppData/Roaming/giverny/feeds"
+            ))
+        );
+        assert_eq!(feeds_of_runs(Path::new("/tmp/ledger/runs")), None);
+        assert_eq!(feeds_of_runs(Path::new("/tmp/resources/other")), None);
     }
 
     #[test]

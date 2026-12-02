@@ -8,7 +8,10 @@
 //! moved into a transient systemd scope of its own,
 //! `giverny-claude-<pid>.scope`, inside one slice, [`SLICE`]. Everything it
 //! starts after that — its subagents (in-process), every Bash command,
-//! every build — is born in that scope, inside the slice.
+//! every build — is born in that scope, inside the slice. The Windows
+//! app's tabs in WSL, which it cannot see, are taken the same way by the
+//! sampler of its `giverny use-stream` there
+//! ([`crate::use_reading::wsl_stream`], giverny#553).
 //!
 //! - **The slice is the one ceiling**: hard `CPUQuota` and `MemoryMax`
 //!   (with no swap) at `[manager.limits]` (cores − 2 and 70 % of RAM unless
@@ -295,6 +298,34 @@ pub fn tab_claude(
     None
 }
 
+/// [`tab_claude`] for a tab with no app above it: the Windows app's, in
+/// WSL (giverny#553), whose shell's parent is WSL's relay. The tab's edge is
+/// its topmost process carrying `tab` (`tab_of`, from the environment), as
+/// [`crate::use_reading::wsl_stream::graft`] hangs it under the tab's
+/// stand-in: the claude found is the one the `use-stream` adopts.
+pub fn wsl_tab_claude(
+    start: u32,
+    tab: &str,
+    parent: impl Fn(u32) -> Option<u32>,
+    tab_of: impl Fn(u32) -> Option<String>,
+    is_claude: impl Fn(u32) -> bool,
+) -> Option<u32> {
+    const EDGE: u32 = crate::use_reading::wsl_stream::APP;
+    let in_tab = |pid: u32| tab_of(pid).as_deref() == Some(tab);
+    if !in_tab(start) {
+        return None;
+    }
+    tab_claude(
+        start,
+        EDGE,
+        |pid| {
+            let up = parent(pid)?;
+            Some(if up > 1 && in_tab(up) { up } else { EDGE })
+        },
+        is_claude,
+    )
+}
+
 /// What a capped tab's session start adds to `$CLAUDE_ENV_FILE`, which
 /// Claude Code sources in the shell of every Bash command it runs: the
 /// shell puts itself first in line for an OOM kill
@@ -341,22 +372,41 @@ pub fn with_env_line(text: &str) -> Option<String> {
 /// Nothing for a session that is no tab's own, where there is no user
 /// systemd (or `$GIVERNY_RUN_NO_SYSTEMD` is set), or anywhere but Linux.
 /// Quiet whatever happens: a failure leaves it to the sampler.
+///
+/// A tab of the Windows app, in WSL (giverny#553), has no app here to walk
+/// up to (`$GIVERNY_PID` does not cross into WSL): its edge is where the
+/// tab's `GIVERNY_TAB_ID` ends ([`wsl_tab_claude`]), as its `use-stream`
+/// sees the tab.
 #[cfg(target_os = "linux")]
 pub fn on_session_start(env_file: Option<&std::path::Path>) {
     use crate::lineage;
-    let Some(app) = std::env::var(lineage::APP_PID_ENV)
+    let app = std::env::var(lineage::APP_PID_ENV)
         .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-    else {
-        return;
-    };
-    if lineage::in_bg_job() || lineage::giverny_var("GIVERNY_TAB_ID").is_none() {
+        .and_then(|v| v.trim().parse::<u32>().ok());
+    if lineage::in_bg_job() {
         return;
     }
+    let Some(tab) = lineage::giverny_var("GIVERNY_TAB_ID") else {
+        return;
+    };
     let Some(start) = lineage::proc_parent(std::process::id()) else {
         return;
     };
-    let Some(claude) = tab_claude(start, app, lineage::proc_parent, lineage::proc_is_claude) else {
+    let claude = match app {
+        Some(app) => tab_claude(start, app, lineage::proc_parent, lineage::proc_is_claude),
+        None => wsl_tab_claude(
+            start,
+            &tab,
+            lineage::proc_parent,
+            |pid| {
+                std::fs::read(format!("/proc/{pid}/environ"))
+                    .ok()
+                    .and_then(|e| crate::use_reading::wsl_stream::tab_of_environ(&e))
+            },
+            lineage::proc_is_claude,
+        ),
+    };
+    let Some(claude) = claude else {
         return;
     };
     let cgroup_of = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
@@ -434,9 +484,26 @@ pub struct Adopter {
     /// never moved back.
     sweep: crate::escapes::Sweep,
     look: Option<crate::escapes::System>,
+    /// Where the sweep's escapes are recorded for the sessions' hooks to
+    /// tell: the feed dir of the app whose tabs these are. `None` for this
+    /// process's own ([`crate::feed::feed_dir`], the Linux app's); the
+    /// Windows app's, as WSL sees it, for its `use-stream`
+    /// ([`Adopter::for_feeds`], giverny#553).
+    feeds: Option<std::path::PathBuf>,
 }
 
 impl Adopter {
+    /// An adopter for an app that is not this process: the Windows app's
+    /// tabs in WSL, adopted by its `use-stream` there (giverny#553). The
+    /// same moves; the escapes found go to `feeds`, the app's feed dir,
+    /// which its tabs' hooks read (`$GIVERNY_FEED_DIR`).
+    pub fn for_feeds(feeds: std::path::PathBuf) -> Adopter {
+        Adopter {
+            feeds: Some(feeds),
+            ..Adopter::default()
+        }
+    }
+
     /// Move each claude not yet in the slice into a scope of its own
     /// there, and put every command under a capped claude first in line
     /// for an OOM kill. `procs` is the pass's process table; `claudes` the
@@ -525,7 +592,8 @@ impl Adopter {
                     f.cgroup
                 );
             }
-            crate::escapes::record(&crate::feed::feed_dir(), &found);
+            let feeds = self.feeds.clone().unwrap_or_else(crate::feed::feed_dir);
+            crate::escapes::record(&feeds, &found);
         }
     }
 
@@ -622,6 +690,44 @@ fn run_quiet(prog: &str, args: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
     use giverny_core::limits::Mem;
+
+    /// A Windows app's tab in WSL (giverny#553): the session start finds
+    /// the tab's claude by where the tab's id ends, not by an app pid.
+    #[test]
+    fn a_wsl_tabs_claude_is_found_where_its_tab_ends() {
+        // (pid, parent, tab, is claude)
+        let tree: &[(u32, u32, Option<&str>, bool)] = &[
+            (10, 1, None, false),               // WSL's relay (root's)
+            (11, 10, Some("giverny-3"), false), // the tab's shell
+            (12, 11, Some("giverny-3"), true),  // its claude
+            (13, 12, Some("giverny-3"), false), // the hook's shell
+            (14, 13, Some("giverny-3"), true),  // a claude inside it
+            (15, 14, Some("giverny-3"), false), // that one's hook shell
+            (20, 1, Some("giverny-3"), false),  // a multiplexer's server
+            (21, 20, Some("giverny-3"), true),  // a claude in it
+            (22, 21, Some("giverny-3"), false),
+            (30, 10, Some("giverny-9"), false), // another tab's shell
+        ];
+        let get = |pid: u32| tree.iter().find(|e| e.0 == pid);
+        let find = |start, tab| {
+            wsl_tab_claude(
+                start,
+                tab,
+                |p| get(p).map(|e| e.1),
+                |p| get(p).and_then(|e| e.2.map(String::from)),
+                |p| get(p).is_some_and(|e| e.3),
+            )
+        };
+        assert_eq!(find(13, "giverny-3"), Some(12), "the tab's own");
+        assert_eq!(find(15, "giverny-3"), None, "a claude inside a claude");
+        assert_eq!(
+            find(22, "giverny-3"),
+            Some(21),
+            "as its use-stream grafts it"
+        );
+        assert_eq!(find(30, "giverny-9"), None, "a shell is no claude");
+        assert_eq!(find(13, "giverny-9"), None, "not this tab's");
+    }
 
     #[test]
     fn the_scope_is_weighted_above_the_runs_and_protected_never_capped() {

@@ -473,6 +473,18 @@ impl Sampler {
         }
     }
 
+    /// [`Sampler::capping_tabs`] for an app that is not here: the Windows
+    /// app's tabs in WSL, sampled by its `use-stream` ([`wsl_stream`]).
+    /// The same moves into the slice, the same hold where there are no
+    /// cgroups; what the sweep finds goes to `feeds`, the app's feed dir
+    /// (giverny#553).
+    pub fn capping_tabs_for(feeds: std::path::PathBuf) -> Sampler {
+        Sampler {
+            caps: Some(crate::tab_cap::Adopter::for_feeds(feeds)),
+            ..Sampler::capping_tabs()
+        }
+    }
+
     #[cfg(target_os = "linux")]
     const GPU_EVERY: std::time::Duration = std::time::Duration::from_secs(6);
 
