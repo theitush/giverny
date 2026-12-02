@@ -101,8 +101,10 @@ fn read_loop(last: &Mutex<Option<Arc<Reading>>>, ctx: &egui::Context) {
             }
             // Nothing to read here and no caps to hold: no figures, no
             // thread. macOS reads nothing either but holds the caps each
-            // pass ([`giverny_claude::user_cap`]), so its loop goes on.
-            None if cfg!(not(any(target_os = "linux", target_os = "macos"))) => return,
+            // pass ([`giverny_claude::user_cap`]), so its loop goes on;
+            // Windows waits for its tabs in WSL to be read there
+            // ([`giverny_claude::use_reading::wsl_stream`], giverny#546).
+            None if cfg!(not(any(target_os = "linux", target_os = "macos", windows))) => return,
             None => {}
         }
         next += EVERY;
@@ -189,9 +191,15 @@ impl Load {
     }
 }
 
-/// This machine's total RAM, MiB, read once.
+/// This machine's total RAM, MiB, read once. The Windows app's figures
+/// are of its tabs in WSL, so a share of WSL's VM, once a reading from
+/// there has said how big it is (giverny#546).
 pub fn machine_ram_mb() -> u64 {
     use giverny_core::limits::Machine;
+    #[cfg(windows)]
+    if let Some(m) = giverny_claude::use_reading::wsl_stream::machine() {
+        return m.ram_mb;
+    }
     static RAM: OnceLock<u64> = OnceLock::new();
     *RAM.get_or_init(|| Machine::detect_cpu_ram().ram.0)
 }

@@ -148,7 +148,9 @@ pub fn tab_cwds_in(distro: &str) -> Vec<(String, String)> {
         return Vec::new();
     };
     publish_live_pids(distro, parse_live_pids(&text));
-    parse_tab_cwds(&text)
+    let tabs = parse_tab_cwds(&text);
+    publish_tabs(distro, !tabs.is_empty());
+    tabs
 }
 
 /// Nothing to probe where there is no distribution.
@@ -224,6 +226,48 @@ pub fn publish_live_pids(distro: &str, pids: Vec<(u32, Option<u64>)>) {
     if let Ok(mut map) = LIVE_PIDS.lock() {
         map.insert(distro.to_string(), pids.into_iter().collect());
     }
+}
+
+/// Is `pid` running in any distribution a sweep has reported — and, when
+/// `start` is given and the sweep read that pid's start time, is it the
+/// process that started then? For a pid whose distribution is not known: a
+/// `giverny manage run` command's or a task row's command's, which a Linux
+/// Giverny in WSL recorded (giverny#546). `None` before any sweep.
+pub fn pid_alive_anywhere(pid: u32, start: Option<u64>) -> Option<bool> {
+    let map = LIVE_PIDS.lock().ok()?;
+    if map.is_empty() {
+        return None;
+    }
+    Some(map.values().any(|pids| match (pids.get(&pid), start) {
+        (None, _) => false,
+        (Some(Some(seen)), Some(start)) => *seen == start,
+        (Some(_), _) => true,
+    }))
+}
+
+/// The distributions the last sweep found a Giverny tab in.
+static TAB_DISTROS: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Say whether a sweep found tabs in `distro`. Called only by the sweep,
+/// and only when the distribution answered.
+pub fn publish_tabs(distro: &str, any: bool) {
+    if let Ok(mut set) = TAB_DISTROS.lock() {
+        if any {
+            set.insert(distro.to_string());
+        } else {
+            set.remove(distro);
+        }
+    }
+}
+
+/// The distributions with a Giverny tab in them, as the last sweep found:
+/// where the app's figures are read ([`crate::use_reading::wsl_stream`]).
+pub fn tab_distros() -> Vec<String> {
+    TAB_DISTROS
+        .lock()
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// Is `pid` running inside the distribution holding `config_dir` — and,
@@ -726,6 +770,35 @@ mod tests {
         let start = crate::registry::stat_start_ticks(&stat);
         assert!(start.is_some());
         assert!(parse_live_pids(&text).contains(&(me, start)), "{text}");
+    }
+
+    #[test]
+    fn a_pid_is_alive_in_any_distribution_a_sweep_reported() {
+        // Other tests publish too: only this test's pids are asked about.
+        let distro = format!("test-546-{}", std::process::id());
+        publish_live_pids(&distro, vec![(4_000_001, Some(70)), (4_000_002, None)]);
+        assert_eq!(pid_alive_anywhere(4_000_001, Some(70)), Some(true));
+        assert_eq!(pid_alive_anywhere(4_000_001, None), Some(true));
+        assert_eq!(
+            pid_alive_anywhere(4_000_001, Some(71)),
+            Some(false),
+            "reused"
+        );
+        assert_eq!(
+            pid_alive_anywhere(4_000_002, Some(5)),
+            Some(true),
+            "start unread"
+        );
+        assert_eq!(pid_alive_anywhere(4_000_003, None), Some(false));
+    }
+
+    #[test]
+    fn the_distributions_with_tabs_are_the_last_sweeps() {
+        let distro = format!("test-546-tabs-{}", std::process::id());
+        publish_tabs(&distro, true);
+        assert!(tab_distros().contains(&distro));
+        publish_tabs(&distro, false);
+        assert!(!tab_distros().contains(&distro));
     }
 
     #[test]

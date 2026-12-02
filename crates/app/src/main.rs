@@ -651,6 +651,13 @@ fn main() -> eframe::Result {
             }
             return Ok(());
         }
+        // The Windows app's figures for its tabs in WSL, read here by a
+        // Linux Giverny and sent a line a second (giverny#546).
+        #[cfg(target_os = "linux")]
+        Some("use-stream") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            std::process::exit(giverny_claude::use_reading::wsl_stream::main(&args));
+        }
         #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
         Some(wslg::PROBE_ARG) => std::process::exit(wslg::probe()),
         Some("update") => {

@@ -800,6 +800,8 @@ fn read_ledger_loop(shared: &LedgerShared, ctx: &egui::Context) {
                     m
                 }
             };
+            #[cfg(windows)]
+            let m = in_wsl(m);
             if let Some(view) = read_ledger(&m, now) {
                 let mut snap = match shared.snap.lock() {
                     Ok(s) => s,
@@ -814,6 +816,18 @@ fn read_ledger_loop(shared: &LedgerShared, ctx: &egui::Context) {
         }
         std::thread::sleep(LEDGER_POLL);
     }
+}
+
+/// The Windows app's limits are WSL's VM's, where its tabs, and the
+/// commands the ledger leases to, run: its cores and RAM, once a reading
+/// from there has said (giverny#546). The GPUs are the same either side.
+#[cfg(windows)]
+fn in_wsl(mut m: Machine) -> Machine {
+    if let Some(vm) = giverny_claude::use_reading::wsl_stream::machine() {
+        m.cores = vm.cores;
+        m.ram = giverny_core::limits::Mem(vm.ram_mb);
+    }
+    m
 }
 
 /// One read of the ledger, under its lock, changing nothing on disk. No

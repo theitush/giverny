@@ -94,7 +94,35 @@ pub struct Reading {
     /// the rail's square under a Claude tab's mark says (giverny#510).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub commands: BTreeSet<u32>,
+    /// Each tab by its `GIVERNY_TAB_ID` (`giverny-3`), where the tabs'
+    /// shells are not the sampler's children: the Windows app's tabs in
+    /// WSL, read by a Linux Giverny there ([`wsl_stream`], giverny#546).
+    /// What [`Reading::tabs`] is for the Linux app.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_tab: BTreeMap<String, Use>,
+    /// [`Reading::commands`], by `GIVERNY_TAB_ID`, as [`Reading::by_tab`].
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub command_tabs: BTreeSet<String>,
+    /// Who holds each background shell's output file
+    /// (`…/<session>/tasks/<id>.output`), keyed `<session>/<id>`: pid and
+    /// start, as each was when first seen. What [`crate::bg_shells`] asks
+    /// `/proc` on Linux, for the Windows app (giverny#546).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub held: BTreeMap<String, Vec<(u32, u64)>>,
+    /// The machine the reading was taken on, where that is not the app's
+    /// own: WSL's VM, for the Windows app (giverny#546).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<Size>,
 }
+
+/// A machine's cores and RAM: what figures are a share of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Size {
+    pub cores: u32,
+    pub ram_mb: u64,
+}
+
+pub mod wsl_stream;
 
 /// What one pass knows about every process, and the GPU.
 #[derive(Debug, Clone, Default)]
@@ -234,6 +262,7 @@ impl Table {
                 .iter()
                 .filter_map(|pid| tab_of.get(pid).copied())
                 .collect(),
+            ..Reading::default()
         }
     }
 }
@@ -420,6 +449,15 @@ pub struct Sampler {
     /// Where the claudes' registry files are, found once (Linux).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     config_dirs: Option<Vec<std::path::PathBuf>>,
+    /// A Linux Giverny reading for a Windows app ([`wsl_stream`]): each
+    /// process's tab, and the shell output files it held, by
+    /// `(pid, start)`, read once each.
+    #[cfg(target_os = "linux")]
+    tabs_seen: wsl_stream::Seen,
+    /// The Windows app's: its Linux Giverny in each distribution with a tab
+    /// in it, and what each last sent ([`wsl_stream`], giverny#546).
+    #[cfg(windows)]
+    streams: wsl_stream::Streams,
 }
 
 impl Sampler {
@@ -442,16 +480,34 @@ impl Sampler {
     /// where there is no `/proc`. The first pass has no CPU yet.
     #[cfg(target_os = "linux")]
     pub fn sample(&mut self, app: u32, runs_dir: &Path) -> Option<Reading> {
-        use crate::session_use as su;
-        let ticks_per_s = su::sysconf(libc::_SC_CLK_TCK).unwrap_or(100);
-        let page_kb = su::sysconf(libc::_SC_PAGESIZE).unwrap_or(4096) / 1024;
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get() as u32)
-            .unwrap_or(1);
-        let mut procs = su::proc_table(page_kb);
+        let procs = Self::proc_table();
         if procs.is_empty() {
             return None;
         }
+        self.pass(app, runs_dir, procs).map(|(r, _)| r)
+    }
+
+    /// `/proc`'s table, each process's memory its resident set.
+    #[cfg(target_os = "linux")]
+    fn proc_table() -> Vec<Proc> {
+        use crate::session_use as su;
+        su::proc_table(su::sysconf(libc::_SC_PAGESIZE).unwrap_or(4096) / 1024)
+    }
+
+    /// [`Sampler::sample`]'s pass over `procs`, rooted at `app`; with the
+    /// table it was taken from.
+    #[cfg(target_os = "linux")]
+    fn pass(
+        &mut self,
+        app: u32,
+        runs_dir: &Path,
+        mut procs: Vec<Proc>,
+    ) -> Option<(Reading, Vec<Proc>)> {
+        use crate::session_use as su;
+        let ticks_per_s = su::sysconf(libc::_SC_CLK_TCK).unwrap_or(100);
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(1);
         let now = std::time::Instant::now();
         let plain = crate::run_live::running_plain(runs_dir);
         let runs: Vec<(String, String, HashSet<u32>)> =
@@ -500,7 +556,7 @@ impl Sampler {
             .attribute(&table.procs, &claudes, &crate::worker_pids::Machine);
         let claude_of = self.claude_of(&table.procs, &claudes, &runs);
         let commands = self.commands(&table.procs, &claudes);
-        Some(table.reading(
+        let reading = table.reading(
             su::now_ms(),
             app,
             |p| claudes.contains(&p),
@@ -508,7 +564,8 @@ impl Sampler {
             &agents,
             &claude_of,
             &commands,
-        ))
+        );
+        Some((reading, table.procs))
     }
 
     /// The commands the claudes run now ([`Reading::commands`]): each
@@ -597,7 +654,15 @@ impl Sampler {
         None
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    /// Windows: no figures of its own, but its tabs in WSL are measured
+    /// there, by a Linux Giverny in each distribution that has one
+    /// ([`wsl_stream`], giverny#546). `None` until one has answered.
+    #[cfg(windows)]
+    pub fn sample(&mut self, _app: u32, runs_dir: &Path) -> Option<Reading> {
+        self.streams.sample(runs_dir)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub fn sample(&mut self, _app: u32, _runs_dir: &Path) -> Option<Reading> {
         None
     }
