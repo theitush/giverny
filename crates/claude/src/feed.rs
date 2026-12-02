@@ -31,16 +31,9 @@ pub const FEED_VERSION: u64 = 1;
 pub const DIR_ENV: &str = "GIVERNY_FEED_DIR";
 
 /// `<config>/giverny/feeds` — the same base as Giverny's own state
-/// (`~/.config/giverny` on Linux).
+/// (`~/.config/giverny` on Linux, or `$GIVERNY_CONFIG_DIR`).
 pub fn default_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".config")
-        })
-        .join("giverny")
-        .join("feeds")
+    giverny_core::state::base_dir().join("feeds")
 }
 
 /// `$GIVERNY_FEED_DIR` when set and non-empty, else [`default_dir`].

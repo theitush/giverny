@@ -270,6 +270,63 @@ pub fn load(file: &Path) -> Vec<Record> {
         .collect()
 }
 
+/// Another history's lines merged into `ours` (giverny#549): the whole
+/// file, oldest first by when each task ended, and how many lines were new.
+/// A line is the same as one already there when key, session, start and
+/// end all agree — one landing; a task reopened and landed again is a
+/// second line, as it is in the history it came from — so merging the same
+/// history again adds nothing. Lines of theirs that do not parse are left behind; ours are
+/// kept as they are.
+pub fn merge(ours: &str, theirs: &str) -> (String, usize) {
+    type Id = (String, Option<String>, Option<String>, Option<String>);
+    fn id(r: &Record) -> Id {
+        (
+            r.key.clone(),
+            r.session.clone(),
+            r.started.clone(),
+            r.ended.clone(),
+        )
+    }
+    let mut lines: Vec<(Option<String>, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in ours.lines().filter(|l| !l.trim().is_empty()) {
+        let rec = serde_json::from_str::<Record>(line).ok();
+        if let Some(r) = &rec {
+            seen.insert(id(r));
+        }
+        lines.push((rec.and_then(|r| r.ended.or(r.started)), line.to_string()));
+    }
+    let mut added = 0;
+    for line in theirs.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(rec) = serde_json::from_str::<Record>(line) else {
+            continue;
+        };
+        if !seen.insert(id(&rec)) {
+            continue;
+        }
+        added += 1;
+        lines.push((rec.ended.or(rec.started), line.to_string()));
+    }
+    if added > 0 {
+        // A line with no time of its own goes with the line before it; the
+        // sort is stable, and RFC 3339 times in UTC sort as text.
+        let mut last = None;
+        for (at, _) in &mut lines {
+            match at {
+                Some(t) => last = Some(t.clone()),
+                None => at.clone_from(&last),
+            }
+        }
+        lines.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    let mut out = String::new();
+    for (_, line) in lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    (out, added)
+}
+
 /// The type word a title starts with: `BUG: x` → `BUG`. An upper-case word
 /// of two or more letters followed by a colon; anything else has no kind.
 pub fn kind_of(title: &str) -> Option<String> {
@@ -712,6 +769,44 @@ mod tests {
         );
         // No repo known: straight to everything.
         assert_eq!(told(None, Some("BUG")), told(Some("planets"), None));
+    }
+
+    /// giverny#549: another history merged in comes in time order, once.
+    #[test]
+    fn merging_a_history_adds_only_what_is_new_in_time_order() {
+        let line = |key: &str, started: &str, ended: &str| {
+            format!(
+                r#"{{"key":"{key}","session":"s","started":"{started}","ended":"{ended}","wall_s":60,"work_s":60}}"#
+            )
+        };
+        let ours = [
+            line("g#1", "2026-10-01T10:00:00Z", "2026-10-01T11:00:00Z"),
+            line("g#3", "2026-10-03T10:00:00Z", "2026-10-03T11:00:00Z"),
+        ]
+        .join("\n");
+        let theirs = [
+            line("g#2", "2026-10-02T10:00:00Z", "2026-10-02T11:00:00Z"),
+            line("g#3", "2026-10-03T10:00:00Z", "2026-10-03T11:00:00Z"),
+            "not json".to_string(),
+            line("g#4", "2026-10-04T10:00:00Z", "2026-10-04T11:00:00Z"),
+            // g#4 reopened and landed again: a landing of its own.
+            line("g#4", "2026-10-04T10:00:00Z", "2026-10-04T12:00:00Z"),
+        ]
+        .join("\n");
+        let (merged, added) = merge(&ours, &theirs);
+        assert_eq!(added, 3);
+        let keys: Vec<String> = merged
+            .lines()
+            .map(|l| serde_json::from_str::<Record>(l).unwrap().key)
+            .collect();
+        assert_eq!(keys, ["g#1", "g#2", "g#3", "g#4", "g#4"]);
+        let (again, added) = merge(&merged, &theirs);
+        assert_eq!(added, 0);
+        assert_eq!(again, merged);
+        // Into nothing: theirs, as it was, less what does not parse.
+        let (fresh, added) = merge("", &theirs);
+        assert_eq!(added, 4);
+        assert!(!fresh.contains("not json"));
     }
 
     #[test]

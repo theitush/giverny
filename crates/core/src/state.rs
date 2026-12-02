@@ -158,16 +158,30 @@ pub struct Paths {
     base: PathBuf,
 }
 
+/// Moves Giverny's whole directory — `config.toml`, `state/`, `feeds/` —
+/// somewhere else: for running a test build beside the real one without
+/// touching its settings, tabs or history. Windows has no other way to do
+/// it, since its config folder is not read from the environment.
+pub const DIR_ENV: &str = "GIVERNY_CONFIG_DIR";
+
+/// `$GIVERNY_CONFIG_DIR` when set and non-empty, else `<config>/giverny`
+/// (`~/.config/giverny` on Linux, `%APPDATA%\giverny` on Windows).
+pub fn base_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os(DIR_ENV).filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    dirs::config_dir()
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".config")
+        })
+        .join("giverny")
+}
+
 impl Paths {
     pub fn default_dirs() -> Self {
-        let base = dirs::config_dir()
-            .unwrap_or_else(|| {
-                dirs::home_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join(".config")
-            })
-            .join("giverny");
-        Paths { base }
+        Paths { base: base_dir() }
     }
 
     /// Custom base (tests).

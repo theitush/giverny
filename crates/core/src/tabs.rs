@@ -248,6 +248,32 @@ impl Workspace {
         id
     }
 
+    /// Put `tab`, made elsewhere, at the end of `category` under a fresh id,
+    /// leaving the active tab and the categories' folding as they are: how
+    /// tabs brought in from another Giverny arrive (giverny#549). Its
+    /// runtime-only fields start over.
+    pub fn adopt_tab(&mut self, category: CategoryId, tab: Tab) -> TabId {
+        let id = TabId(self.fresh_id());
+        let insert_at = self
+            .tabs
+            .iter()
+            .rposition(|t| t.category == category)
+            .map(|i| i + 1)
+            .unwrap_or(self.tabs.len());
+        self.tabs.insert(
+            insert_at,
+            Tab {
+                id,
+                category,
+                git_branch: None,
+                exited: false,
+                group: None,
+                ..tab
+            },
+        );
+        id
+    }
+
     /// Close a tab. Closing the active one goes back to the tab used before
     /// it — the one Ctrl+Tab would switch to — and only when there is none
     /// to the next in rail order, else the previous, else none.
@@ -796,6 +822,28 @@ mod tests {
         let ws = Workspace::default();
         assert_eq!(ws.categories.len(), 1);
         assert_eq!(ws.categories[0].name, "main");
+    }
+
+    #[test]
+    fn an_adopted_tab_takes_a_fresh_id_and_leaves_focus_alone() {
+        let mut ws = Workspace::default();
+        let cat = ws.categories[0].id;
+        let first = ws.add_tab(cat);
+        let other = ws.add_category("other");
+        ws.category_mut(other).unwrap().collapsed = true;
+        let mut tab = ws.tab(first).unwrap().clone();
+        tab.id = first;
+        tab.custom_title = Some("brought".into());
+        tab.group = Some(GroupId(99));
+        tab.exited = true;
+        let id = ws.adopt_tab(other, tab);
+        assert_ne!(id, first);
+        assert_eq!(ws.active, Some(first));
+        assert!(ws.category(other).unwrap().collapsed);
+        let t = ws.tab(id).unwrap();
+        assert_eq!(t.category, other);
+        assert_eq!(t.custom_title.as_deref(), Some("brought"));
+        assert!(t.group.is_none() && !t.exited);
     }
 
     #[test]
