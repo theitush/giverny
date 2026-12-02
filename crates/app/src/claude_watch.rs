@@ -512,6 +512,9 @@ pub struct ClaudeWatch {
     /// distribution's default account, not on Windows' `~/.claude`
     /// (giverny#546). Empty off Windows.
     pub wsl_tabs: HashMap<TabId, String>,
+    /// The last [`ClaudeWatch::set_management_panel`], when it left a WSL
+    /// account undecided: done again once a distribution answers.
+    plugin_pending: Option<PluginArgs>,
     /// What the last scan found for them: `Rotem's Workshop`, by session id.
     pub places: HashMap<String, String>,
     /// When the link was last checked for a target that is gone.
@@ -610,6 +613,17 @@ pub fn leaves_accounts_alone(value: Option<&std::ffi::OsStr>) -> bool {
 /// [`NO_ACCOUNT_SETUP_ENV`] as this process was started with.
 pub fn side_instance() -> bool {
     leaves_accounts_alone(std::env::var_os(NO_ACCOUNT_SETUP_ENV).as_deref())
+}
+
+/// What [`ClaudeWatch::set_management_panel`] was last asked, and how many
+/// distribution probes had answered then ([`wsl::probes_done`]).
+#[derive(Debug, Clone)]
+struct PluginArgs {
+    enable: bool,
+    skill: bool,
+    names: bool,
+    base: PathBuf,
+    probes_seen: u64,
 }
 
 /// What a write refused by a side instance reports, for the UI's log line.
@@ -982,6 +996,7 @@ impl ClaudeWatch {
             feeds: giverny_claude::feed::feed_dir(),
             place_sessions: None,
             wsl_tabs: HashMap::new(),
+            plugin_pending: None,
             places: HashMap::new(),
             #[cfg(unix)]
             last_link_check: Instant::now(),
@@ -1482,6 +1497,7 @@ impl ClaudeWatch {
         let active: Shown = active.into();
         let mut effects = WatchEffects::default();
         self.remember_peaks();
+        self.retry_management_panel();
 
         // Hook stream first (crisp transitions). A message this drain finds
         // was not there for the last one, so reached Giverny after it began.
@@ -2352,31 +2368,50 @@ impl ClaudeWatch {
             Err(err) => tracing::warn!("session names switch not written: {err}"),
         }
         let dir = giverny_claude::plugin::marketplace_dir(base);
+        let view = giverny_claude::view_ask::dir(base);
         // Each account's say, before anything is written: on Windows the
         // plugin serves only WSL accounts whose distribution has a Linux
-        // Giverny for its launchers to run (giverny#546).
-        let accounts: Vec<(PathBuf, bool, bool)> = self
+        // Giverny for its launchers to run, asked off this thread
+        // (giverny#546); one not answered yet is left as it is.
+        let warm = [dir.clone(), view.clone()];
+        let accounts: Vec<(PathBuf, bool, giverny_claude::plugin::Offer)> = self
             .profiles
             .iter()
             .map(|p| {
                 let settings = p.config_dir.join("settings.json");
-                let enable = enable && hooks::partly_installed_in(&settings);
-                let keys = enable && giverny_claude::plugin::offered_for(&settings);
-                (settings, enable, keys)
+                let hooked = enable && hooks::partly_installed_in(&settings);
+                let offer = if hooked {
+                    giverny_claude::plugin::offered_for(&settings, &warm)
+                } else {
+                    giverny_claude::plugin::Offer::No
+                };
+                (settings, hooked, offer)
             })
             .collect();
-        // Natively only where its shell-script launchers run (Unix); on
-        // Windows, for the WSL accounts that take it.
-        let plugin =
-            enable && (giverny_claude::plugin::NATIVE || accounts.iter().any(|(_, _, keys)| *keys));
-        if plugin {
+        let plan = giverny_claude::plugin::plan(
+            giverny_claude::plugin::NATIVE,
+            enable,
+            &accounts
+                .iter()
+                .map(|(_, hooked, offer)| (*hooked, *offer))
+                .collect::<Vec<_>>(),
+        );
+        // Asked again at the tick after an answer comes in.
+        self.plugin_pending = plan.waiting().then(|| PluginArgs {
+            enable,
+            skill,
+            names,
+            base: base.to_path_buf(),
+            probes_seen: wsl::probes_done(),
+        });
+        if plan.write_dir {
             // The hooks module reads its asks where the account's Claude
             // can: a WSL one through `/mnt/<drive>`.
-            let view = giverny_claude::view_ask::dir(base);
             let view = accounts
                 .iter()
-                .find(|(_, _, keys)| *keys)
-                .map(|(settings, _, _)| {
+                .zip(&plan.keys)
+                .find(|(_, keys)| **keys == Some(true))
+                .map(|((settings, _, _), _)| {
                     PathBuf::from(giverny_claude::plugin::dir_for(settings, &view))
                 })
                 .unwrap_or(view);
@@ -2391,16 +2426,23 @@ impl ClaudeWatch {
                 Err(err) => tracing::warn!("giverny plugin not written: {err}"),
             }
         }
-        for (p, (settings, enable, keys)) in self.profiles.iter().zip(accounts) {
-            match hooks::set_subagent_line(&settings, enable) {
+        for ((p, (settings, hooked, _)), keys) in self
+            .profiles
+            .iter()
+            .zip(accounts)
+            .zip(plan.keys.iter().copied())
+        {
+            match hooks::set_subagent_line(&settings, hooked) {
                 Ok(true) => tracing::info!(
                     "subagentStatusLine {} for {}",
-                    if enable { "installed" } else { "removed" },
+                    if hooked { "installed" } else { "removed" },
                     p.name
                 ),
                 Ok(false) => {}
                 Err(err) => tracing::info!("subagentStatusLine skipped for {}: {err}", p.name),
             }
+            // Not decided yet: left as it is.
+            let Some(keys) = keys else { continue };
             match giverny_claude::plugin::set_plugin(&settings, &dir, keys) {
                 Ok(true) => tracing::info!(
                     "giverny plugin {} for {}",
@@ -2411,13 +2453,33 @@ impl ClaudeWatch {
                 Err(err) => tracing::info!("giverny plugin skipped for {}: {err}", p.name),
             }
         }
-        if !plugin {
+        if plan.remove_dir {
             match giverny_claude::plugin::remove_dir(&dir) {
                 Ok(true) => tracing::info!("giverny plugin removed from {}", dir.display()),
                 Ok(false) => {}
                 Err(err) => tracing::warn!("giverny plugin dir not removed: {err}"),
             }
         }
+    }
+
+    /// Follow up a [`Self::set_management_panel`] that left a WSL account
+    /// undecided, once a distribution's answer has come in (giverny#546):
+    /// called each tick, it costs a load of a counter until then.
+    fn retry_management_panel(&mut self) {
+        let Some(args) = &self.plugin_pending else {
+            return;
+        };
+        if wsl::probes_done() == args.probes_seen {
+            return;
+        }
+        let PluginArgs {
+            enable,
+            skill,
+            names,
+            base,
+            ..
+        } = args.clone();
+        self.set_management_panel(enable, skill, names, &base);
     }
 
     /// Do all profiles have the live-usage statusline?
@@ -2763,6 +2825,7 @@ impl ClaudeWatch {
             )),
             place_sessions: None,
             wsl_tabs: HashMap::new(),
+            plugin_pending: None,
             places: HashMap::new(),
         }
     }

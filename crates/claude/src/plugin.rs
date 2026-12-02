@@ -308,20 +308,84 @@ pub fn files(exes: &[String], skill: bool, view_dir: &Path) -> Vec<(&'static str
 /// older build wrote into a native one is taken back as the switch's off does.
 pub const NATIVE: bool = cfg!(unix);
 
+/// Does one account get the plugin? On Windows a WSL account's answer
+/// comes from its distribution, which is asked off the UI thread and may
+/// not have answered yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    Yes,
+    No,
+    /// Not known yet: nothing about this account is changed until it is.
+    Undecided,
+}
+
 /// Does the account whose settings are at `settings_path` get the plugin?
 /// Every account on Unix. On Windows only an account inside a WSL
 /// distribution that has a Linux Giverny of its own
-/// ([`crate::wsl::linux_giverny`]): the launchers run that one, since
+/// ([`crate::wsl::linux_giverny_now`]): the launchers run that one, since
 /// `giverny manage` and the hook read `/proc`, start Linux commands and
 /// take the session id Claude Code exports, none of which reach a
 /// `giverny.exe` run through interop (giverny#546). A distribution with no
-/// Linux Giverny is left without it, as a native account is.
-pub fn offered_for(settings_path: &Path) -> bool {
+/// Linux Giverny is left without it, as a native account is. Never waits:
+/// a distribution not asked yet is [`Offer::Undecided`] while it is asked.
+/// `warm`: see [`crate::wsl::linux_giverny_now`].
+pub fn offered_for(settings_path: &Path, warm: &[PathBuf]) -> Offer {
     if NATIVE {
-        return true;
+        return Offer::Yes;
     }
-    crate::wsl::split_unc(settings_path)
-        .is_some_and(|(distro, _)| crate::wsl::linux_giverny(&distro).is_some())
+    let Some((distro, _)) = crate::wsl::split_unc(settings_path) else {
+        return Offer::No;
+    };
+    match crate::wsl::linux_giverny_now(&distro, warm) {
+        crate::wsl::Found::Yes(_) => Offer::Yes,
+        crate::wsl::Found::No => Offer::No,
+        crate::wsl::Found::Undecided => Offer::Undecided,
+    }
+}
+
+/// What following the switch does to the plugin ([`plan`]).
+#[derive(Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// Write the marketplace directory.
+    pub write_dir: bool,
+    /// Remove it.
+    pub remove_dir: bool,
+    /// Per account, in order: the keys on, off, or left as they are
+    /// (`None`, an account not decided yet).
+    pub keys: Vec<Option<bool>>,
+}
+
+impl Plan {
+    /// Is any account still undecided (to be looked at again when its
+    /// answer comes)?
+    pub fn waiting(&self) -> bool {
+        self.keys.iter().any(Option::is_none)
+    }
+}
+
+/// The plugin's part of following `claude.management_panel` (`enable`):
+/// `accounts` is, per account, whether it takes our hooks (the consent) and
+/// its [`Offer`]. `native` is [`NATIVE`]. An undecided account is left
+/// exactly as it is — keys and the directory they point at — so a working
+/// WSL account's settings do not flap on every start while its
+/// distribution boots (giverny#546). Off decides for every account.
+pub fn plan(native: bool, enable: bool, accounts: &[(bool, Offer)]) -> Plan {
+    let keys: Vec<Option<bool>> = accounts
+        .iter()
+        .map(|(hooked, offer)| match (enable && *hooked, offer) {
+            (false, _) => Some(false),
+            (true, Offer::Yes) => Some(true),
+            (true, Offer::No) => Some(false),
+            (true, Offer::Undecided) => None,
+        })
+        .collect();
+    let write_dir = enable && (native || keys.contains(&Some(true)));
+    let undecided = keys.iter().any(Option::is_none);
+    Plan {
+        write_dir,
+        remove_dir: !write_dir && !undecided,
+        keys,
+    }
 }
 
 /// Where the manage skill sits in the marketplace.
@@ -684,6 +748,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// An account whose distribution has not answered is left as it is:
+    /// no keys taken out, no directory removed from under them; the switch
+    /// off still decides for it (giverny#546).
+    #[test]
+    fn an_undecided_account_is_left_as_it_is() {
+        use Offer::*;
+        let p = plan(false, true, &[(true, Undecided)]);
+        assert_eq!(p.keys, vec![None]);
+        assert!(!p.write_dir && !p.remove_dir, "{p:?}");
+        assert!(p.waiting());
+
+        let p = plan(false, true, &[(true, Yes), (true, Undecided), (true, No)]);
+        assert_eq!(p.keys, vec![Some(true), None, Some(false)]);
+        assert!(p.write_dir && !p.remove_dir);
+
+        // Decided, none takes it: the directory goes.
+        let p = plan(false, true, &[(true, No), (false, Yes)]);
+        assert_eq!(p.keys, vec![Some(false), Some(false)]);
+        assert!(!p.write_dir && p.remove_dir && !p.waiting());
+
+        // Off is off, undecided or not.
+        let p = plan(false, false, &[(true, Undecided)]);
+        assert_eq!(p.keys, vec![Some(false)]);
+        assert!(p.remove_dir && !p.waiting());
+
+        // Unix: the directory is written with the switch on, as before.
+        let p = plan(true, true, &[(false, Yes)]);
+        assert!(p.write_dir && p.keys == vec![Some(false)]);
     }
 
     /// A WSL account's launchers (the Windows build's) run the Linux
