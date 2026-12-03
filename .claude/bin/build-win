@@ -52,7 +52,9 @@ out=$CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/giverny.exe
 stage=$CARGO_TARGET_DIR/win-out/giverny-$sha.exe
 mkdir -p "$(dirname "$stage")"
 # shellcheck disable=SC2086
-systemd-run --user --scope -q -p MemoryMax=10G -p MemorySwapMax=0 -- \
+# --slice-inherit: stay in the tab's capped slice (giverny#556); a bare scope
+# lands in app.slice, outside [manager.limits], and took all 14 cores.
+systemd-run --user --scope -q --slice-inherit -p MemoryMax=10G -p MemorySwapMax=0 -p CPUQuota=400% -- \
   $R/.claude/bin/cargo-shared \
   --then "cargo-zigbuild rustc $T --bin giverny -- -C link-arg=$res/giverny.res && cp '$out' '$stage'" \
   zigbuild $T
