@@ -86,7 +86,8 @@ cp "$stage" "$BIN/giverny.new.exe"
 (cd "$BIN" && ./giverny.new.exe --version >/dev/null) || { echo "build-win: the new exe does not run" >&2; exit 1; }
 # Old exes out; one still running refuses, and is gone next time.
 for old in "$BIN"/giverny.exe.*; do
-  [ -e "$old" ] && rm -f "$old" 2>/dev/null
+  [ -e "$old" ] || continue
+  rm -f "$old" 2>/dev/null || true
 done
 if [ -e "$BIN/giverny.exe" ]; then
   keep=$BIN/giverny.exe.old
