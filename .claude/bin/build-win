@@ -13,9 +13,12 @@
 # goes through cargo-shared (the shared folder's one-build lock), and the
 # relink runs under that same lock.
 #
-# --install renames the running exe to giverny.exe.before-<new sha> (Windows
-# allows renaming a running exe) and moves the new one in; the open window keeps the
-# old code until it is reopened. Nothing is deleted.
+# --install renames the running exe to giverny.exe.old (Windows allows renaming
+# a running exe, not deleting it) and moves the new one in; the open window keeps
+# the old code until it is reopened. No pile of old exes (Ita, 2026-12-06: "dont
+# add multiple exes ill nver see or use"): every other giverny.exe.* there is
+# deleted first, and the one still running is left for the next install. The
+# staged builds in win-out/ go too, all but this one and any under an hour old.
 #
 # Setup, once: rustup target add x86_64-pc-windows-gnu; zig in .toolchain/zig/;
 # cargo-zigbuild in .toolchain/cargo/bin/ (see giverny#239 for versions).
@@ -81,11 +84,16 @@ echo "build-win: $stage ($sha)"
 [ -n "$install" ] || exit 0
 cp "$stage" "$BIN/giverny.new.exe"
 (cd "$BIN" && ./giverny.new.exe --version >/dev/null) || { echo "build-win: the new exe does not run" >&2; exit 1; }
+# Old exes out; one still running refuses, and is gone next time.
+for old in "$BIN"/giverny.exe.*; do
+  [ -e "$old" ] && rm -f "$old" 2>/dev/null
+done
 if [ -e "$BIN/giverny.exe" ]; then
-  keep=$BIN/giverny.exe.before-$sha
+  keep=$BIN/giverny.exe.old
   [ -e "$keep" ] && keep=$keep-$(date +%s)
   mv "$BIN/giverny.exe" "$keep"
-  echo "build-win: kept the previous exe as $(basename "$keep")"
 fi
 mv "$BIN/giverny.new.exe" "$BIN/giverny.exe"
+# An hour old: a worker's build of a moment ago may still be under test.
+find "$(dirname "$stage")" -maxdepth 1 -name 'giverny-*.exe' ! -path "$stage" -mmin +60 -delete
 echo "build-win: installed $sha; reopen Giverny on Windows to run it"
