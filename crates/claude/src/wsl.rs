@@ -207,6 +207,7 @@ pub fn tab_cwds_in(distro: &str) -> Vec<(String, String)> {
     };
     publish_live_pids(distro, parse_live_pids(&text));
     publish_tab_pids(distro, parse_tab_pids(&text));
+    publish_tab_attaches(distro, parse_tab_attaches(&text));
     let tabs = parse_tab_cwds(&text);
     publish_tabs(distro, !tabs.is_empty());
     tabs
@@ -229,6 +230,8 @@ env=$(tr '\0' '\n' 2>/dev/null < "$d/environ") || continue
 case "$env" in *CLAUDE_JOB_DIR=*) continue ;; esac
 id=$(printf '%s\n' "$env" | sed -n 's/^GIVERNY_TAB_ID=//p' | head -n1)
 [ -n "$id" ] || continue
+cmd=$(tr '\0\t\n' '   ' < "$d/cmdline" 2>/dev/null)
+case "$cmd" in *attach*) printf 'argv %s %s\n' "$id" "$cmd" ;; esac
 cwd=$(readlink "$d/cwd" 2>/dev/null) || continue
 [ -n "$cwd" ] || continue
 ppid=$(sed -n 's/^PPid:[[:space:]]*//p' "$d/status" 2>/dev/null)
@@ -257,6 +260,47 @@ fn parse_tab_pids(text: &str) -> Vec<(u32, String)> {
             (!tab.is_empty()).then(|| (pid, tab.to_string()))
         })
         .collect()
+}
+
+/// The job each tab's `claude attach <target>` names, as `(tab id,
+/// target)`, from the sweep's `argv` lines (giverny#558): what a tab
+/// restored onto a background job runs, and which registers no session.
+#[cfg(any(windows, test))]
+fn parse_tab_attaches(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.strip_prefix("argv ")?.split_whitespace();
+            let tab = words.next()?.to_string();
+            let argv: Vec<String> = words.map(String::from).collect();
+            Some((tab, crate::attach::target(&argv)?))
+        })
+        .collect()
+}
+
+/// Each distribution's tabs running `claude attach`, as the last sweep
+/// found them. Unlike [`TAB_PIDS`] an empty answer counts: the attach ended.
+static TAB_ATTACHES: std::sync::LazyLock<std::sync::Mutex<Attaches>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Each distribution's `(tab id, attach target)` pairs.
+type Attaches = std::collections::HashMap<String, Vec<(String, String)>>;
+
+/// Publish one distribution's attaching tabs. Called only by the sweep,
+/// which never gets here when the distribution did not answer.
+pub fn publish_tab_attaches(distro: &str, attaches: Vec<(String, String)>) {
+    if let Ok(mut map) = TAB_ATTACHES.lock() {
+        map.insert(distro.to_string(), attaches);
+    }
+}
+
+/// Every WSL tab's `claude attach` target, as `(tab id, target)`: for a
+/// Windows app, whose tab's shell is a `wsl.exe` the attach does not run
+/// under ([`crate::attach::under`] finds nothing there).
+pub fn tab_attaches() -> Vec<(String, String)> {
+    TAB_ATTACHES
+        .lock()
+        .map(|m| m.values().flatten().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// The tab each process in a distribution belongs to, as the last sweep
@@ -1512,5 +1556,30 @@ mod tests {
         assert_eq!(tab_of_pid(account, 614570).as_deref(), Some("giverny-120"));
         assert_eq!(tab_of_pid(account, 5), None);
         assert_eq!(tab_of_pid(Path::new("/home/u/.claude"), 614570), None);
+    }
+
+    /// giverny#558: a tab restored onto a background job runs
+    /// `claude attach <job>`, which registers no session; the sweep's
+    /// `argv` lines say which job each tab attaches to, and no other
+    /// parser takes them for a row.
+    #[test]
+    fn the_sweep_names_each_tabs_attach() {
+        let text = "giverny-99\t4098062\t4098000\t/home/u/giverny\n\
+                    argv giverny-99 claude attach 7a3429f9 \n\
+                    argv giverny-120 /usr/bin/node /x/claude-code/cli.js attach --quiet 10627074\n\
+                    argv giverny-5 grep attach notes.txt\n\
+                    pids 4098062:10\n";
+        assert_eq!(
+            parse_tab_attaches(text),
+            vec![
+                ("giverny-99".to_string(), "7a3429f9".to_string()),
+                ("giverny-120".to_string(), "10627074".to_string())
+            ]
+        );
+        assert_eq!(
+            parse_tab_pids(text),
+            vec![(4098062, "giverny-99".to_string())]
+        );
+        assert_eq!(parse_tab_cwds(text).len(), 1);
     }
 }

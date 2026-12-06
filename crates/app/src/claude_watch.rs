@@ -1815,10 +1815,18 @@ impl ClaudeWatch {
                 .name("giverny session scan".into())
                 .spawn(move || {
                     let live = registry::scan(dirs);
-                    let attached = shells
+                    let mut attached: HashMap<TabId, String> = shells
                         .into_iter()
                         .filter_map(|(tab, shell)| Some((tab, attach::under(shell)?)))
                         .collect();
+                    // A WSL tab of the Windows app: its shell is a
+                    // `wsl.exe` the attach does not run under, and the
+                    // distribution says instead (giverny#558).
+                    for (tab, target) in wsl::tab_attaches() {
+                        if let Some(tab) = tab_id_named(&tab) {
+                            attached.entry(tab).or_insert(target);
+                        }
+                    }
                     let places = session_places(&feeds, &place_ids);
                     let _ = tx.send(ScanResult {
                         live,
