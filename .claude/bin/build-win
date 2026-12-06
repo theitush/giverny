@@ -54,10 +54,16 @@ T="--release --target x86_64-pc-windows-gnu -p giverny"
 out=$CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/giverny.exe
 stage=$CARGO_TARGET_DIR/win-out/giverny-$sha.exe
 mkdir -p "$(dirname "$stage")"
+# Under `giverny-manage run <task>` the build stays in the row's own scope,
+# so the row shows its CPU and the lease's memory guarantee covers it; a scope
+# of its own here put it beside the row, which read 0 cpu (giverny#559). Run
+# any other way it gets a capped scope; --slice-inherit keeps that in the
+# tab's capped slice (giverny#556): a bare scope lands in app.slice, outside
+# [manager.limits], and took all 14 cores.
+cap="systemd-run --user --scope -q --slice-inherit -p MemoryMax=10G -p MemorySwapMax=0 -p CPUQuota=400% --"
+grep -q '/giverny-run-[^/]*\.scope$' /proc/self/cgroup && cap=
 # shellcheck disable=SC2086
-# --slice-inherit: stay in the tab's capped slice (giverny#556); a bare scope
-# lands in app.slice, outside [manager.limits], and took all 14 cores.
-systemd-run --user --scope -q --slice-inherit -p MemoryMax=10G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+$cap \
   $R/.claude/bin/cargo-shared \
   --then "cargo-zigbuild rustc $T --bin giverny -- -C link-arg=$res/giverny.res && cp '$out' '$stage'" \
   zigbuild $T
