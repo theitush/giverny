@@ -428,6 +428,9 @@ pub struct WatchEffects {
     pub captured: Vec<(TabId, Option<String>, Option<PathBuf>)>,
     /// Desktop notifications to fire: `(summary, body)`.
     pub notify: Vec<(String, String)>,
+    /// The accounts were found again after the start ([`ClaudeWatch::adopt_late`]):
+    /// the config's account settings are for the app to apply to them.
+    pub accounts_found: bool,
 }
 
 pub struct ClaudeWatch {
@@ -716,6 +719,13 @@ fn tilde(path: &str) -> String {
         Some(short) if !short.is_empty() => short,
         _ => path.to_string(),
     }
+}
+
+/// Does a second look at the accounts find one inside WSL? What
+/// [`ClaudeWatch::look_again`] waits for: a start that asked a distribution
+/// still booting found none.
+fn holds_a_wsl_account(found: &[Profile]) -> bool {
+    found.iter().any(|p| wsl::is_wsl_path(&p.config_dir))
 }
 
 /// The rail's words for `owners`, or `None` when there is nothing to say.
@@ -1093,57 +1103,7 @@ impl ClaudeWatch {
 
         let plugin_dir = giverny_claude::plugin::marketplace_dir(base);
         let leave_accounts = side_instance();
-        let mut owners = Owners::default();
-        if leave_accounts {
-            tracing::info!("{LEFT_ALONE}");
-        } else {
-            // Before anything is written: what is written names the link.
-            // Not taken from a Giverny that is running (giverny#547).
-            let link = owner::link_holder();
-            #[cfg(unix)]
-            if link.take_at_start() {
-                if let Err(err) = hooks::point_link() {
-                    tracing::warn!("giverny link not pointed here: {err}");
-                }
-            } else {
-                tracing::warn!("giverny link left to the Giverny running it: {link:?}");
-            }
-            // What the accounts name once the link is settled: an account
-            // whose hooks a running Giverny holds is left to it, and said.
-            owners = look_at_owners(&profiles, &plugin_dir, false);
-            for (_, name, holder) in &mut owners.accounts {
-                if holder.take_at_start() {
-                    // Ours, or a Giverny's that is gone: written below as
-                    // they always were, and so this one's.
-                    *holder = Holder::Me;
-                } else if holder.warns() {
-                    tracing::warn!("hooks of {name} left to the Giverny running them: {holder:?}");
-                }
-            }
-            owners.link = Some(if link.take_at_start() {
-                LinkHolder::Me
-            } else {
-                link
-            });
-        }
-        let held: HashSet<PathBuf> = profiles
-            .iter()
-            .filter(|p| owners.link_held() || owners.held(&p.config_dir))
-            .map(|p| p.config_dir.clone())
-            .collect();
-        // Reads nothing from Giverny's config, so a config that does not
-        // parse is no reason to skip it; a side instance skips it all.
-        Self::adopt_statusline_where_hooked(&profiles, leave_accounts, &held);
-        if !leave_accounts {
-            // Said at once, so a Giverny starting beside this one sees it.
-            for p in &profiles {
-                let settings = p.config_dir.join("settings.json");
-                let _ = owner::beat(
-                    &p.config_dir,
-                    &owner::Mine::for_settings(&settings, &plugin_dir),
-                );
-            }
-        }
+        let owners = Self::settle_accounts(&profiles, &plugin_dir, leave_accounts);
         let mut watch = ClaudeWatch {
             refreshing: Arc::new(Mutex::new(HashSet::new())),
             attempted: Arc::new(Mutex::new(HashMap::new())),
@@ -1209,6 +1169,66 @@ impl ClaudeWatch {
         watch.all_jobs = jobs::scan(watch.profiles.iter().map(|p| p.config_dir.clone()));
         watch.refresh_usage();
         (watch, spooled)
+    }
+
+    /// What a start does to the accounts it found, before anything else
+    /// reads them: settle who holds the link and each account's hooks
+    /// (giverny#547), bring this Giverny's hook paths and status line up to
+    /// date where it may, and leave a beacon. Also for accounts found after
+    /// the start ([`Self::look_again`]), which a start never saw.
+    fn settle_accounts(profiles: &[Profile], plugin_dir: &Path, leave_accounts: bool) -> Owners {
+        let mut owners = Owners::default();
+        if leave_accounts {
+            tracing::info!("{LEFT_ALONE}");
+        } else {
+            // Before anything is written: what is written names the link.
+            // Not taken from a Giverny that is running (giverny#547).
+            let link = owner::link_holder();
+            #[cfg(unix)]
+            if link.take_at_start() {
+                if let Err(err) = hooks::point_link() {
+                    tracing::warn!("giverny link not pointed here: {err}");
+                }
+            } else {
+                tracing::warn!("giverny link left to the Giverny running it: {link:?}");
+            }
+            // What the accounts name once the link is settled: an account
+            // whose hooks a running Giverny holds is left to it, and said.
+            owners = look_at_owners(profiles, plugin_dir, false);
+            for (_, name, holder) in &mut owners.accounts {
+                if holder.take_at_start() {
+                    // Ours, or a Giverny's that is gone: written below as
+                    // they always were, and so this one's.
+                    *holder = Holder::Me;
+                } else if holder.warns() {
+                    tracing::warn!("hooks of {name} left to the Giverny running them: {holder:?}");
+                }
+            }
+            owners.link = Some(if link.take_at_start() {
+                LinkHolder::Me
+            } else {
+                link
+            });
+        }
+        let held: HashSet<PathBuf> = profiles
+            .iter()
+            .filter(|p| owners.link_held() || owners.held(&p.config_dir))
+            .map(|p| p.config_dir.clone())
+            .collect();
+        // Reads nothing from Giverny's config, so a config that does not
+        // parse is no reason to skip it; a side instance skips it all.
+        Self::adopt_statusline_where_hooked(profiles, leave_accounts, &held);
+        if !leave_accounts {
+            // Said at once, so a Giverny starting beside this one sees it.
+            for p in profiles {
+                let settings = p.config_dir.join("settings.json");
+                let _ = owner::beat(
+                    &p.config_dir,
+                    &owner::Mine::for_settings(&settings, plugin_dir),
+                );
+            }
+        }
+        owners
     }
 
     fn check_installed(profiles: &[Profile]) -> bool {
@@ -1282,13 +1302,20 @@ impl ClaudeWatch {
                 // Installed once, but not for everything we listen to now: a
                 // new event in a new version. Consent was given; bring the
                 // file up to date rather than asking again.
-                if hooks::partly_installed_in(&settings) {
-                    match hooks::install_into(&settings) {
-                        Ok(_) => tracing::info!("hooks brought up to date for {}", p.name),
-                        Err(e) => tracing::warn!("hook update failed for {}: {e}", p.name),
+                if !hooks::partly_installed_in(&settings) {
+                    continue;
+                }
+                match hooks::install_into(&settings) {
+                    Ok(_) => tracing::info!("hooks brought up to date for {}", p.name),
+                    Err(e) => {
+                        tracing::warn!("hook update failed for {}: {e}", p.name);
+                        continue;
                     }
                 }
-                continue;
+                // And on to the status line below, which is just as stale:
+                // it used to wait for a start that found the hooks whole,
+                // and kept an older Giverny's spelling of this one's path
+                // that the rail then took for another Giverny (giverny#557).
             }
             // Our entries point at whichever binary installed them. After a
             // `cargo install` or a moved build, that path can be stale —
@@ -1824,7 +1851,7 @@ impl ClaudeWatch {
         // itself every time a session fetches usage, which is the freshest
         // source there is short of the statusline push.
         self.watch_caches();
-        self.look_again();
+        self.look_again(&mut effects);
         if self.cache_dirty.swap(false, Ordering::Relaxed)
             || self.last_usage.elapsed() >= USAGE_READ_INTERVAL
         {
@@ -2446,7 +2473,7 @@ impl ClaudeWatch {
     /// account living in it is then missing for the whole run: no usage, no
     /// identity, and a resumed session attributed to nobody. It will answer a
     /// minute later; this is what asks again.
-    fn look_again(&mut self) {
+    fn look_again(&mut self, effects: &mut WatchEffects) {
         if !cfg!(windows)
             || self.late_in_flight.get()
             || self.last_look.elapsed() < LOOK_AGAIN_INTERVAL
@@ -2460,11 +2487,15 @@ impl ClaudeWatch {
         {
             return;
         }
+        // Taken when it holds a WSL account, not when it is longer: with no
+        // account anywhere, the start fell back to an empty `~/.claude` on
+        // this side, which a second look rightly drops, so the list that
+        // finds the WSL account is no longer than the one it replaces
+        // (giverny#557).
         if let Some(found) = self.late.lock().ok().and_then(|mut l| l.take())
-            && found.len() > self.profiles.len()
+            && holds_a_wsl_account(&found)
         {
-            self.profiles = found;
-            self.refresh_usage();
+            self.adopt_late(found, effects);
             return;
         }
         self.last_look = Instant::now();
@@ -2481,6 +2512,31 @@ impl ClaudeWatch {
                 }
                 in_flight.set(false);
             });
+    }
+
+    /// Accounts found after the start ([`Self::look_again`]) replace the
+    /// ones it found, and get what a start gives an account: the link and
+    /// the hooks settled, a beacon, the hooks' state and usage read again,
+    /// a fresh look at who holds them, and the config's account settings
+    /// (`effects.accounts_found`, which the app applies).
+    fn adopt_late(&mut self, found: Vec<Profile>, effects: &mut WatchEffects) {
+        tracing::info!(
+            "accounts found after the start: {}",
+            found
+                .iter()
+                .map(|p| p.config_dir.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        self.profiles = found;
+        self.owners = Self::settle_accounts(&self.profiles, &self.plugin_dir, self.leave_accounts);
+        // A look at the old accounts still in flight says nothing now.
+        self.owners_taken += 1;
+        self.owners_rx = None;
+        self.last_owner_check = Instant::now();
+        self.hooks_installed = Self::check_installed(&self.profiles);
+        self.refresh_usage();
+        effects.accounts_found = true;
     }
 
     fn refresh_usage(&mut self) {
@@ -5418,5 +5474,111 @@ mod tests {
         w.tick(&HashMap::new(), None, &HashMap::new(), &HashMap::new());
         assert_eq!(w.sessions_without_hooks(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// giverny#557: a Windows start that asked WSL before it answered fell
+    /// back to the empty `~/.claude` on this side. The second look finds
+    /// the WSL account alone, a list no longer than the one it replaces,
+    /// and it is taken all the same; one that finds no WSL account is not.
+    #[test]
+    fn a_late_wsl_account_replaces_the_fallback() {
+        let profile = |dir: &str| Profile {
+            name: ".claude".into(),
+            config_dir: PathBuf::from(dir),
+            email: None,
+            account_uuid: None,
+        };
+        let fallback = vec![profile(r"C:\Users\u\.claude")];
+        let wsl = vec![profile(r"\\wsl.localhost\Ubuntu\home\u\.claude")];
+        assert_eq!(wsl.len(), fallback.len());
+        assert!(holds_a_wsl_account(&wsl));
+        assert!(!holds_a_wsl_account(&fallback));
+
+        let root = std::env::temp_dir().join(format!(
+            "giverny-late-account-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        let empty = root.join("empty");
+        let account = root.join("claude-work");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&account).unwrap();
+        std::fs::write(
+            account.join(".claude.json"),
+            r#"{"cachedUsageUtilization":{"fetchedAtMs":1,"utilization":{"limits":[{"kind":"session","percent":7,"is_active":true}]}}}"#,
+        )
+        .unwrap();
+        let mut w = ClaudeWatch::for_tests();
+        // Nothing written to a real account or the real link from a test.
+        w.leave_accounts = true;
+        w.profiles = vec![Profile {
+            config_dir: empty.clone(),
+            ..profile("")
+        }];
+        w.refresh_usage();
+        assert!(w.accounts[0].usage.is_none(), "the fallback has no usage");
+        w.owners_taken = 3;
+
+        let mut effects = WatchEffects::default();
+        w.adopt_late(
+            vec![Profile {
+                config_dir: account.clone(),
+                ..profile("")
+            }],
+            &mut effects,
+        );
+        assert!(effects.accounts_found, "the app sets the account up");
+        assert_eq!(w.profiles.len(), 1);
+        assert_eq!(w.accounts.len(), 1);
+        assert_eq!(w.accounts[0].profile.config_dir, account);
+        let usage = w.accounts[0].usage.as_ref().expect("read at once");
+        assert_eq!(usage.limits.len(), 1);
+        assert_eq!(w.owners_taken, 4, "a look at the old accounts is dropped");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// giverny#557: a start that brought partly installed hooks up to date
+    /// stopped there, and left the status line an older Giverny had
+    /// written, in that one's spelling of the path, for the rail to call
+    /// another Giverny's. The status line is brought up to date with them.
+    #[test]
+    fn hooks_brought_up_to_date_bring_the_status_line() {
+        let root = std::env::temp_dir().join(format!(
+            "giverny-partly-statusline-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        let account = root.join("claude");
+        std::fs::create_dir_all(&account).unwrap();
+        let settings = account.join("settings.json");
+        let relay = hooks::relay_command_for(&settings);
+        std::fs::write(
+            &settings,
+            serde_json::to_vec(&serde_json::json!({
+                "hooks": {"Stop": [{"hooks": [{"type": "command", "command": relay}]}]},
+                "statusLine": {"type": "command", "command": "/old/build/giverny statusline", "padding": 0},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(hooks::partly_installed_in(&settings));
+        assert!(!hooks::installed_in(&settings));
+        let profile = Profile {
+            name: "test".into(),
+            config_dir: account.clone(),
+            email: None,
+            account_uuid: None,
+        };
+        ClaudeWatch::adopt_statusline_where_hooked(&[profile], false, &HashSet::new());
+        assert!(hooks::installed_in(&settings), "hooks brought up to date");
+        let root_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+        assert_eq!(
+            root_json["statusLine"]["command"].as_str(),
+            Some(hooks::statusline_command_for(&settings).as_str()),
+            "the status line too"
+        );
+        assert!(!hooks::needs_path_refresh(&settings));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

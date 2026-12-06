@@ -8213,6 +8213,12 @@ impl eframe::App for App {
         let effects = self
             .claude
             .tick(&shell_pids, shown.clone(), &titles, &opened);
+        // Accounts a WSL distribution named only after the start: what the
+        // start set up in every account, set up in these (giverny#557).
+        // Not while the config does not parse: the reload does it then.
+        if effects.accounts_found && !self.accounts_unset {
+            set_up_accounts(&mut self.claude, &self.cfg, true, self.paths.base());
+        }
         let claude = &self.claude;
         self.job_ends
             .poll(|id| claude.job(id).is_some_and(|j| j.worth_watching()));
@@ -8615,6 +8621,23 @@ fn codex_doctor() {
     }
 }
 
+/// Does a hook command start by running a program at a Windows path
+/// (`C:/…`, `C:\…`, `\\server\…`, quoted or not)? The shell inside WSL
+/// cannot run one. A command that starts any other way is the shell's to
+/// read: a Linux path, or the launcher a WSL account's hooks run, which
+/// picks the program itself (`G=…; exec "$G"`, giverny#556) and which
+/// `doctor` called a Windows path for the `/mnt/c/…` fallback inside it
+/// (giverny#557).
+fn names_a_windows_program(cmd: &str) -> bool {
+    let cmd = cmd.trim_start().trim_start_matches(['\'', '"']);
+    let mut chars = cmd.chars();
+    let drive = matches!(
+        (chars.next(), chars.next(), chars.next()),
+        (Some(d), Some(':'), Some('/' | '\\')) if d.is_ascii_alphabetic()
+    );
+    drive || cmd.starts_with("\\\\")
+}
+
 /// `giverny doctor` — print exactly what the app sees of your Claude setup.
 fn doctor() {
     use giverny_claude::{hooks, profiles, registry, usage};
@@ -8856,9 +8879,8 @@ fn doctor() {
         // The command itself, because a hook pointing at a path its own shell
         // cannot run is installed, correct-looking, and completely inert.
         if let Some(cmd) = hooks::installed_command(&settings) {
-            let runnable = !giverny_claude::wsl::is_wsl_path(&p.config_dir)
-                || cmd.starts_with('/')
-                || cmd.starts_with('\'');
+            let runnable =
+                !giverny_claude::wsl::is_wsl_path(&p.config_dir) || !names_a_windows_program(&cmd);
             println!(
                 "    runs       {cmd}{}",
                 if runnable {
@@ -8977,6 +8999,26 @@ fn failed_exit(exit: Option<i32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// giverny#557: `doctor` called a WSL account's hook command a Windows
+    /// path the shell cannot run, for the `/mnt/c/…` fallback inside the
+    /// launcher (giverny#556). Only a command that starts with one is.
+    #[test]
+    fn doctor_knows_a_windows_program() {
+        assert!(names_a_windows_program("C:/Users/u/giverny.exe relay"));
+        assert!(names_a_windows_program(r"C:\Users\u\giverny.exe relay"));
+        assert!(names_a_windows_program(
+            "'C:/Program Files/Giverny/giverny.exe' relay"
+        ));
+        assert!(names_a_windows_program(r"\\server\share\giverny.exe relay"));
+        assert!(!names_a_windows_program(
+            "/home/u/.config/giverny/bin/giverny relay"
+        ));
+        assert!(!names_a_windows_program("'/home/u/my dir/giverny' relay"));
+        assert!(!names_a_windows_program(
+            r#"G="${XDG_CONFIG_HOME:-$HOME/.config}/giverny/bin/giverny"; [ -x "$G" ] || G=$(command -v giverny) || G=/mnt/c/Users/u/AppData/Local/Giverny/bin/giverny.exe; exec "$G" relay"#
+        ));
+    }
 
     /// A command that exited non-zero failed; Ctrl-C, SIGPIPE and a `D`
     /// with no code did not (giverny#488).

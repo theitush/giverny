@@ -112,8 +112,31 @@ impl Mine {
             &self.marketplace,
         ]
         .iter()
-        .any(|v| v.as_str() == value)
+        .any(|v| same_value(v, value, cfg!(windows)))
     }
+}
+
+/// Do two values of ours name the same thing? Byte for byte, except on
+/// Windows, where `C:\Users\…\giverny.exe` is the binary this Giverny now
+/// writes as `C:/Users/…/giverny.exe`: an older build's spelling of this
+/// one's path is not another Giverny (giverny#557). Paths there ignore case
+/// too.
+fn same_value(a: &str, b: &str, windows: bool) -> bool {
+    if a == b {
+        return true;
+    }
+    windows
+        && a.len() == b.len()
+        && a.chars().zip(b.chars()).all(|(x, y)| {
+            let fold = |c: char| {
+                if c == '\\' {
+                    '/'
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            };
+            fold(x) == fold(y)
+        })
 }
 
 /// A relay command of ours, whatever binary it names.
@@ -128,7 +151,9 @@ fn is_our_relay(command: &str) -> bool {
 pub fn foreign(settings: &Value, known: Option<&Value>, mine: &Mine) -> Vec<(Part, String)> {
     let mut out: Vec<(Part, String)> = Vec::new();
     let mut add = |part: Part, value: &str, want: &str| {
-        if value != want && !out.iter().any(|(p, v)| *p == part && v == value) {
+        if !same_value(value, want, cfg!(windows))
+            && !out.iter().any(|(p, v)| *p == part && v == value)
+        {
             out.push((part, value.to_string()));
         }
     };
@@ -815,5 +840,23 @@ mod tests {
         std::os::unix::fs::symlink(&me, &link).unwrap();
         assert_eq!(link_holder_at(&link, &me, |_| Some(7)), LinkHolder::Me);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// giverny#557: on Windows an older build wrote this one's path with
+    /// backslashes, the current one writes forward slashes; the same binary
+    /// either way, so not another Giverny. Elsewhere bytes are bytes.
+    #[test]
+    fn an_older_spelling_of_this_path_is_mine_on_windows() {
+        let new = "C:/Users/u/AppData/Local/Giverny/bin/giverny.exe statusline";
+        let old = r"C:\Users\u\AppData\Local\Giverny\bin\giverny.exe statusline";
+        assert!(same_value(new, old, true));
+        assert!(same_value(
+            new,
+            &old.to_uppercase().replace("STATUSLINE", "statusline"),
+            true
+        ));
+        assert!(!same_value(new, old, false));
+        assert!(!same_value(new, "C:/Other/giverny.exe statusline", true));
+        assert!(same_value(new, new, false));
     }
 }
