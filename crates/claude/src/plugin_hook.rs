@@ -342,6 +342,7 @@ pub fn run_with(
         let asks: Vec<String> = [
             worker(&caller, payload, dir, now, in_tab),
             crate::escapes::deliver(dir, session),
+            crate::unrowed::deliver(dir, session, Some(&caller.agent_id), now),
         ]
         .into_iter()
         .flatten()
@@ -385,6 +386,7 @@ pub fn run_with(
         crate::leftovers::deliver(dir, session),
         crate::strays::between(dir, session, now, &crate::strays::System),
         crate::escapes::deliver(dir, session),
+        crate::unrowed::deliver(dir, session, None, now),
     ]
     .into_iter()
     .flatten()
@@ -845,6 +847,10 @@ pub fn main() -> i32 {
         let escaped = session
             .as_deref()
             .and_then(|s| crate::escapes::deliver(&feeds, s));
+        // Its heavy commands on no task's row, its workers' too (giverny#559).
+        let unrowed = session
+            .as_deref()
+            .and_then(|s| crate::unrowed::deliver(&feeds, s, None, manage::now_ms()));
         // What happened since its last turn, first (giverny#373).
         let away = session
             .as_deref()
@@ -856,6 +862,7 @@ pub fn main() -> i32 {
             left.as_deref(),
             strays.as_deref(),
             escaped.as_deref(),
+            unrowed.as_deref(),
         ];
         if let Some(out) = prompt_reply(&contexts) {
             println!("{out}");

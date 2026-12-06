@@ -45,6 +45,7 @@ pub mod subagents;
 pub mod tab_cap;
 pub mod tokens;
 pub mod transcript;
+pub mod unrowed;
 pub mod usage;
 pub mod use_reading;
 pub mod user_cap;

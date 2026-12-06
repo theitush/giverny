@@ -483,6 +483,9 @@ pub struct Adopter {
     /// What left the slice since (giverny#271): told to its session,
     /// never moved back.
     sweep: crate::escapes::Sweep,
+    /// Heavy commands on no task's row (giverny#559): told to their
+    /// session and its manager, never stopped.
+    unrowed: crate::unrowed::Watch,
     look: Option<crate::escapes::System>,
     /// Where the sweep's escapes are recorded for the sessions' hooks to
     /// tell: the feed dir of the app whose tabs these are. `None` for this
@@ -599,6 +602,49 @@ impl Adopter {
 
     #[cfg(not(target_os = "linux"))]
     pub fn tick(&mut self, _procs: &[Proc], _claudes: &HashSet<u32>) {}
+
+    /// Find each claude's heavy commands on no task's row and record them
+    /// for their sessions' hooks to tell ([`crate::unrowed`], giverny#559).
+    /// `spent` is each process's CPU ticks since the last pass, `runs` every
+    /// process in a `run` scope, `agents` each worker's processes.
+    #[cfg(target_os = "linux")]
+    pub fn unrowed(
+        &mut self,
+        procs: &[Proc],
+        spent: &HashMap<u32, u64>,
+        ticks_per_s: u64,
+        claudes: &HashSet<u32>,
+        runs: &HashSet<u32>,
+        agents: &HashMap<String, HashSet<u32>>,
+    ) {
+        if self.state == State::Off {
+            return;
+        }
+        let look = self.look.get_or_insert_with(crate::escapes::System::new);
+        let found = self.unrowed.tick(
+            procs,
+            spent,
+            ticks_per_s,
+            claudes,
+            runs,
+            agents,
+            look,
+            crate::session_use::now_ms(),
+        );
+        if found.is_empty() {
+            return;
+        }
+        for (session, h) in &found {
+            tracing::info!(
+                "pid {} of session {session} is heavy on no row ({:.1} cores, {}M): told on its next call",
+                h.pid,
+                h.cores,
+                h.mem_mb
+            );
+        }
+        let feeds = self.feeds.clone().unwrap_or_else(crate::feed::feed_dir);
+        crate::unrowed::record(&feeds, &found);
+    }
 
     /// Cap the slice at the limits, when they are not what was set last.
     #[cfg(target_os = "linux")]

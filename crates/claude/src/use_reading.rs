@@ -566,6 +566,17 @@ impl Sampler {
         let agents = self
             .workers
             .attribute(&table.procs, &claudes, &crate::worker_pids::Machine);
+        if let Some(caps) = &mut self.caps {
+            let in_runs: HashSet<u32> = runs.iter().flat_map(|r| r.2.iter().copied()).collect();
+            caps.unrowed(
+                &table.procs,
+                &table.spent,
+                ticks_per_s,
+                &claudes,
+                &in_runs,
+                &agents,
+            );
+        }
         let claude_of = self.claude_of(&table.procs, &claudes, &runs);
         let commands = self.commands(&table.procs, &claudes);
         let reading = table.reading(
