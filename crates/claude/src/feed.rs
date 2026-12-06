@@ -1121,7 +1121,9 @@ pub fn done_delta(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drawn {
     /// A session that is no manager: only rows a subagent Claude Code
-    /// lists stands behind.
+    /// lists stands behind, and its own rows held by a command that runs
+    /// now (giverny#560: a build it runs, a `--cmd` row of a manager whose
+    /// mark a `/clear` took).
     Agents,
     /// A manager session ([`crate::managers`]): those, and its own rows no
     /// worker stands behind — Next up (a Running row with no worker is drawn
@@ -1149,7 +1151,7 @@ impl Drawn {
         match self {
             Drawn::Every => true,
             _ if row.live.is_some() => true,
-            Drawn::Agents => false,
+            Drawn::Agents => row.feed.is_some_and(FeedRow::own_command_runs),
             Drawn::Manager => row.stage == Stage::Planned || row.feed.is_some_and(FeedRow::is_run),
         }
     }
@@ -1161,6 +1163,23 @@ impl Drawn {
 /// first spawn. Its feed never opens one by itself.
 pub fn opens(has_agents: bool, manager: bool) -> bool {
     has_agents || manager
+}
+
+/// May the feed open a pane by itself, though [`opens`] says no: one of its
+/// rows is Running and held by a command of its own (giverny#560). Cheap,
+/// asked before the rows' commands are looked for; [`runs_own`] decides.
+pub fn may_run_own(feed: &Feed) -> bool {
+    feed.rows
+        .iter()
+        .any(|r| r.stage == Some(Stage::Running) && r.is_run())
+}
+
+/// Does a row's own command run now ([`FeedRow::own_command_runs`]): what
+/// opens the pane of a session that is no manager and has no subagent, and
+/// what it draws there ([`Drawn::Agents`], giverny#560). Asked of a feed
+/// whose rows' commands were looked for.
+pub fn runs_own(feed: &Feed) -> bool {
+    feed.rows.iter().any(FeedRow::own_command_runs)
 }
 
 /// Merge the feed with the live rows.

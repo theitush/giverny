@@ -18,7 +18,9 @@
 //! **What the mark decides.** The pane opens for a manager before its first
 //! spawn, so its Next up shows, and draws a manager's own rows no worker
 //! stands behind (Next up, its build rows); a session that is no manager
-//! gets a pane only from real subagents ([`crate::feed::Drawn`]). Ask
+//! gets a pane only from real subagents, or from a row of its own that its
+//! command keeps Running, while it runs ([`crate::feed::Drawn`],
+//! giverny#560). Ask
 //! [`is_manager`] (or [`is_marked`], given the ids and root already).
 //!
 //! **Where it lives.** Beside the feeds, never in one, as names do

@@ -6,8 +6,9 @@
 //! subagents are involved (giverny#357): in a tab whose tracker holds a
 //! real subagent, running or done this session, or whose session is a
 //! manager — the manage skill ran in it ([`giverny_claude::managers`]) — so
-//! its Next up shows before its first spawn. A feed never opens it alone
-//! ([`feed::opens`]).
+//! its Next up shows before its first spawn. A feed opens it alone only
+//! for a row its own command keeps Running ([`feed::opens`],
+//! [`feed::runs_own`], giverny#560).
 //!
 //! The rows are a [`Tracker`] (Claude Code's own data: live list,
 //! transcripts, notifications) merged with the optional feed file
@@ -3251,8 +3252,10 @@ pub fn show(
         tracker.config_dir.as_deref(),
     );
     // Only when subagents are involved, or for a manager (giverny#357): a
-    // feed row alone opens nothing.
-    if !feed::opens(!tracker.is_empty(), view.manager) {
+    // feed row alone opens nothing, save one its own command keeps Running
+    // (giverny#560), known once the commands are looked for below.
+    let opens = feed::opens(!tracker.is_empty(), view.manager);
+    if !opens && !view.feed_now.as_ref().is_some_and(feed::may_run_own) {
         return (None, None);
     }
     let drawn = Drawn::of(view.manager);
@@ -3308,6 +3311,9 @@ pub fn show(
         with_cmds(f.clone(), &sessions, now)
     });
     let feed = commanded.as_ref().or(feed);
+    if !opens && !feed.is_some_and(feed::runs_own) {
+        return (None, None);
+    }
     if std::mem::take(&mut view.logs_due) {
         poll_logs(&mut view.logs, tracker.rows());
     }
@@ -4229,6 +4235,55 @@ mod tests {
             todo(&ended, later),
             vec![(manage_chores::Kind::Land, Some(CMD_FINISHED.to_string()))]
         );
+    }
+
+    /// A session that is no manager (giverny#560): its own command's row is
+    /// drawn, and opens the pane, while the command runs; once it ends, or
+    /// for a row with no command, nothing is drawn, as giverny#357 wants.
+    #[test]
+    fn a_non_managers_own_command_row_is_drawn_while_it_runs() {
+        let row = |pid: u32| {
+            feed(&format!(
+                r#"{{"version":1,"session":"s","writer":"giverny/manage","rows":[
+                    {{"key":"build","stage":"running","started":{},"eta_s":1200,
+                      "cmd":{{"pid":{pid},"started":{}}}}},
+                    {{"key":"note","stage":"running","started":{},"eta_s":600}}]}}"#,
+                T0 - 5 * 60_000,
+                T0 - 5 * 60_000,
+                T0 - 5 * 60_000
+            ))
+        };
+        let table = |f: &Feed| {
+            build_with(
+                Some(f),
+                &[],
+                T0,
+                &Clock::plain(),
+                &Logs::new(),
+                DoneRows::All,
+                Drawn::Agents,
+                &HashSet::new(),
+            )
+        };
+        let raw = row(std::process::id());
+        assert!(feed::may_run_own(&raw));
+        assert!(
+            !feed::runs_own(&raw),
+            "not known before the commands are looked for"
+        );
+        let running = with_cmds(raw, &[], T0);
+        assert!(feed::runs_own(&running));
+        let t = table(&running);
+        assert_eq!(
+            t.lines.len(),
+            1,
+            "only the command's row, not the bare note"
+        );
+        assert_eq!(t.lines[0].stage, Stage::Running);
+        assert_eq!(t.lines[0].now, CMD_RUNS);
+        let ended = with_cmds(row(4_194_400), &[], T0);
+        assert!(!feed::runs_own(&ended));
+        assert!(table(&ended).is_empty());
     }
 
     #[test]
