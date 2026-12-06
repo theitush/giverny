@@ -716,10 +716,13 @@ fn pre_context(text: &str) -> String {
 }
 
 /// Leave the session's hook mark ([`crate::escapes::mark_hooked`]) when it
-/// runs in a Giverny tab: the pane marks a session with none.
+/// runs in a Giverny tab, or is the background job a tab shows: the pane
+/// marks a session with none ("no guard"), which a manager Claude Code had
+/// moved into a job always was (giverny#558).
 fn mark_hooked(feeds: &Path, session: Option<&str>) {
     if let Some(s) = session
-        && crate::lineage::giverny_var("GIVERNY_TAB_ID").is_some()
+        && (crate::lineage::giverny_var("GIVERNY_TAB_ID").is_some()
+            || crate::lineage::bg_job().is_some())
     {
         crate::escapes::mark_hooked(feeds, s);
     }

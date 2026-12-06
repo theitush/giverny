@@ -728,6 +728,17 @@ fn tilde(path: &str) -> String {
     }
 }
 
+/// A tab's state for a job's: working is busy, blocked needs you, anything
+/// else sits at its prompt.
+fn state_of_job(state: giverny_claude::jobs::JobState) -> ClaudeState {
+    use giverny_claude::jobs::JobState;
+    match state {
+        JobState::Working => ClaudeState::Busy,
+        JobState::Blocked => ClaudeState::NeedsYou,
+        JobState::Done | JobState::Unknown => ClaudeState::Idle,
+    }
+}
+
 /// The tab a `GIVERNY_TAB_ID` names (`giverny-3`).
 fn tab_id_named(raw: &str) -> Option<TabId> {
     raw.trim()
@@ -2039,6 +2050,12 @@ impl ClaudeWatch {
                 effects
                     .captured
                     .push((tab, Some(sid.to_string()), Some(job.config_dir.clone())));
+            }
+            // Until the job's own hooks speak for it, the tab shows what the
+            // job says it is doing: a tab restored onto a job sitting at its
+            // prompt hears nothing, and read as a shell (giverny#558).
+            if entry.last_hook.is_none() {
+                entry.state = state_of_job(job.state);
             }
         }
         self.job_titles = self.titles_of_shown_jobs(&jobs);
@@ -5709,5 +5726,57 @@ mod tests {
         assert_eq!(tab_id_named(" giverny-120 "), Some(TabId(120)));
         assert_eq!(tab_id_named("120"), None);
         let _ = std::fs::remove_dir_all(&feeds);
+    }
+
+    /// giverny#558: a tab restored onto a job that sits at its prompt hears
+    /// no hook, and read as a shell; it shows the job's own state until the
+    /// job's hooks speak.
+    #[test]
+    fn a_tab_shows_its_jobs_state_until_hooks_speak() {
+        use giverny_claude::jobs::JobState;
+        assert_eq!(state_of_job(JobState::Working), ClaudeState::Busy);
+        assert_eq!(state_of_job(JobState::Blocked), ClaudeState::NeedsYou);
+        assert_eq!(state_of_job(JobState::Done), ClaudeState::Idle);
+        assert_eq!(state_of_job(JobState::Unknown), ClaudeState::Idle);
+
+        let job = Job {
+            id: "10627074".into(),
+            name: "clear-conversation".into(),
+            state: JobState::Blocked,
+            detail: None,
+            tasks: 0,
+            queued: 0,
+            cwd: None,
+            session_id: Some("10627074-own".into()),
+            resume_session_id: Some("41732387".into()),
+            updated_at_ms: 0,
+            config_dir: PathBuf::from("/c"),
+            live: true,
+            forked_from: None,
+            pinned: false,
+            untouched: false,
+            auto_named: true,
+            about: None,
+        };
+        let mut w = ClaudeWatch::for_tests();
+        // What the distribution's sweep says the tab runs: `claude attach`.
+        w.attached = HashMap::from([(TabId(120), "10627074".to_string())]);
+        let mut effects = WatchEffects::default();
+        w.apply_jobs(
+            vec![job.clone()],
+            &HashMap::new(),
+            &HashMap::new(),
+            &mut effects,
+        );
+        assert_eq!(w.viewing.get("10627074"), Some(&TabId(120)));
+        assert!(w.jobs.is_empty(), "not listed again under BACKGROUND");
+        assert_eq!(w.tabs[&TabId(120)].state, ClaudeState::NeedsYou);
+        assert_eq!(w.tabs[&TabId(120)].session_id.as_deref(), Some("41732387"));
+
+        // Once the job's hooks have spoken, they own the tab.
+        w.tabs.get_mut(&TabId(120)).unwrap().last_hook = Some(Instant::now());
+        w.tabs.get_mut(&TabId(120)).unwrap().state = ClaudeState::Busy;
+        w.apply_jobs(vec![job], &HashMap::new(), &HashMap::new(), &mut effects);
+        assert_eq!(w.tabs[&TabId(120)].state, ClaudeState::Busy);
     }
 }
