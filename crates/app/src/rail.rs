@@ -547,8 +547,8 @@ fn row_data(
         };
     }
     let own = t.display_title(&app.cfg.titles);
-    let (title, hover) = match app.tab_place(t) {
-        Some(place) => (place.to_string(), Some(own)),
+    let (title, hover) = match app.tab_place(t).or_else(|| app.tab_job_title(t)) {
+        Some(title) => (title.to_string(), Some(own)),
         None => (own, None),
     };
     RowData {
@@ -1328,9 +1328,20 @@ fn jobs_section(app: &mut App, ui: &mut Ui, dim: Color32, fg: Color32, actions: 
             ui.vertical(|ui| {
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(egui_line(&truncate_chars(&job.name, 22), None))
-                            .font(FontId::monospace(11.5))
-                            .color(if job.live { fg } else { dim }),
+                        // A name Claude Code made up (`clear-conversation`)
+                        // gives way to what the job is about (giverny#558).
+                        egui::RichText::new(egui_line(
+                            &truncate_chars(
+                                job.about
+                                    .as_deref()
+                                    .filter(|_| job.auto_named)
+                                    .unwrap_or(&job.name),
+                                22,
+                            ),
+                            None,
+                        ))
+                        .font(FontId::monospace(11.5))
+                        .color(if job.live { fg } else { dim }),
                     )
                     .selectable(false),
                 );

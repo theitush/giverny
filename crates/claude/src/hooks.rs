@@ -419,10 +419,11 @@ fn account_dir() -> Option<String> {
 /// Giverny, not to the app showing the tab (giverny#546).
 pub const SPOOL_ENV: &str = "GIVERNY_HOOK_SPOOL";
 
-/// [`SPOOL_ENV`] when this process may take it from Giverny (set, not blank,
-/// not inside a background job: [`crate::lineage::giverny_var`]).
+/// [`SPOOL_ENV`] when this process may take it from Giverny: set, not
+/// blank, and outside a background job, or inside one while no Giverny here
+/// listens ([`crate::lineage::app_var`], giverny#558).
 pub fn spool_from_env() -> Option<PathBuf> {
-    crate::lineage::giverny_var(SPOOL_ENV).map(PathBuf::from)
+    crate::lineage::app_var(SPOOL_ENV).map(PathBuf::from)
 }
 
 /// Send one message to the app: unix socket when available, else append to

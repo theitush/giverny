@@ -465,6 +465,13 @@ pub struct ClaudeWatch {
     /// ([`jobs_on_screen`]). A job's hooks carry its id, not a tab's
     /// (giverny#242).
     viewing: HashMap<String, TabId>,
+    /// The title of each tab showing a background job Claude Code named by
+    /// itself ([`Job::auto_named`]): its Giverny name and what it is about
+    /// (giverny#558).
+    pub job_titles: HashMap<TabId, String>,
+    /// The last [`Job::about`] read for each job: a transcript caught
+    /// mid-line reads as nothing, and the title should not blink for it.
+    job_about: HashMap<String, String>,
     pub accounts: Vec<AccountPanel>,
     pub hooks_installed: bool,
     hook_rx: Option<Receiver<RelayMsg>>,
@@ -719,6 +726,15 @@ fn tilde(path: &str) -> String {
         Some(short) if !short.is_empty() => short,
         _ => path.to_string(),
     }
+}
+
+/// The tab a `GIVERNY_TAB_ID` names (`giverny-3`).
+fn tab_id_named(raw: &str) -> Option<TabId> {
+    raw.trim()
+        .strip_prefix("giverny-")?
+        .parse::<u64>()
+        .ok()
+        .map(TabId)
 }
 
 /// Does a second look at the accounts find one inside WSL? What
@@ -1117,6 +1133,8 @@ impl ClaudeWatch {
             all_jobs: Vec::new(),
             attached: HashMap::new(),
             viewing: HashMap::new(),
+            job_titles: HashMap::new(),
+            job_about: HashMap::new(),
             accounts: Vec::new(),
             hook_rx,
             relay_holder,
@@ -1341,8 +1359,7 @@ impl ClaudeWatch {
     }
 
     pub fn tab_id_of(msg: &RelayMsg) -> Option<TabId> {
-        let raw = msg.tab_id.as_deref()?;
-        raw.strip_prefix("giverny-")?.parse::<u64>().ok().map(TabId)
+        tab_id_named(msg.tab_id.as_deref()?)
     }
 
     /// The tab a message is for: the one it names, or the one showing the
@@ -2016,6 +2033,7 @@ impl ClaudeWatch {
                     .push((tab, Some(sid.to_string()), Some(job.config_dir.clone())));
             }
         }
+        self.job_titles = self.titles_of_shown_jobs(&jobs);
         self.jobs = jobs
             .iter()
             .filter(|job| {
@@ -2024,6 +2042,38 @@ impl ClaudeWatch {
             .cloned()
             .collect();
         self.all_jobs = jobs;
+    }
+
+    /// [`Self::job_titles`] for `jobs` as [`Self::viewing`] shows them now.
+    fn titles_of_shown_jobs(&mut self, jobs: &[Job]) -> HashMap<TabId, String> {
+        let mut out = HashMap::new();
+        for job in jobs {
+            if let Some(about) = &job.about {
+                self.job_about.insert(job.id.clone(), about.clone());
+            }
+            let Some(&tab) = self.viewing.get(&job.id) else {
+                continue;
+            };
+            if !job.auto_named {
+                continue;
+            }
+            let name = job
+                .resume_target()
+                .and_then(|sid| giverny_claude::names::read(&self.feeds, sid));
+            let about = self.job_about.get(&job.id);
+            let title = match (name, about) {
+                (Some(name), Some(about)) => {
+                    format!("{name}{}{about}", giverny_claude::names::TITLE_SEP)
+                }
+                (Some(name), None) => name,
+                (None, Some(about)) => about.clone(),
+                (None, None) => continue,
+            };
+            out.insert(tab, title);
+        }
+        self.job_about
+            .retain(|id, _| jobs.iter().any(|j| &j.id == id));
+        out
     }
 
     /// The jobs a tab's claude parked on only as a placeholder: untouched
@@ -2118,10 +2168,20 @@ impl ClaudeWatch {
             if live.entry.job_worker() {
                 continue;
             }
+            // Inside WSL, the tab its process carries, as the distribution
+            // said (giverny#558) — before the conversation: a claude parked
+            // on a background job registered the conversation it handed
+            // over, while the tab now holds the job's, so matching by
+            // conversation found it on one scan and lost it on the next.
             let Some(tab_id) = shell_pids
                 .iter()
                 .find(|(_, shell)| registry::has_ancestor(live.entry.pid, **shell))
                 .map(|(id, _)| *id)
+                .or_else(|| {
+                    wsl::tab_of_pid(&live.config_dir, live.entry.pid)
+                        .as_deref()
+                        .and_then(tab_id_named)
+                })
                 .or_else(|| by_session.get(&live.entry.session_id).copied())
             else {
                 continue;
@@ -3190,6 +3250,8 @@ impl ClaudeWatch {
             all_jobs: Vec::new(),
             attached: HashMap::new(),
             viewing: HashMap::new(),
+            job_titles: HashMap::new(),
+            job_about: HashMap::new(),
             accounts: Vec::new(),
             hooks_installed: true,
             hook_rx: None,
@@ -5580,5 +5642,64 @@ mod tests {
         );
         assert!(!hooks::needs_path_refresh(&settings));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// giverny#558: a tab showing a job Claude Code named by itself
+    /// (`clear-conversation`) is titled by its Giverny name and what it is
+    /// about; a job named by anyone else keeps its name, and a moment when
+    /// the transcript reads as nothing keeps the last title.
+    #[test]
+    fn a_tab_showing_an_auto_named_job_says_what_it_is_about() {
+        let feeds = std::env::temp_dir().join(format!(
+            "giverny-job-titles-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        let names = feeds.join(giverny_claude::names::DIR);
+        std::fs::create_dir_all(&names).unwrap();
+        std::fs::write(
+            names.join("41732387.json"),
+            r#"{"name":"Valentin Poly","session":"41732387"}"#,
+        )
+        .unwrap();
+        let job = |id: &str, auto: bool, about: Option<&str>| Job {
+            id: id.into(),
+            name: "clear-conversation".into(),
+            state: giverny_claude::jobs::JobState::Blocked,
+            detail: None,
+            tasks: 0,
+            queued: 0,
+            cwd: None,
+            session_id: Some(format!("{id}-own")),
+            resume_session_id: Some("41732387".into()),
+            updated_at_ms: 0,
+            config_dir: PathBuf::from("/c"),
+            live: true,
+            forked_from: None,
+            pinned: false,
+            untouched: false,
+            auto_named: auto,
+            about: about.map(String::from),
+        };
+        let mut w = ClaudeWatch::for_tests();
+        w.feeds = feeds.clone();
+        w.viewing = HashMap::from([
+            ("aaaa".to_string(), TabId(120)),
+            ("bbbb".to_string(), TabId(7)),
+        ]);
+        let titles = w.titles_of_shown_jobs(&[
+            job("aaaa", true, Some("train a new model")),
+            job("bbbb", false, Some("x")),
+            job("cccc", true, Some("not shown")),
+        ]);
+        assert_eq!(
+            titles,
+            HashMap::from([(TabId(120), "Valentin Poly · train a new model".to_string())])
+        );
+        let again = w.titles_of_shown_jobs(&[job("aaaa", true, None)]);
+        assert_eq!(again[&TabId(120)], "Valentin Poly · train a new model");
+        assert_eq!(tab_id_named(" giverny-120 "), Some(TabId(120)));
+        assert_eq!(tab_id_named("120"), None);
+        let _ = std::fs::remove_dir_all(&feeds);
     }
 }

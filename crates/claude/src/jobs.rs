@@ -105,6 +105,14 @@ pub struct Job {
     /// pointed at another job (a `claude --resume` of a job's conversation):
     /// a placeholder to park on, not an agent (giverny#243).
     pub untouched: bool,
+    /// Claude Code named it by itself (`nameSource: "auto"`), not you nor
+    /// Giverny: a `/clear` moving a conversation into a job names it
+    /// `clear-conversation`.
+    pub auto_named: bool,
+    /// For a live job [`Job::auto_named`], what its conversation is about
+    /// ([`crate::names::describing_text`]): what a tab showing it is titled
+    /// by in place of that name (giverny#558).
+    pub about: Option<String>,
 }
 
 impl Job {
@@ -278,6 +286,11 @@ pub fn scan(config_dirs: impl IntoIterator<Item = PathBuf>) -> Vec<Job> {
                 pinned: pinned.contains(&id),
                 untouched: as_str(&v, "name").is_none()
                     && as_str(&v, "intent").is_none_or(|i| i.trim().is_empty()),
+                auto_named: as_str(&v, "nameSource").as_deref() == Some("auto"),
+                about: (as_str(&v, "nameSource").as_deref() == Some("auto")
+                    && live.contains_key(&id))
+                .then(|| about(&dir, as_str(&v, "linkScanPath")?.as_str()))
+                .flatten(),
                 config_dir: dir.clone(),
                 id,
             });
@@ -290,6 +303,17 @@ pub fn scan(config_dirs: impl IntoIterator<Item = PathBuf>) -> Vec<Job> {
             .then(b.updated_at_ms.cmp(&a.updated_at_ms))
     });
     out
+}
+
+/// What the conversation of a job is about, from its transcript
+/// (`linkScanPath`, as the job's side names it): read under `config_dir`,
+/// which is how this side reaches it, a WSL account from Windows included.
+fn about(config_dir: &Path, transcript: &str) -> Option<String> {
+    let rest = transcript.split_once("/projects/")?.1;
+    let path = rest
+        .split('/')
+        .fold(config_dir.join("projects"), |p, part| p.join(part));
+    crate::names::describing_text(&crate::names::transcript_tail(&path)?)
 }
 
 /// Ending a background job, as Claude Code's own CLI does it.
@@ -547,5 +571,40 @@ mod tests {
     #[test]
     fn no_jobs_directory_is_normal() {
         assert!(scan([scratch("absent")]).is_empty());
+    }
+
+    /// giverny#558: a job Claude Code named by itself is marked so, and what
+    /// it is about is read from its transcript, as its own side names it
+    /// (`linkScanPath`), under the account as this side reaches it.
+    #[test]
+    fn an_auto_named_job_says_what_it_is_about() {
+        let config = scratch("about");
+        let projects = config.join("projects").join("-home-u-poly");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::write(
+            projects.join("41732387.jsonl"),
+            "{\"type\":\"ai-title\",\"aiTitle\":\"clear-conversation\"}\n\
+             {\"type\":\"last-prompt\",\"lastPrompt\":\"train a new model\"}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            about(
+                &config,
+                "/home/u/.claude/projects/-home-u-poly/41732387.jsonl"
+            )
+            .as_deref(),
+            Some("train a new model")
+        );
+        assert_eq!(about(&config, "/nowhere.jsonl"), None);
+        write_job(
+            &config,
+            "10627074",
+            r#"{"state":"blocked","name":"clear-conversation","nameSource":"auto",
+                "linkScanPath":"/home/u/.claude/projects/-home-u-poly/41732387.jsonl"}"#,
+        );
+        let jobs = scan([config.clone()]);
+        assert!(jobs[0].auto_named);
+        assert_eq!(jobs[0].about, None, "read only for a live job");
+        let _ = std::fs::remove_dir_all(&config);
     }
 }

@@ -37,16 +37,21 @@ pub fn default_dir() -> PathBuf {
 }
 
 /// `$GIVERNY_FEED_DIR` when set and non-empty, else [`default_dir`].
-/// Inside a background job always [`default_dir`]: the variable there is
-/// whichever Giverny started the job's daemon, not the one showing it
-/// ([`crate::lineage::giverny_var_in`], giverny#244).
+/// Inside a background job, the variable is whichever Giverny started the
+/// job's daemon (giverny#244): taken only while no Giverny on this side is
+/// listening, which leaves it a Windows app's feeds for its WSL tabs
+/// ([`crate::lineage::app_var_in`], giverny#558).
 pub fn feed_dir() -> PathBuf {
-    feed_dir_in(&|name| std::env::var(name).ok())
+    feed_dir_in(
+        &|name| std::env::var(name).ok(),
+        &crate::lineage::app_listening,
+    )
 }
 
-/// [`feed_dir`], reading the environment through `get`.
-pub fn feed_dir_in(get: &dyn Fn(&str) -> Option<String>) -> PathBuf {
-    crate::lineage::giverny_var_in(DIR_ENV, get)
+/// [`feed_dir`], reading the environment through `get`, with `listening`
+/// saying whether a Giverny here takes hooks.
+pub fn feed_dir_in(get: &dyn Fn(&str) -> Option<String>, listening: &dyn Fn() -> bool) -> PathBuf {
+    crate::lineage::app_var_in(DIR_ENV, get, listening)
         .map(PathBuf::from)
         .unwrap_or_else(default_dir)
 }

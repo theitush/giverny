@@ -120,6 +120,50 @@ pub fn giverny_var_in(name: &str, get: &dyn Fn(&str) -> Option<String>) -> Optio
     get(name).filter(|v| !v.trim().is_empty())
 }
 
+/// `$name` for a value that is the whole app's, not one tab's: the spool
+/// and the feed directory a Windows Giverny names for its WSL tabs. As
+/// [`giverny_var_in`], and inside a background job the daemon's value too,
+/// unless a Giverny on this side is listening (`listening`).
+///
+/// A Windows app gives every WSL tab the same spool and feeds, so the value
+/// the daemon kept from whichever tab started it is still the app's own.
+/// With it ignored, a job's hooks went to this side's spool, which no
+/// Linux Giverny was reading, and the Windows app never heard a word from a
+/// tab whose conversation Claude Code had moved into a job: a shell's square
+/// in place of Claude's marks, and the job listed a second time under
+/// BACKGROUND (giverny#558). A Linux Giverny that is running still gets its
+/// jobs, as giverny#244 has it.
+pub fn app_var_in(
+    name: &str,
+    get: &dyn Fn(&str) -> Option<String>,
+    listening: &dyn Fn() -> bool,
+) -> Option<String> {
+    if let Some(value) = giverny_var_in(name, get) {
+        return Some(value);
+    }
+    job_dir_in(get)?;
+    let value = get(name).filter(|v| !v.trim().is_empty())?;
+    (!listening()).then_some(value)
+}
+
+/// [`app_var_in`] for this process: listening is a Giverny's socket here
+/// taking a connection.
+pub fn app_var(name: &str) -> Option<String> {
+    app_var_in(name, &env, &app_listening)
+}
+
+/// Is a Giverny on this side of the WSL boundary taking hooks now?
+pub fn app_listening() -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::connect(crate::hooks::socket_path()).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// The account a background job runs under: its directory is
 /// `<config>/jobs/<id>`.
 pub fn job_account_in(get: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
@@ -332,5 +376,36 @@ mod tests {
             (400, 320, false),
         ];
         assert_eq!(walk(&tree, 400, APP), Lineage::Nested);
+    }
+
+    /// giverny#558: inside a background job the daemon's spool and feeds
+    /// are a Windows app's own, taken while no Giverny here listens; a
+    /// running Linux Giverny still gets its jobs (giverny#244). Outside a
+    /// job the tab's word stands either way.
+    #[test]
+    fn a_job_takes_the_apps_spool_unless_a_giverny_here_listens() {
+        let env = |job: bool| {
+            move |name: &str| match name {
+                "GIVERNY_HOOK_SPOOL" => Some("/mnt/c/x/state/hook-spool.jsonl".to_string()),
+                "GIVERNY_FEED_DIR" => Some("  ".to_string()),
+                "CLAUDE_JOB_DIR" if job => Some("/home/u/.claude/jobs/abcd1234".to_string()),
+                _ => None,
+            }
+        };
+        let spool = Some("/mnt/c/x/state/hook-spool.jsonl".to_string());
+        let (no, yes) = (|| false, || true);
+        assert_eq!(app_var_in("GIVERNY_HOOK_SPOOL", &env(true), &no), spool);
+        assert_eq!(app_var_in("GIVERNY_HOOK_SPOOL", &env(true), &yes), None);
+        assert_eq!(app_var_in("GIVERNY_HOOK_SPOOL", &env(false), &yes), spool);
+        assert_eq!(
+            app_var_in("GIVERNY_FEED_DIR", &env(true), &no),
+            None,
+            "blank"
+        );
+        assert_eq!(
+            giverny_var_in("GIVERNY_HOOK_SPOOL", &env(true)),
+            None,
+            "a tab's own word is still not the job's"
+        );
     }
 }

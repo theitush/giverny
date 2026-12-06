@@ -1583,6 +1583,23 @@ fn usual_text(t: &Titles) -> Option<String> {
     })
 }
 
+/// What a transcript's `tail` says the conversation is about, for a title
+/// Claude Code made up on its own (a background job's automatic name,
+/// giverny#558): its AI title or summary when that reads as words, else the
+/// last prompt. A one-word AI title is what Claude Code makes of a
+/// conversation that began with a command (`/clear` gives
+/// `clear-conversation`), and says nothing about it. On one line, cut to
+/// [`TITLE_TEXT`] characters.
+pub fn describing_text(tail: &str) -> Option<String> {
+    let t = titles_in(tail);
+    let words = |s: &Option<String>| s.clone().filter(|s| s.split_whitespace().count() > 1);
+    usual_text(&Titles {
+        ai: words(&t.ai),
+        summary: words(&t.summary),
+        ..t
+    })
+}
+
 /// The custom title a session named `name` should be given, from its
 /// transcript's `tail`, or none when it needs no new one (giverny#496): its
 /// name and the text the picker would show without it,
@@ -1604,7 +1621,7 @@ pub fn title_for(name: &str, tail: &str) -> Option<String> {
 /// The last [`TITLE_TAIL`] bytes of `transcript`, or none when it does not
 /// end a line: Claude Code is writing one, and a line of ours now would be
 /// glued to it.
-fn transcript_tail(transcript: &Path) -> Option<String> {
+pub(crate) fn transcript_tail(transcript: &Path) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(transcript).ok()?;
     let len = file.metadata().ok()?.len();
@@ -1788,5 +1805,27 @@ mod tests {
                 "Fenn Giverny · Login redirect fix",
             );
         assert_eq!(title_for("Rotem Giverny", &other), None);
+    }
+
+    /// giverny#558: a conversation moved into a job by `/clear` has the AI
+    /// title `clear-conversation`, which says nothing; its last prompt does.
+    /// A real AI title still wins.
+    #[test]
+    fn a_one_word_ai_title_gives_way_to_the_prompt() {
+        let line = |kind: &str, key: &str, v: &str| {
+            format!("{{\"type\":\"{kind}\",\"{key}\":{}}}\n", Value::from(v))
+        };
+        let cleared = line("ai-title", "aiTitle", "clear-conversation")
+            + &line("last-prompt", "lastPrompt", "train a  new\nmodel");
+        assert_eq!(
+            describing_text(&cleared).as_deref(),
+            Some("train a new model")
+        );
+        let titled = cleared.clone() + &line("ai-title", "aiTitle", "Bug fill sell orders");
+        assert_eq!(
+            describing_text(&titled).as_deref(),
+            Some("Bug fill sell orders")
+        );
+        assert_eq!(describing_text(&line("ai-title", "aiTitle", "x")), None);
     }
 }

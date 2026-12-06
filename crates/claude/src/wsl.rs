@@ -206,6 +206,7 @@ pub fn tab_cwds_in(distro: &str) -> Vec<(String, String)> {
         return Vec::new();
     };
     publish_live_pids(distro, parse_live_pids(&text));
+    publish_tab_pids(distro, parse_tab_pids(&text));
     let tabs = parse_tab_cwds(&text);
     publish_tabs(distro, !tabs.is_empty());
     tabs
@@ -241,6 +242,50 @@ set -- ${s##*)}
 printf ' %s:%s' "${d#/proc/}" "${20}"
 done
 printf '\n'"#;
+
+/// Each process the sweep found in a tab, as `(pid, tab id)`: the rows
+/// [`parse_tab_cwds`] reads for directories.
+#[cfg(any(windows, test))]
+fn parse_tab_pids(text: &str) -> Vec<(u32, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(4, '\t');
+            let tab = parts.next()?;
+            let pid = parts.next()?.parse().ok()?;
+            parts.next()?;
+            parts.next()?;
+            (!tab.is_empty()).then(|| (pid, tab.to_string()))
+        })
+        .collect()
+}
+
+/// The tab each process in a distribution belongs to, as the last sweep
+/// found it ([`TAB_CWD_SCRIPT`]: by its `GIVERNY_TAB_ID`, never a background
+/// job's). Read by the session scan, which matches a claude inside WSL to its
+/// tab this way: its Linux pid means nothing to the tab's `wsl.exe`.
+static TAB_PIDS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, std::collections::HashMap<u32, String>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Publish one distribution's tab processes. Called only by the sweep; an
+/// empty answer (a sweep that failed) leaves the last one standing.
+pub fn publish_tab_pids(distro: &str, pids: Vec<(u32, String)>) {
+    if pids.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = TAB_PIDS.lock() {
+        map.insert(distro.to_string(), pids.into_iter().collect());
+    }
+}
+
+/// The tab (`giverny-3`) that process `pid` of the distribution holding
+/// `config_dir` (an account there, as Windows names it) belongs to, as the
+/// last sweep found it. `None` for an account outside WSL, before a sweep,
+/// and for a process in no tab.
+pub fn tab_of_pid(config_dir: &Path, pid: u32) -> Option<String> {
+    let (distro, _) = split_unc(config_dir)?;
+    TAB_PIDS.lock().ok()?.get(&distro)?.get(&pid).cloned()
+}
 
 /// The `pids` line: every process id the distribution had when asked, each
 /// as `<pid>:<starttime>` (field 22 of its `/proc/<pid>/stat`, read after
@@ -1445,5 +1490,27 @@ mod tests {
         let (_, log) = run();
         assert_eq!(log.lines().collect::<Vec<_>>(), ["bash_profile", &hf]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// giverny#558: the sweep's rows say which tab each process is in, so
+    /// a claude inside WSL is matched to its tab by its Linux pid.
+    #[test]
+    fn the_sweep_names_each_processs_tab() {
+        let text = "giverny-120\t614570\t614500\t/home/u/poly\n\
+                    giverny-99\t146078\t145091\t/home/u/my\tdir\n\
+                    \t5\t1\t/x\n\
+                    pids 1:10 5:20\n";
+        assert_eq!(
+            parse_tab_pids(text),
+            vec![
+                (614570, "giverny-120".to_string()),
+                (146078, "giverny-99".to_string())
+            ]
+        );
+        publish_tab_pids("TestDistro558", parse_tab_pids(text));
+        let account = Path::new(r"\\wsl.localhost\TestDistro558\home\u\.claude");
+        assert_eq!(tab_of_pid(account, 614570).as_deref(), Some("giverny-120"));
+        assert_eq!(tab_of_pid(account, 5), None);
+        assert_eq!(tab_of_pid(Path::new("/home/u/.claude"), 614570), None);
     }
 }

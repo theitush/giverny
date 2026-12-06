@@ -4133,10 +4133,21 @@ impl App {
     /// change it (giverny#460): the tab is still the manager's place; the
     /// status line names the worker.
     pub fn shown_title(&self, t: &giverny_core::tabs::Tab) -> String {
-        match self.tab_place(t) {
-            Some(place) => place.to_string(),
+        match self.tab_place(t).or_else(|| self.tab_job_title(t)) {
+            Some(title) => title.to_string(),
             None => t.display_title(&self.cfg.titles),
         }
+    }
+
+    /// The title of the background job a tab shows, when Claude Code named
+    /// that job by itself (`clear-conversation`) and no title was typed on
+    /// the tab: what the conversation is about, after its Giverny name
+    /// (giverny#558).
+    pub fn tab_job_title(&self, t: &giverny_core::tabs::Tab) -> Option<&str> {
+        if t.custom_title.as_deref().is_some_and(|c| !c.is_empty()) {
+            return None;
+        }
+        self.claude.job_titles.get(&t.id).map(String::as_str)
     }
 
     /// Is this tab stopped by a usage limit at all, reset time known or not?
@@ -8160,11 +8171,19 @@ impl eframe::App for App {
                     .map(|p| (id, p))
             })
             .collect();
+        // Not the job's title of giverny#558: these find which job a tab
+        // shows by the name Claude Code titles the tab with.
         let titles: HashMap<TabId, String> = self
             .ws
             .tabs
             .iter()
-            .map(|t| (t.id, self.shown_title(t)))
+            .map(|t| {
+                let title = match self.tab_place(t) {
+                    Some(place) => place.to_string(),
+                    None => t.display_title(&self.cfg.titles),
+                };
+                (t.id, title)
+            })
             .collect();
         // The sessions whose place the rail titles their tab after
         // (giverny#435), looked up by the next scan; none while that is off.
