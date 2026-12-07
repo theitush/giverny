@@ -1404,6 +1404,10 @@ pub struct App {
     pub session_picker: Option<overlays::SessionPicker>,
     /// Last seen user-interaction counter per tab (detects "typed just now").
     input_seen: HashMap<TabId, u64>,
+    /// Tabs whose start attached them to the background job holding their
+    /// conversation, and when: titled after the job until the sweep finds
+    /// the attach (giverny#570).
+    attaching: HashMap<TabId, Instant>,
     /// Tab currently being dragged in the rail.
     pub dragging: Option<TabId>,
     /// The drag carries one terminal (a split's header, or its line under
@@ -2653,6 +2657,7 @@ impl App {
             palette: None,
             session_picker: None,
             input_seen: HashMap::new(),
+            attaching: HashMap::new(),
             dragging: None,
             dragging_one: false,
             unfolded: std::collections::HashSet::new(),
@@ -5237,6 +5242,9 @@ impl App {
             return;
         };
         if let Some(cmd) = self.resume_command_planned(&sid, id, planned) {
+            if self.claude.live_job_holding(&sid).is_some() {
+                self.attaching.insert(id, Instant::now());
+            }
             tracing::info!("tab {id:?}: resuming claude session {sid}");
             self.pending_inject.push((
                 Instant::now() + Duration::from_millis(1300),
@@ -8232,6 +8240,21 @@ impl eframe::App for App {
             .tabs
             .iter()
             .filter_map(|t| Some((t.id, t.bg_job.clone()?)))
+            .collect();
+        // The conversation each tab will take up while its own claude is not
+        // known: not started since the restart, or just attached to the job
+        // that holds it. Titled after that job meanwhile, not after Claude
+        // Code's `clear-conversation` (giverny#570). The sweep finds an
+        // attach within seconds; one it never finds is a tab back at its
+        // shell.
+        self.attaching
+            .retain(|_, at| at.elapsed() < Duration::from_secs(30));
+        self.claude.resumes = self
+            .ws
+            .tabs
+            .iter()
+            .filter(|t| !self.rt.contains_key(&t.id) || self.attaching.contains_key(&t.id))
+            .filter_map(|t| Some((t.id, t.claude_session.clone()?)))
             .collect();
         // Which tabs are inside WSL: a hook from one that names no account
         // is on that distribution's (giverny#546).

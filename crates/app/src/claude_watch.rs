@@ -472,6 +472,19 @@ pub struct ClaudeWatch {
     /// The last [`Job::about`] read for each job: a transcript caught
     /// mid-line reads as nothing, and the title should not blink for it.
     job_about: HashMap<String, String>,
+    /// What each tab showing a job was last told of it, by the job's id
+    /// ([`job_tab_state`]): a tab takes the job's state again only when the
+    /// job says something new. Every scan applied it afresh, so a flag you
+    /// cleared by looking or typing came back three seconds later
+    /// (giverny#570).
+    job_states: HashMap<TabId, (String, ClaudeState)>,
+    /// Each tab whose own claude is not known yet, by the conversation it
+    /// will take up: a tab not started since the restart, or one just
+    /// started onto the job that holds it, before the sweep finds its
+    /// `claude attach` (giverny#570). Set by the app. A live job holding
+    /// that conversation titles the tab from the first jobs scan on, as it
+    /// will once it shows the job ([`Self::job_titles`]).
+    pub resumes: HashMap<TabId, String>,
     pub accounts: Vec<AccountPanel>,
     pub hooks_installed: bool,
     hook_rx: Option<Receiver<RelayMsg>>,
@@ -734,13 +747,21 @@ fn tilde(path: &str) -> String {
     }
 }
 
-/// A tab's state for a job's: working is busy, blocked needs you, anything
-/// else sits at its prompt.
-fn state_of_job(state: giverny_claude::jobs::JobState) -> ClaudeState {
+/// A tab's state for a job's, until the job's hooks speak for it: working
+/// is busy; blocked, a turn that ended on something for you, is the tick a
+/// `Stop` leaves; anything else sits at its prompt. Only `waiting`, its
+/// worker held at a prompt as the registry says (a permission, a
+/// question), is the flag: Claude Code calls a job `blocked` whenever its
+/// turn ends on a go to wait for, and "safe to restart now" flagged the tab
+/// as needing you (giverny#570).
+fn job_tab_state(state: giverny_claude::jobs::JobState, waiting: bool) -> ClaudeState {
     use giverny_claude::jobs::JobState;
+    if waiting {
+        return ClaudeState::NeedsYou;
+    }
     match state {
         JobState::Working => ClaudeState::Busy,
-        JobState::Blocked => ClaudeState::NeedsYou,
+        JobState::Blocked => ClaudeState::DoneUnseen,
         JobState::Done | JobState::Unknown => ClaudeState::Idle,
     }
 }
@@ -1164,6 +1185,8 @@ impl ClaudeWatch {
             viewing: HashMap::new(),
             job_titles: HashMap::new(),
             job_about: HashMap::new(),
+            job_states: HashMap::new(),
+            resumes: HashMap::new(),
             accounts: Vec::new(),
             hook_rx,
             relay_holder,
@@ -1894,7 +1917,7 @@ impl ClaudeWatch {
             match rx.try_recv() {
                 Ok(jobs) => {
                     self.jobs_rx = None;
-                    self.apply_jobs(jobs, titles, opened, &mut effects);
+                    self.apply_jobs(jobs, titles, opened, &active, &mut effects);
                 }
                 Err(crossbeam_channel::TryRecvError::Disconnected) => self.jobs_rx = None,
                 Err(crossbeam_channel::TryRecvError::Empty) => {}
@@ -1922,7 +1945,7 @@ impl ClaudeWatch {
                 }
             } else {
                 let jobs = jobs::scan(dirs);
-                self.apply_jobs(jobs, titles, opened, &mut effects);
+                self.apply_jobs(jobs, titles, opened, &active, &mut effects);
             }
         }
 
@@ -2098,6 +2121,7 @@ impl ClaudeWatch {
         jobs: Vec<Job>,
         titles: &HashMap<TabId, String>,
         opened: &HashMap<TabId, String>,
+        active: &Shown,
         effects: &mut WatchEffects,
     ) {
         let on = self.jobs_by_tab(opened, &jobs);
@@ -2135,11 +2159,29 @@ impl ClaudeWatch {
             }
             // Until the job's own hooks speak for it, the tab shows what the
             // job says it is doing: a tab restored onto a job sitting at its
-            // prompt hears nothing, and read as a shell (giverny#558).
-            if entry.last_hook.is_none() {
-                entry.state = state_of_job(job.state);
+            // prompt hears nothing, and read as a shell (giverny#558). Only
+            // what is new: a mark you cleared stays cleared until the job
+            // says something else (giverny#570).
+            let waiting = self.scanned.live.iter().any(|s| {
+                s.entry.job_worker()
+                    && s.entry.waiting()
+                    && (s.entry.job_id.as_deref() == Some(job.id.as_str())
+                        || job.session_id.as_deref() == Some(s.entry.session_id.as_str()))
+            });
+            let told = (job.id.clone(), job_tab_state(job.state, waiting));
+            let news = self.job_states.get(&tab) != Some(&told);
+            if entry.last_hook.is_none() && (news || entry.state == ClaudeState::None) {
+                entry.state = match told.1 {
+                    // A turn that ends in front of you is seen, as at a `Stop`.
+                    ClaudeState::DoneUnseen if active.contains(tab) => ClaudeState::Idle,
+                    state => state,
+                };
             }
+            self.job_states.insert(tab, told);
         }
+        let viewing = &self.viewing;
+        self.job_states
+            .retain(|tab, (id, _)| viewing.get(id) == Some(tab));
         self.job_titles = self.titles_of_shown_jobs(&jobs);
         self.jobs = jobs
             .iter()
@@ -2151,17 +2193,33 @@ impl ClaudeWatch {
         self.all_jobs = jobs;
     }
 
-    /// [`Self::job_titles`] for `jobs` as [`Self::viewing`] shows them now.
+    /// [`Self::job_titles`] for `jobs` as [`Self::viewing`] shows them now,
+    /// and as the tabs of [`Self::resumes`] will.
     fn titles_of_shown_jobs(&mut self, jobs: &[Job]) -> HashMap<TabId, String> {
         let mut out = HashMap::new();
+        let showing: HashSet<TabId> = self.viewing.values().copied().collect();
         for job in jobs {
             if let Some(about) = &job.about {
                 self.job_about.insert(job.id.clone(), about.clone());
             }
-            let Some(&tab) = self.viewing.get(&job.id) else {
-                continue;
-            };
             if !job.auto_named {
+                continue;
+            }
+            // The tab showing it, and those that will (giverny#570): not
+            // started yet, or started and not swept yet, onto the
+            // conversation this live job holds.
+            let mut tabs: Vec<TabId> = self.viewing.get(&job.id).copied().into_iter().collect();
+            if job.live
+                && let Some(sid) = job.resume_target()
+            {
+                tabs.extend(
+                    self.resumes
+                        .iter()
+                        .filter(|(tab, s)| s.as_str() == sid && !showing.contains(tab))
+                        .map(|(tab, _)| *tab),
+                );
+            }
+            if tabs.is_empty() {
                 continue;
             }
             let name = job
@@ -2176,7 +2234,9 @@ impl ClaudeWatch {
                 (None, Some(about)) => about.clone(),
                 (None, None) => continue,
             };
-            out.insert(tab, title);
+            for tab in tabs {
+                out.insert(tab, title.clone());
+            }
         }
         self.job_about
             .retain(|id, _| jobs.iter().any(|j| &j.id == id));
@@ -3381,6 +3441,8 @@ impl ClaudeWatch {
             viewing: HashMap::new(),
             job_titles: HashMap::new(),
             job_about: HashMap::new(),
+            job_states: HashMap::new(),
+            resumes: HashMap::new(),
             accounts: Vec::new(),
             hooks_installed: true,
             hook_rx: None,
@@ -5829,6 +5891,26 @@ mod tests {
         );
         let again = w.titles_of_shown_jobs(&[job("aaaa", true, None)]);
         assert_eq!(again[&TabId(120)], "Valentin Poly · train a new model");
+
+        // giverny#570: a tab not started since the restart, or started and
+        // its `claude attach` not swept yet, onto the conversation a live
+        // job holds is titled after it from the first jobs scan, not after
+        // Claude Code's `clear-conversation`. Not by a job no longer live,
+        // and not over the job a tab shows.
+        w.viewing = HashMap::from([("bbbb".to_string(), TabId(7))]);
+        w.resumes = HashMap::from([
+            (TabId(120), "41732387".to_string()),
+            (TabId(7), "41732387".to_string()),
+            (TabId(9), "gone".to_string()),
+        ]);
+        let mut ended = job("dddd", true, Some("old"));
+        ended.live = false;
+        ended.resume_session_id = Some("gone".into());
+        let early = w.titles_of_shown_jobs(&[job("aaaa", true, Some("can you pause")), ended]);
+        assert_eq!(
+            early,
+            HashMap::from([(TabId(120), "Valentin Poly · can you pause".to_string())])
+        );
         assert_eq!(tab_id_named(" giverny-120 "), Some(TabId(120)));
         assert_eq!(tab_id_named("120"), None);
         let _ = std::fs::remove_dir_all(&feeds);
@@ -5836,19 +5918,29 @@ mod tests {
 
     /// giverny#558: a tab restored onto a job that sits at its prompt hears
     /// no hook, and read as a shell; it shows the job's own state until the
-    /// job's hooks speak.
+    /// job's hooks speak. giverny#570: a `blocked` job is a turn ended on a
+    /// go to wait for, the tick, not the flag; only its worker held at a
+    /// prompt is. And what a look or a keystroke cleared stays cleared until
+    /// the job says something new: every scan used to put it back.
     #[test]
     fn a_tab_shows_its_jobs_state_until_hooks_speak() {
         use giverny_claude::jobs::JobState;
-        assert_eq!(state_of_job(JobState::Working), ClaudeState::Busy);
-        assert_eq!(state_of_job(JobState::Blocked), ClaudeState::NeedsYou);
-        assert_eq!(state_of_job(JobState::Done), ClaudeState::Idle);
-        assert_eq!(state_of_job(JobState::Unknown), ClaudeState::Idle);
+        assert_eq!(job_tab_state(JobState::Working, false), ClaudeState::Busy);
+        assert_eq!(
+            job_tab_state(JobState::Blocked, false),
+            ClaudeState::DoneUnseen
+        );
+        assert_eq!(job_tab_state(JobState::Done, false), ClaudeState::Idle);
+        assert_eq!(job_tab_state(JobState::Unknown, false), ClaudeState::Idle);
+        assert_eq!(
+            job_tab_state(JobState::Blocked, true),
+            ClaudeState::NeedsYou
+        );
 
-        let job = Job {
+        let job = |state: JobState| Job {
             id: "10627074".into(),
             name: "clear-conversation".into(),
-            state: JobState::Blocked,
+            state,
             detail: None,
             tasks: 0,
             queued: 0,
@@ -5864,25 +5956,86 @@ mod tests {
             auto_named: true,
             about: None,
         };
+        let none = HashMap::new();
+        let elsewhere = Shown(vec![TabId(1)]);
         let mut w = ClaudeWatch::for_tests();
         // What the distribution's sweep says the tab runs: `claude attach`.
         w.attached = HashMap::from([(TabId(120), "10627074".to_string())]);
         let mut effects = WatchEffects::default();
-        w.apply_jobs(
-            vec![job.clone()],
-            &HashMap::new(),
-            &HashMap::new(),
-            &mut effects,
+        let mut scan = |w: &mut ClaudeWatch, state: JobState, active: &Shown| {
+            w.apply_jobs(vec![job(state)], &none, &none, active, &mut effects);
+            w.tabs[&TabId(120)].state
+        };
+
+        // Restored onto the job that said "safe to restart now": the tick.
+        assert_eq!(
+            scan(&mut w, JobState::Blocked, &elsewhere),
+            ClaudeState::DoneUnseen
         );
         assert_eq!(w.viewing.get("10627074"), Some(&TabId(120)));
         assert!(w.jobs.is_empty(), "not listed again under BACKGROUND");
-        assert_eq!(w.tabs[&TabId(120)].state, ClaudeState::NeedsYou);
         assert_eq!(w.tabs[&TabId(120)].session_id.as_deref(), Some("41732387"));
+        // Looked at, it clears, and the scans after it leave it cleared.
+        w.mark_viewed(TabId(120));
+        for _ in 0..3 {
+            assert_eq!(
+                scan(&mut w, JobState::Blocked, &elsewhere),
+                ClaudeState::Idle
+            );
+        }
+        // The job works, and stops on something for you again: news.
+        assert_eq!(
+            scan(&mut w, JobState::Working, &elsewhere),
+            ClaudeState::Busy
+        );
+        assert_eq!(
+            scan(&mut w, JobState::Blocked, &elsewhere),
+            ClaudeState::DoneUnseen
+        );
+        // A turn that ends in front of you is seen, and leaving the tab
+        // brings no tick back.
+        assert_eq!(
+            scan(&mut w, JobState::Working, &elsewhere),
+            ClaudeState::Busy
+        );
+        let here = Shown(vec![TabId(120)]);
+        assert_eq!(scan(&mut w, JobState::Blocked, &here), ClaudeState::Idle);
+        assert_eq!(
+            scan(&mut w, JobState::Blocked, &elsewhere),
+            ClaudeState::Idle
+        );
+
+        // Its worker held at a prompt, by the registry: the flag, once.
+        let mut worker: giverny_claude::registry::SessionEntry = serde_json::from_str(
+            r#"{"pid":7,"sessionId":"41732387","status":"waiting","kind":"bg","jobId":"10627074"}"#,
+        )
+        .unwrap();
+        w.scanned.live = vec![registry::LiveSession {
+            entry: worker.clone(),
+            config_dir: PathBuf::from("/c"),
+        }];
+        assert_eq!(
+            scan(&mut w, JobState::Blocked, &elsewhere),
+            ClaudeState::NeedsYou
+        );
+        w.mark_attended(TabId(120));
+        assert_eq!(
+            scan(&mut w, JobState::Blocked, &elsewhere),
+            ClaudeState::Idle
+        );
+        worker.status = "busy".into();
+        w.scanned.live[0].entry = worker;
+        assert_eq!(
+            scan(&mut w, JobState::Working, &elsewhere),
+            ClaudeState::Busy
+        );
 
         // Once the job's hooks have spoken, they own the tab.
         w.tabs.get_mut(&TabId(120)).unwrap().last_hook = Some(Instant::now());
-        w.tabs.get_mut(&TabId(120)).unwrap().state = ClaudeState::Busy;
-        w.apply_jobs(vec![job], &HashMap::new(), &HashMap::new(), &mut effects);
-        assert_eq!(w.tabs[&TabId(120)].state, ClaudeState::Busy);
+        w.tabs.get_mut(&TabId(120)).unwrap().state = ClaudeState::DoneUnseen;
+        assert_eq!(
+            scan(&mut w, JobState::Blocked, &elsewhere),
+            ClaudeState::DoneUnseen
+        );
     }
 }
