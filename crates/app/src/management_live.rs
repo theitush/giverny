@@ -67,6 +67,23 @@ struct Saved {
     tabs: Vec<(u64, Tracker)>,
 }
 
+/// Does `sid` have a run the pane would draw: a recorded Bash call shown as
+/// a row ([`giverny_claude::calls`]), or a feed row its own command keeps
+/// Running ([`feed::may_run_own`]). A `stat` each when it has neither.
+fn runs_on_panel(feeds: &Path, sid: &str, now: u64) -> bool {
+    if giverny_claude::calls::path(feeds, sid).exists()
+        && !giverny_claude::calls::rows(feeds, &[sid], now).is_empty()
+    {
+        return true;
+    }
+    let file = giverny_claude::feed::feed_path(feeds, sid);
+    file.exists()
+        && std::fs::read(&file)
+            .ok()
+            .and_then(|b| giverny_claude::feed::parse(&b).ok())
+            .is_some_and(|f| giverny_claude::feed::may_run_own(&f))
+}
+
 impl ManagementLive {
     /// Trackers restored from `path` (or none), saved back there.
     pub fn load(path: PathBuf) -> ManagementLive {
@@ -476,12 +493,19 @@ impl ManagementLive {
 
     /// Give each [`ManagementLive::waiting`] tab whose session is marked a
     /// manager in `feeds` ([`giverny_claude::managers`]) its table, bound to
-    /// that session: a `stat` per waiting tab.
+    /// that session: a `stat` per waiting tab. So does a session with a run
+    /// on the panel ([`runs_on_panel`]): a Bash call that runs on
+    /// (giverny#562), or a row of its own its command keeps Running
+    /// (giverny#560), which no table would show.
     fn adopt_managers(&mut self, feeds: &Path) {
+        let now = now_ms();
         let marked: Vec<TabId> = self
             .waiting
             .iter()
-            .filter(|(_, (sid, _))| giverny_claude::managers::is_marked(feeds, sid, &[], || None))
+            .filter(|(_, (sid, _))| {
+                giverny_claude::managers::is_marked(feeds, sid, &[], || None)
+                    || runs_on_panel(feeds, sid, now)
+            })
             .map(|(tab, _)| *tab)
             .collect();
         for tab in marked {
@@ -621,6 +645,32 @@ mod tests {
         assert!(r.running());
         assert_eq!(r.description.as_deref(), Some("pics"));
         let _ = std::fs::remove_dir_all(&config);
+    }
+
+    /// A fresh session with no worker waits with no table; a Bash call of
+    /// it that runs on gives it one, so its row shows (giverny#562).
+    #[test]
+    fn a_run_on_the_panel_gives_a_fresh_session_its_table() {
+        let feeds = std::env::temp_dir().join(format!("giverny-ml-562-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&feeds);
+        std::fs::create_dir_all(&feeds).unwrap();
+        let mut live = ManagementLive::in_memory();
+        live.session_started(TAB, Some("startup"), Some("s1"), None);
+        live.adopt_managers(&feeds);
+        assert!(live.tracker(TAB).is_none(), "nothing runs: it waits");
+        let pre = giverny_claude::calls::Pre {
+            session: "s1".into(),
+            id: "toolu_1".into(),
+            cmd: "make # eta 10m".into(),
+            background: true,
+            timeout_ms: giverny_claude::calls::DEFAULT_TIMEOUT_MS,
+            ..Default::default()
+        };
+        giverny_claude::calls::pre(&feeds, &pre, now_ms(), true);
+        live.adopt_managers(&feeds);
+        let t = live.shown(TAB).expect("a table, shown");
+        assert_eq!(t.session_id.as_deref(), Some("s1"));
+        let _ = std::fs::remove_dir_all(&feeds);
     }
 
     /// `<sid>.jsonl` as Claude Code 2.1.325 writes a conversation `/clear`

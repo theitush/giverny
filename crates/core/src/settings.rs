@@ -716,6 +716,19 @@ pub const SETTINGS: &[SettingDef] = &[
         needs_restart: false,
         kind: Kind::Bool { default: true },
     },
+    SettingDef {
+        key: "management_panel.ask_run_estimates",
+        label: "ask run estimates",
+        section: Section::ManagementPanel,
+        doc: "Every run of every session shows on the panel. A Bash call sure to run on (in the background, or with a timeout past two minutes) with no time estimate is held back once and asked for one: `# eta 5m` at the end of the command.",
+        note: &[
+            "Giverny gives the estimate itself when the same command ran",
+            "before in the same folder. The same command tried again as it",
+            "was goes through. Off, nothing is held; the rows stay.",
+        ],
+        needs_restart: false,
+        kind: Kind::Bool { default: true },
+    },
     // The columns, in the order the management panel draws them: Settings shows
     // their switches in this order, and the pane's test
     // `the_settings_list_the_columns_in_the_panes_order` keeps the two in step.

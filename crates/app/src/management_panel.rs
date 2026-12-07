@@ -322,8 +322,22 @@ impl View {
         // Its rows' files as this side opens them: a feed written in WSL
         // names Linux paths, which the Windows app reads over the share
         // (giverny#551). The pane, a click and its page all see these.
+        // Every Bash call of the session that runs on, as a row of its own
+        // (giverny#562), in a feed made for them when the session has none.
+        let calls = giverny_claude::calls::rows(&dir, &ids, now_ms());
         self.feed_now = session
-            .and_then(|_| self.feed.poll_any(&dir, &ids).cloned())
+            .and_then(|s| {
+                let feed = self.feed.poll_any(&dir, &ids).cloned();
+                if calls.is_empty() {
+                    return feed;
+                }
+                let mut f = feed.unwrap_or_else(|| Feed {
+                    session: Some(s.to_string()),
+                    ..Feed::default()
+                });
+                f.rows.extend(calls);
+                Some(f)
+            })
             .map(|mut f| {
                 f.map_paths(|p| giverny_claude::wsl::openable(p, config));
                 f
@@ -917,6 +931,14 @@ pub fn with_cmds(mut feed: Feed, sessions: &[&str], now_ms: u64) -> Feed {
         let run = runs.iter().find(|(t, _)| *t == row.key);
         let cmd_alive = row.cmd.as_ref().is_some_and(|c| c.alive());
         row.cmd_running = run.is_some() || cmd_alive;
+        // A Bash call's row (giverny#562): its shell, else its record.
+        if row.call {
+            row.cmd_running = match &row.cmd {
+                Some(_) => cmd_alive,
+                None => row.call_until_ms.is_some_and(|u| now_ms < u),
+            };
+            continue;
+        }
         if row.cmd_running {
             continue;
         }
@@ -938,6 +960,9 @@ pub fn with_cmds(mut feed: Feed, sessions: &[&str], now_ms: u64) -> Feed {
                 .filter(|&end| end >= since),
         };
     }
+    // A call's row goes with its command: it never stands Finished, to be
+    // landed (giverny#562).
+    feed.rows.retain(|r| !r.call || r.cmd_running);
     feed
 }
 
@@ -4284,6 +4309,62 @@ mod tests {
         let ended = with_cmds(row(4_194_400), &[], T0);
         assert!(!feed::runs_own(&ended));
         assert!(table(&ended).is_empty());
+    }
+
+    /// Every run on the panel (giverny#562): a session's Bash call is a
+    /// Running row while it runs, with its estimate, for a session that is
+    /// no manager and has no feed of its own, and goes with its command.
+    #[test]
+    fn a_sessions_call_is_a_row_while_it_runs() {
+        use giverny_claude::calls::{Call, row};
+        let call = |pid: Option<u32>, background: bool| Call {
+            id: "toolu_01AbCd".into(),
+            agent: None,
+            cmd: ".venv/bin/python sim.py --jobs 3 # eta 12m".into(),
+            title: Some("Build the day files".into()),
+            cwd: None,
+            started_ms: T0 - 60_000,
+            timeout_ms: 120_000,
+            eta_s: Some(720),
+            eta_given: true,
+            background,
+            bg_id: None,
+            pid,
+            ticks: None,
+            log: None,
+            looked_ms: None,
+        };
+        let feed_of = |c: &Call| Feed {
+            session: Some("s".into()),
+            rows: vec![row(c, T0).expect("shown")],
+            ..Feed::default()
+        };
+        let table = |f: &Feed| {
+            build_with(
+                Some(f),
+                &[],
+                T0,
+                &Clock::plain(),
+                &Logs::new(),
+                DoneRows::All,
+                Drawn::Agents,
+                &HashSet::new(),
+            )
+        };
+        let raw = feed_of(&call(Some(std::process::id()), true));
+        assert!(feed::may_run_own(&raw), "a call's row opens the pane");
+        let running = with_cmds(raw, &[], T0);
+        let t = table(&running);
+        assert_eq!(t.lines.len(), 1);
+        assert_eq!(t.lines[0].stage, Stage::Running);
+        assert_eq!(t.lines[0].id, "$ python·AbCd");
+        assert_eq!(t.lines[0].title, "Build the day files");
+        // Its shell gone: the row goes, never Finished to land.
+        let ended = with_cmds(feed_of(&call(Some(4_194_400), true)), &[], T0);
+        assert!(ended.rows.is_empty());
+        // A foreground call runs while its record says so.
+        let fg = with_cmds(feed_of(&call(None, false)), &[], T0);
+        assert_eq!(table(&fg).lines.len(), 1);
     }
 
     #[test]

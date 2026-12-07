@@ -208,6 +208,12 @@ pub struct FeedRow {
     /// Since when the Running row its manager was told has no worker had
     /// been handed out (`worker_nudged`, giverny#334).
     pub worker_nudged_ms: Option<u64>,
+    /// A Bash call of the session's, drawn while it runs (giverny#562,
+    /// [`crate::calls`]): never in the feed file, never a chore.
+    pub call: bool,
+    /// A call row with no process to look at (a foreground call): taken
+    /// to run until then, unless its record goes first.
+    pub call_until_ms: Option<u64>,
 }
 
 /// A row's `usage` object: the task's `giverny manage run` commands so far,
@@ -381,7 +387,8 @@ impl FeedRow {
     /// (`integ-build`) is one, with no worker behind it; so is a row tied
     /// to a command by `start --cmd` (giverny#545).
     pub fn is_run(&self) -> bool {
-        self.lease.is_some()
+        self.call
+            || self.lease.is_some()
             || self.usage.is_some()
             || self.live.is_some()
             || self.cmd.is_some()
@@ -582,6 +589,8 @@ fn parse_row(v: &Value) -> Option<FeedRow> {
         land_nudged_ms: millis_field(v, "land_nudged"),
         start_nudged_ms: millis_field(v, "start_nudged"),
         worker_nudged_ms: millis_field(v, "worker_nudged"),
+        call: false,
+        call_until_ms: None,
     })
 }
 

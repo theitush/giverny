@@ -763,6 +763,33 @@ fn context_reply(event: &str, contexts: &[Option<&str>]) -> Option<String> {
     })
 }
 
+/// A `PreToolUse` Bash call, for the panel (giverny#562): recorded, or held
+/// back once (the deny reply) when it runs on with no estimate. Only in a
+/// Giverny tab, whose pane shows it.
+fn calls_pre(input: &str, feeds: &Path) -> Option<String> {
+    let pre = crate::calls::pre_of(input)?;
+    if !in_giverny_tab() {
+        return None;
+    }
+    let ask = crate::calls::ask_on(feeds);
+    match crate::calls::pre(feeds, &pre, manage::now_ms(), ask) {
+        crate::calls::Verdict::Hold(why) => Some(deny(&why)),
+        crate::calls::Verdict::Run => None,
+    }
+}
+
+/// A `PostToolUse`, for the panel (giverny#562): a Bash call's end, and a
+/// sweep of the session's calls whose shells ended.
+fn calls_post(input: &str, payload: &Value, feeds: &Path, now: u64) {
+    let probe = crate::bg_shells::System;
+    if let Some(post) = crate::calls::post_of(input) {
+        crate::calls::post(feeds, &post, now, &probe);
+    }
+    if let Some(session) = text(payload, "session_id") {
+        crate::calls::sweep(feeds, &session, now, &probe);
+    }
+}
+
 /// `giverny hook`: the payload on stdin, the reply (if any) on stdout, exit 0
 /// whatever happens.
 pub fn main() -> i32 {
@@ -778,6 +805,8 @@ pub fn main() -> i32 {
         {
             crate::names::keep_title(&feeds, &payload);
         }
+        // Its foreground calls ended with its turn (giverny#562).
+        crate::calls::turn_ended(&feeds, &stop.session, None);
         let probe = crate::strays::System;
         if let Some(out) =
             crate::strays::stop(&stop, &feeds, manage::now_ms(), &probe, in_giverny_tab)
@@ -794,6 +823,8 @@ pub fn main() -> i32 {
         // A task worker's shell its PostToolUse never recorded: recorded
         // now, so the manager hears of it with its task (giverny#476).
         backfill(&stop, &feeds, now);
+        // Its foreground calls ended with its turn (giverny#562).
+        crate::calls::turn_ended(&feeds, &stop.session, Some(&stop.agent_id));
         if let Some(out) = crate::leftovers::subagent_stop(&stop, &feeds, now, in_giverny_tab) {
             println!("{out}");
             return 0;
@@ -947,7 +978,13 @@ pub fn main() -> i32 {
             let w = crate::reach_guard::System::new(feeds.clone());
             reach(&pre, &w, || w.me(session))
         });
-        let out = refused.or_else(|| {
+        // Every run on the panel, each with an estimate: a call sure to run
+        // on with none is held back once (giverny#562).
+        let held = refused
+            .is_none()
+            .then(|| calls_pre(&input, &feeds))
+            .flatten();
+        let out = refused.or(held).or_else(|| {
             (pre.tool == "Bash")
                 .then(|| {
                     guard(
@@ -976,7 +1013,13 @@ pub fn main() -> i32 {
         };
         let away = text(&payload, "session_id").and_then(|s| away::on_call(&feeds, &s, now, call));
         mark_hooked(&feeds, text(&payload, "session_id").as_deref());
-        if let Some(out) = run_with(&payload, &feeds, now, in_giverny_tab(), away) {
+        let in_tab = in_giverny_tab();
+        // A Bash call that ran: off the panel, or on it while its shell
+        // runs; and the session's calls whose shells ended (giverny#562).
+        if in_tab {
+            calls_post(&input, &payload, &feeds, now);
+        }
+        if let Some(out) = run_with(&payload, &feeds, now, in_tab, away) {
             println!("{out}");
         }
     }

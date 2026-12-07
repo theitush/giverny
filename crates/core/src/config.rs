@@ -51,6 +51,13 @@ pub struct ManagementPanelConfig {
     /// The worker page's prompt box: a line typed there goes to the tab's
     /// manager. Off, the box is read-only.
     pub prompt_box: bool,
+    /// Every Bash call that is sure to run on (in the background, or with a
+    /// raised timeout) and gives no time estimate is held back once and
+    /// asked for one (giverny#562, `giverny_claude::calls`). The plugin's
+    /// hook reads it from the file at every call
+    /// ([`Self::ask_run_estimates_in`]); the panel's rows for every run
+    /// stay either way.
+    pub ask_run_estimates: bool,
 }
 
 impl Default for ManagementPanelConfig {
@@ -64,6 +71,7 @@ impl Default for ManagementPanelConfig {
             lease: DefaultLease::default(),
             workers: WorkerContext::default(),
             prompt_box: true,
+            ask_run_estimates: true,
         }
     }
 }
@@ -78,6 +86,20 @@ pub enum DoneRows {
 }
 
 impl ManagementPanelConfig {
+    /// `[management_panel] ask_run_estimates` from a `config.toml`'s text:
+    /// on unless the key says `false`, so a typo or a broken file never
+    /// turns it off.
+    pub fn ask_run_estimates_in(text: &str) -> bool {
+        toml::from_str::<toml::Table>(text)
+            .ok()
+            .and_then(|d| {
+                d.get("management_panel")?
+                    .get("ask_run_estimates")?
+                    .as_bool()
+            })
+            .unwrap_or(true)
+    }
+
     /// `done_rows` and `done_last` as one value; an unknown word shows all.
     pub fn done(&self) -> DoneRows {
         match self.done_rows.trim().to_ascii_lowercase().as_str() {
