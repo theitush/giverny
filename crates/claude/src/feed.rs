@@ -221,6 +221,12 @@ pub struct FeedRow {
     /// A call row with no process to look at (a foreground call): taken
     /// to run until then, unless its record goes first.
     pub call_until_ms: Option<u64>,
+    /// The subagent that started the row's command (giverny#571): a call
+    /// row's caller ([`crate::calls`]), else its latest `run`'s
+    /// (`run.agent`). The pane hangs a command row under that agent's row,
+    /// and reads the agent as waiting on it while it runs. `None` for a
+    /// command its session ran itself.
+    pub cmd_agent: Option<String>,
 }
 
 /// A row's `usage` object: the task's `giverny manage run` commands so far,
@@ -282,6 +288,9 @@ pub struct RowRun {
     /// That session's transcript.
     pub transcript: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
+    /// The subagent of that session whose call started it (giverny#571,
+    /// [`crate::calls::run_agent`]); `None` for the session's own.
+    pub agent: Option<String>,
 }
 
 fn parse_run(v: &Value) -> Option<RowRun> {
@@ -296,6 +305,7 @@ fn parse_run(v: &Value) -> Option<RowRun> {
         by: str_field(r, "by"),
         transcript: str_field(r, "transcript").map(PathBuf::from),
         cwd: str_field(r, "cwd").map(PathBuf::from),
+        agent: str_field(r, "agent"),
     })
 }
 
@@ -627,6 +637,7 @@ fn parse_row(v: &Value) -> Option<FeedRow> {
         live: None,
         cmd: crate::manage_cmd::of_row(v),
         log: str_field(v, "log").map(PathBuf::from),
+        cmd_agent: parse_run(v).and_then(|r| r.agent),
         run: parse_run(v),
         cmd_running: false,
         cmd_ended_ms: None,
@@ -1563,6 +1574,21 @@ mod tests {
         {"key":"acme#160","stage":"planned","title":"later","eta_s":600}
       ],
       "footer":{"text":"session: 3 · subagents: 1.2M · total: 1.2M"}}"#;
+
+    /// giverny#571: a run's subagent, as `run` stamped it, is the row's
+    /// command's agent; a run of the session's own names none.
+    #[test]
+    fn a_runs_agent_is_its_commands() {
+        let f = parse(
+            br#"{"version":1,"rows":[
+              {"key":"870c","stage":"running","run":{"cmd":"python3 b.py","session":"s","agent":"a1"}},
+              {"key":"870b","stage":"done","run":{"cmd":"node c.mjs","session":"s"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(f.rows[0].run.as_ref().unwrap().agent.as_deref(), Some("a1"));
+        assert_eq!(f.rows[0].cmd_agent.as_deref(), Some("a1"));
+        assert_eq!(f.rows[1].cmd_agent, None);
+    }
 
     #[test]
     fn parses_every_field() {

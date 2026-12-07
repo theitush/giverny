@@ -102,7 +102,9 @@ pub const DONE: Color32 = Color32::from_rgb(0x00, 0x87, 0x00);
 const POLL: Duration = Duration::from_secs(1);
 
 // Column widths, in characters.
-const STAGE_W: usize = 7;
+/// The leftmost column: what the row is ([`kind_word`], giverny#571),
+/// `Subagent` the widest.
+const STAGE_W: usize = 8;
 const EL_W: usize = 8;
 const ETA_W: usize = 10;
 const NOW_W: usize = 28;
@@ -1575,6 +1577,8 @@ pub fn toggle(click: &RowClick, viewed: Option<&str>, overlay: Option<&RowClick>
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Line {
     pub stage: Stage,
+    /// What the row is, as its leftmost word says (giverny#571).
+    pub kind: Kind,
     pub id: String,
     pub title: String,
     pub elapsed: String,
@@ -1616,6 +1620,19 @@ pub struct Line {
     pub click: RowClick,
 }
 
+/// What a row is (giverny#571): the leftmost word, in its stage's colour
+/// ([`kind_word`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A subagent works it: a worker's task, or an agent of its own.
+    Subagent,
+    /// A command with no worker of its own: a `giverny manage run`, a
+    /// `start --cmd`, a session's Bash call (giverny#545, giverny#562).
+    Cmd,
+    /// Neither: a task no worker or command holds yet.
+    Task,
+}
+
 /// A row whose agent spawned agents of its own (giverny#464): the toggle
 /// on its row folds them away under it or shows them again.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1628,6 +1645,8 @@ pub struct Fold {
     pub under: usize,
     /// How many of those still run.
     pub running: usize,
+    /// How many of those are commands (giverny#571); the rest are agents.
+    pub cmds: usize,
 }
 
 impl Fold {
@@ -1743,6 +1762,14 @@ pub fn build_with(
     folded: &HashSet<String>,
 ) -> Table {
     with_rows(feed, live, logs, now_ms, |feed, rows| {
+        // A worker waits on the commands its calls started too
+        // (giverny#571).
+        let shells = cmd_shells(clock.shells, &rows);
+        let clock = &Clock {
+            shells: &shells,
+            tz: clock.tz.clone(),
+            ..*clock
+        };
         // What a Next up row waits for is read off every row, drawn or not:
         // the task it was planned after may have no worker yet.
         let waits: Vec<Option<Wait>> = rows.iter().map(|r| planned_wait(r, &rows)).collect();
@@ -1772,7 +1799,12 @@ pub fn build_with(
                 line.why.push(fold_why(f));
             }
             if let Some(p) = &n.parent {
-                line.why.push(format!("spawned by {p}"));
+                let by = if line.kind == Kind::Cmd {
+                    "started by"
+                } else {
+                    "spawned by"
+                };
+                line.why.push(format!("{by} {p}"));
             }
             lines.push(line);
         }
@@ -1819,8 +1851,31 @@ fn row_name(row: &PaneRow<'_, SubagentRow>) -> String {
         .unwrap_or_default()
 }
 
+/// When a command row's command started: its latest `run`'s start, else
+/// the row's.
+fn cmd_started_ms(f: &FeedRow) -> Option<u64> {
+    f.run.as_ref().and_then(|r| r.started_ms).or(f.started_ms)
+}
+
+/// What a row is ([`Kind`], giverny#571): a subagent's when an agent holds
+/// it, a command's when it runs (or ran) one of its own and no agent does.
+fn row_kind(row: &PaneRow<'_, SubagentRow>) -> Kind {
+    if row.live.is_some() || row.agent_id().is_some() {
+        Kind::Subagent
+    } else if row
+        .feed
+        .is_some_and(|f| f.is_run() || f.run.is_some() || f.log.is_some())
+    {
+        Kind::Cmd
+    } else {
+        Kind::Task
+    }
+}
+
 /// The row each row hangs under, by place: the drawn row of the agent that
-/// spawned it ([`SubagentRow::parent_id`]). A worker that holds several
+/// spawned it ([`SubagentRow::parent_id`]), or, for a command row, of the
+/// agent whose call started its command ([`FeedRow::cmd_agent`],
+/// giverny#571). A worker that holds several
 /// rows (tasks one after another) takes it under the one whose task was
 /// under way when it spawned it — the latest to start no later — else its
 /// first. An agent whose spawner holds no row stands on its own, and so
@@ -1830,8 +1885,15 @@ fn parent_rows(rows: &[PaneRow<'_, SubagentRow>]) -> Vec<Option<usize>> {
         .iter()
         .enumerate()
         .map(|(i, r)| {
-            let l = r.live?;
-            let p = l.parent_id.as_deref()?;
+            // An agent hangs under the agent that spawned it; a command
+            // under the agent whose call started it (giverny#571).
+            let (p, began) = match (r.live, r.feed) {
+                (Some(l), _) => (l.parent_id.as_deref()?, l.started_ms),
+                (None, Some(f)) if f.agent_id.is_none() => {
+                    (f.cmd_agent.as_deref()?, cmd_started_ms(f))
+                }
+                _ => return None,
+            };
             let holds = |(j, o): &(usize, &PaneRow<'_, SubagentRow>)| {
                 *j != i && o.stage != Stage::Planned && o.agent_id() == Some(p)
             };
@@ -1839,7 +1901,7 @@ fn parent_rows(rows: &[PaneRow<'_, SubagentRow>]) -> Vec<Option<usize>> {
                 .iter()
                 .enumerate()
                 .filter(holds)
-                .filter(|(_, o)| match (o.started_ms(), l.started_ms) {
+                .filter(|(_, o)| match (o.started_ms(), began) {
                     (Some(a), Some(b)) => a <= b,
                     _ => false,
                 })
@@ -1930,12 +1992,18 @@ fn nest(
             kids[p].push(i);
         }
     }
-    // Everything under a row, every level down, and how much of it runs.
-    fn under(i: usize, kids: &[Vec<usize>], rows: &[PaneRow<'_, SubagentRow>]) -> (usize, usize) {
-        kids[i].iter().fold((0, 0), |(all, run), &k| {
-            let (a, r) = under(k, kids, rows);
+    // Everything under a row, every level down, how much of it runs, and
+    // how much of it is commands.
+    fn under(
+        i: usize,
+        kids: &[Vec<usize>],
+        rows: &[PaneRow<'_, SubagentRow>],
+    ) -> (usize, usize, usize) {
+        kids[i].iter().fold((0, 0, 0), |(all, run, cmds), &k| {
+            let (a, r, c) = under(k, kids, rows);
             let me = usize::from(rows[k].stage == Stage::Running);
-            (all + 1 + a, run + me + r)
+            let cmd = usize::from(row_kind(&rows[k]) == Kind::Cmd);
+            (all + 1 + a, run + me + r, cmds + cmd + c)
         })
     }
     #[allow(clippy::too_many_arguments)]
@@ -1949,13 +2017,14 @@ fn nest(
         out: &mut Vec<Nested>,
     ) {
         let fold = (!kids[i].is_empty()).then(|| {
-            let (under, running) = under(i, kids, rows);
+            let (under, running, cmds) = under(i, kids, rows);
             let ident = fold_ident(&rows[i]);
             Fold {
                 folded: folded.contains(&ident),
                 ident,
                 under,
                 running,
+                cmds,
             }
         });
         let open = fold.as_ref().is_none_or(|f| !f.folded);
@@ -1989,7 +2058,13 @@ fn nest(
 /// A row with agents under it, in its hover: how many, how many run, and
 /// what the toggle does.
 fn fold_why(f: &Fold) -> String {
-    let agents = if f.under == 1 { "agent" } else { "agents" };
+    let agents = match (f.cmds, f.under) {
+        (0, 1) => "agent",
+        (0, _) => "agents",
+        (1, 1) => "command",
+        (c, u) if c == u => "commands",
+        _ => "rows",
+    };
     let running = match f.running {
         0 => String::new(),
         r => format!(", {r} running"),
@@ -2022,6 +2097,11 @@ fn with_rows<T>(
 ) -> T {
     let log = |id: &str| logs.get(id);
     let mut rows = feed::merge_with(feed, live, log);
+    if wake_waiting(&mut rows) {
+        // Stable: every other row keeps its place.
+        rows.sort_by_key(|r| r.stage);
+        reditto(&mut rows);
+    }
     bench(&mut rows, now_ms);
     f(feed, rows)
 }
@@ -2131,6 +2211,7 @@ pub fn chores(
     now_ms: u64,
 ) -> Vec<Chore> {
     with_rows(feed, live, logs, now_ms, |_, rows| {
+        let shells = &cmd_shells(shells, &rows);
         let mut out = Vec::new();
         for row in rows.iter().filter(|r| drawn.keeps(r)) {
             let Some(key) = row.feed.map(|f| f.key.clone()) else {
@@ -2514,13 +2595,14 @@ fn format_row(
                 Some(Unworked::Finished { how, .. }) => turn_ended(how, waiting),
                 // Its own command runs, no worker on it (giverny#545): the
                 // command (giverny#564).
-                None if l.is_none() && f.is_some_and(FeedRow::own_command_runs) => {
-                    f.map_or_else(|| CMD_RUNS.to_string(), command_now)
-                }
-                _ => l
-                    .filter(|l| l.running())
-                    .and_then(|l| l.activity.clone())
-                    .unwrap_or_default(),
+                None if l.is_none() && f.is_some_and(FeedRow::own_command_runs) => running_now(
+                    f.and_then(|f| f.running_cmd.as_deref())
+                        .map(bg_shells::gist),
+                ),
+                _ => match l.filter(|l| l.running()) {
+                    Some(l) => running_now(l.activity.clone()),
+                    None => String::new(),
+                },
             },
         },
         // What it waits for ([`planned_wait`]); nothing when it waits on
@@ -2682,6 +2764,7 @@ fn format_row(
     };
     Line {
         stage: row.stage,
+        kind: row_kind(row),
         id,
         title,
         why,
@@ -3010,10 +3093,6 @@ pub const IDLE_WHY: &str = "not started — waits on nothing; its manager is to 
 /// NOW of a Running row with no worker, drawn under Next up ([`benched`]).
 pub const NO_WORKER_YET: &str = "no worker yet";
 
-/// NOW of a Running row whose own command runs, with no worker on it
-/// (giverny#545).
-pub const CMD_RUNS: &str = "its command runs";
-
 /// NOW of a paused Running row whose worker finished, drawn under Next up
 /// ([`benched`], giverny#379): its work is done, its manager's to land or
 /// resume ([`chores`]). About as wide as the `paused since 15:10` it takes
@@ -3131,34 +3210,133 @@ fn asleep_on<'s>(
         .filter(|s| !s.is_empty())
 }
 
-/// NOW of a Running row whose worker is asleep on its own background
-/// shells (giverny#476): `asleep · wrangler deploy (30m) · wakes when it
-/// ends`, `+N` for more, and the wait it marked, if any, as [`turn_ended`]
-/// has it. What it sleeps on comes first: the cell is cut, the hover has
-/// it all.
+/// NOW's state word for a worker whose turn ended while work of its own
+/// runs on (giverny#476, giverny#571): Claude Code's "waiting on its own
+/// background work".
+pub const WAITING_WORD: &str = "waiting";
+
+/// What [`cmd_shells`] names a command row's command by: never a Claude
+/// Code shell id, so never one Claude Code wakes the worker at.
+const CMD_SHELL: &str = "row:";
+
+/// What [`cmd_shells`] names a call row's command by: a background shell
+/// of Claude Code's, whose id the row does not keep.
+const CALL_SHELL: &str = "call:";
+
+/// Whether Claude Code wakes the worker when `s` ends: a background shell
+/// of its own does; a command it started that runs on by itself (a
+/// `giverny manage run` it put in the background, [`cmd_shells`]) does not.
+fn wakes(s: &bg_shells::Shell) -> bool {
+    !s.id.starts_with(CMD_SHELL)
+}
+
+/// `s` is a command row's ([`cmd_shells`]), not a recorded shell.
+fn of_row(s: &bg_shells::Shell) -> bool {
+    s.id.starts_with(CMD_SHELL) || s.id.starts_with(CALL_SHELL)
+}
+
+/// The command rows a subagent's call started whose command runs now
+/// (giverny#571, [`FeedRow::cmd_agent`]), by that agent: what it waits on,
+/// beside its recorded shells.
+fn running_cmds<'r, 'a>(
+    rows: &'r [PaneRow<'a, SubagentRow>],
+) -> impl Iterator<Item = (&'a str, &'a FeedRow)> + 'r {
+    rows.iter().filter_map(|r| {
+        let f = r
+            .feed
+            .filter(|f| r.live.is_none() && f.agent_id.is_none() && f.own_command_runs())?;
+        Some((f.cmd_agent.as_deref()?, f))
+    })
+}
+
+/// `shells` (each worker's recorded background shells) with the commands
+/// its calls started that run now ([`running_cmds`], giverny#571), as
+/// shells of its own, none twice: a worker whose turn ended on them waits
+/// ([`asleep_on`]). A call row is a Claude Code shell, which wakes it
+/// ([`CALL_SHELL`]); a `run` row is a command that runs on by itself
+/// ([`CMD_SHELL`]).
+fn cmd_shells(shells: &Shells, rows: &[PaneRow<'_, SubagentRow>]) -> Shells {
+    let mut out = shells.clone();
+    for (agent, f) in running_cmds(rows) {
+        let cmd = f
+            .running_cmd
+            .clone()
+            .or_else(|| f.run.as_ref().and_then(|r| r.cmd.clone()))
+            .unwrap_or_default();
+        let list = out.entry(agent.to_string()).or_default();
+        let gist = bg_shells::gist(&cmd);
+        if list.iter().any(|s| bg_shells::gist(&s.cmd) == gist) {
+            continue;
+        }
+        let kind = if f.call { CALL_SHELL } else { CMD_SHELL };
+        list.push(bg_shells::Shell {
+            id: format!("{kind}{}", f.key),
+            agent: agent.to_string(),
+            task: f.key.clone(),
+            cmd,
+            started_ms: cmd_started_ms(f).unwrap_or(0),
+        });
+        list.sort_by_key(|s| s.started_ms);
+    }
+    out
+}
+
+/// A subagent Claude Code lists as done whose own command still runs
+/// (giverny#571): it ended its turn "waiting on its own background work",
+/// so it is drawn Running, never Done, until that ends — the row of an
+/// agent no task holds; a task's worker keeps its row Running already
+/// ([`asleep_on`]). One that failed, was killed or stopped stays Done.
+/// Returns whether any row moved.
+fn wake_waiting(rows: &mut [PaneRow<'_, SubagentRow>]) -> bool {
+    let waiting: HashSet<String> = running_cmds(rows).map(|(a, _)| a.to_string()).collect();
+    if waiting.is_empty() {
+        return false;
+    }
+    let mut moved = false;
+    for r in rows.iter_mut() {
+        let Some(l) = r
+            .live
+            .filter(|_| r.feed.is_none() && r.stage == Stage::Done)
+        else {
+            continue;
+        };
+        let clean = matches!(
+            l.outcome,
+            None | Some(Outcome::Completed | Outcome::Unknown)
+        ) && l.stops.last().is_none_or(|s| s.to_ms.is_some());
+        if !l.running() && clean && r.next_ms.is_none() && waiting.contains(&l.id) {
+            r.stage = Stage::Running;
+            moved = true;
+        }
+    }
+    moved
+}
+
+/// NOW of a Running row whose worker is waiting on its own background work
+/// (giverny#476, giverny#571): `waiting · wrangler deploy (30m) · wakes
+/// when it ends`, `+N` for more, and the wait it marked, if any, as
+/// [`turn_ended`] has it. What it waits on comes first: the cell is cut,
+/// the hover has it all. Only a shell of Claude Code's own wakes it
+/// ([`wakes`]).
 fn asleep_now(
     shells: &[bg_shells::Shell],
     waiting: Option<(u64, Option<&str>)>,
     now_ms: u64,
 ) -> String {
-    let when = if shells.len() == 1 {
-        "it ends"
-    } else {
-        "one ends"
-    };
-    let base = format!(
-        "asleep · {} · wakes when {when}",
-        bg_shells::named(shells, now_ms)
-    );
+    let mut base = format!("{WAITING_WORD} · {}", bg_shells::named(shells, now_ms));
+    let waking = shells.iter().filter(|s| wakes(s)).count();
+    if waking > 0 {
+        let when = if waking == 1 { "it ends" } else { "one ends" };
+        base.push_str(&format!(" · wakes when {when}"));
+    }
     match waiting {
-        Some((_, Some(n))) if !n.trim().is_empty() => format!("{base} · waiting: {}", n.trim()),
-        Some(_) => format!("{base} · waiting"),
-        None => base,
+        Some((_, Some(n))) if !n.trim().is_empty() => format!("{base} · {}", n.trim()),
+        _ => base,
     }
 }
 
-/// The hover's line for an asleep worker (giverny#476): since when, each
-/// shell in full, and that Claude Code wakes it.
+/// The hover's line for a waiting worker (giverny#476, giverny#571): since
+/// when, each shell or command in full, and whether Claude Code wakes it.
 fn asleep_why(
     shells: &[bg_shells::Shell],
     ended_ms: Option<u64>,
@@ -3171,22 +3349,29 @@ fn asleep_why(
     let list: Vec<String> = shells
         .iter()
         .map(|s| {
+            let what = if of_row(s) {
+                format!("row {}", s.task)
+            } else {
+                format!("shell {}", s.id)
+            };
             format!(
-                "`{}` ({} in, shell {})",
+                "`{}` ({} in, {what})",
                 bg_shells::gist(&s.cmd),
                 feed::fmt_span((now_ms.saturating_sub(s.started_ms) / 1000) as i64),
-                s.id
             )
         })
         .collect();
-    let (what, when) = if shells.len() == 1 {
-        ("its own background shell runs", "that ends")
-    } else {
-        ("its own background shells run", "one ends")
+    let what = "its own background work runs";
+    let waking = shells.iter().filter(|s| wakes(s)).count();
+    let wake = match waking {
+        0 => "Claude Code does not wake it when that ends: the command runs on by itself",
+        1 if shells.len() == 1 => "Claude Code wakes it when that ends",
+        1 => "Claude Code wakes it when its background shell ends",
+        _ => "Claude Code wakes it when one of its background shells ends",
     };
     format!(
-        "its worker is asleep{since}: its turn ended while {what}: {}. Claude Code wakes it \
-         when {when}; nothing to land yet",
+        "its worker is waiting{since}: its turn ended while {what}: {}. {wake}; nothing to \
+         land yet",
         list.join(", ")
     )
 }
@@ -3210,15 +3395,19 @@ fn turn_ended(how: &str, waiting: Option<(u64, Option<&str>)>) -> String {
 /// (giverny#564).
 pub const LANDING: &str = "landing";
 
-/// NOW of a row whose own command runs (giverny#564): the command, named
-/// past its setup as an asleep worker's shell is (`cd x && .venv/bin/python
-/// a.py` → `python a.py`), else [`CMD_RUNS`].
-fn command_now(f: &FeedRow) -> String {
-    f.running_cmd
-        .as_deref()
-        .map(bg_shells::gist)
-        .filter(|g| !g.trim().is_empty())
-        .unwrap_or_else(|| CMD_RUNS.to_string())
+/// NOW's state word for a row at work (giverny#571): the leftmost column
+/// says what the row is, so NOW says it runs, then what it does — the
+/// worker's activity, or its command, named past its setup as a waiting
+/// worker's shell is (giverny#564: `cd x && .venv/bin/python a.py` →
+/// `python a.py`).
+pub const RUNNING_WORD: &str = "running";
+
+/// NOW of a row at work: `running · <what>`, or `running` alone.
+fn running_now(what: Option<String>) -> String {
+    match what.map(|w| w.trim().to_string()).filter(|w| !w.is_empty()) {
+        Some(w) => format!("{RUNNING_WORD} · {w}"),
+        None => RUNNING_WORD.to_string(),
+    }
 }
 
 /// The hover's line for a worker's open wait (giverny#471).
@@ -3361,6 +3550,19 @@ fn stage_word(s: Stage) -> &'static str {
         Stage::Running => "Running",
         Stage::Planned => "NextUp",
         Stage::Done => "Done",
+    }
+}
+
+/// A row's leftmost word (giverny#571): what it is — `Subagent`, `Cmd` —
+/// its stage shown by its colour ([`stage_color`]) and NOW's state word
+/// (`running`, `waiting`, `done`, `failed`). A Next up row is no process
+/// yet and says `NextUp`; a row neither holds says its stage.
+fn kind_word(line: &Line) -> &'static str {
+    match (line.stage, line.kind) {
+        (Stage::Planned, _) => stage_word(Stage::Planned),
+        (_, Kind::Subagent) => "Subagent",
+        (_, Kind::Cmd) => "Cmd",
+        (s, Kind::Task) => stage_word(s),
     }
 }
 
@@ -3911,7 +4113,7 @@ impl Cols {
             NOW_W
         };
         vec![
-            cell(on.stage, 0, stage_word(line.stage).to_string()),
+            cell(on.stage, 0, kind_word(line).to_string()),
             cell(self.taskw > 0, self.x_task, task),
             // Right-aligned: the text ends at the column's last cell.
             cell(
@@ -4362,6 +4564,7 @@ mod tests {
                 by: Some("Wren Crowder".into()),
                 transcript: Some("/h/.claude/projects/p/7bfba9b8.jsonl".into()),
                 cwd: Some("/w".into()),
+                agent: None,
             }),
             ..FeedRow::default()
         };
@@ -4468,7 +4671,9 @@ mod tests {
         let t = table(&running, T0);
         assert_eq!(t.lines.len(), 1);
         assert_eq!(t.lines[0].stage, Stage::Running);
-        assert_eq!(t.lines[0].now, CMD_RUNS);
+        assert_eq!(t.lines[0].now, RUNNING_WORD);
+        assert_eq!(t.lines[0].kind, Kind::Cmd);
+        assert_eq!(kind_word(&t.lines[0]), "Cmd");
         assert!(t.lines[0].click.cmd_running);
         assert_eq!(todo(&running, T0), vec![]);
         // Ended: still Running, read finished, its manager told to land it.
@@ -4530,8 +4735,9 @@ mod tests {
             "only the command's row, not the bare note"
         );
         assert_eq!(t.lines[0].stage, Stage::Running);
-        // NOW names the command, past its setup (giverny#564).
-        assert_eq!(t.lines[0].now, "cargo build");
+        // NOW names the command, past its setup (giverny#564), after the
+        // state word (giverny#571).
+        assert_eq!(t.lines[0].now, "running · cargo build");
         assert!(
             t.lines[0]
                 .why
@@ -4593,15 +4799,16 @@ mod tests {
         assert_eq!(t.lines[0].stage, Stage::Running);
         assert_eq!(t.lines[0].id, "$ python·AbCd");
         assert_eq!(t.lines[0].title, "Build the day files");
-        // NOW is the command, without its estimate (giverny#564).
-        assert_eq!(t.lines[0].now, "python sim.py");
+        // NOW is the command, without its estimate (giverny#564), after the
+        // state word (giverny#571).
+        assert_eq!(t.lines[0].now, "running · python sim.py");
         // Its shell gone: the row goes, never Finished to land.
         let ended = with_cmds(feed_of(&call(Some(4_194_400), true)), &[], T0);
         assert!(ended.rows.is_empty());
         // A foreground call runs while its record says so.
         let fg = with_cmds(feed_of(&call(None, false)), &[], T0);
         assert_eq!(table(&fg).lines.len(), 1);
-        assert_eq!(table(&fg).lines[0].now, "python sim.py");
+        assert_eq!(table(&fg).lines[0].now, "running · python sim.py");
     }
 
     /// A finished worker's row reads `landing`, not when its turn ended;
@@ -4717,6 +4924,175 @@ mod tests {
         // A click on it is any worker's: its own id and transcript.
         assert_eq!(t.lines[1].click.agent_id.as_deref(), Some("c1"));
         assert_eq!(t.lines[2].click.stage, Stage::Done);
+    }
+
+    /// giverny#571: the leftmost word says what a row is — `Cmd` for a
+    /// command, `Subagent` for an agent — and NOW says how it stands. A
+    /// subagent whose call started a command hangs that command's row
+    /// under its own; one Claude Code lists as done while that command
+    /// runs is waiting, not Done, until it ends. A command its session ran
+    /// itself stays a row of its own.
+    #[test]
+    fn a_subagents_command_hangs_under_it_and_it_waits_on_it() {
+        let rows = family(&[("w1", "completed", 0, None), ("w2", "running", 10, None)]);
+        let with = |runs: bool| {
+            let mut f = feed(&format!(
+                r#"{{"version":1,"session":"s","rows":[
+                  {{"key":"870c","stage":"running","title":"measure fetch","started":{},
+                    "run":{{"cmd":"cd /p && python3 board.py fetch","session":"s",
+                            "agent":"w1","started":{}}},"usage":{{"runs":1}}}},
+                  {{"key":"build","stage":"running","title":"integ build","started":{},
+                    "run":{{"cmd":"cargo build --release","session":"s","started":{}}},
+                    "usage":{{"runs":1}}}}]}}"#,
+                T0 - 400_000,
+                T0 - 300_000,
+                T0 - 200_000,
+                T0 - 200_000
+            ));
+            for r in &mut f.rows {
+                r.cmd_running = runs;
+                r.running_cmd = r.run.as_ref().and_then(|x| x.cmd.clone()).filter(|_| runs);
+                r.cmd_ended_ms = (!runs).then_some(T0 - 1_000);
+            }
+            // A background Bash call of w2's (giverny#562).
+            let mut call = giverny_claude::calls::row(
+                &giverny_claude::calls::Call {
+                    id: "toolu_x".into(),
+                    agent: Some("w2".into()),
+                    cmd: "until ! pgrep -f fetch; do sleep 10; done # eta 20m".into(),
+                    title: Some("Wait for the fetch".into()),
+                    cwd: None,
+                    started_ms: T0 - 100_000,
+                    timeout_ms: 120_000,
+                    eta_s: Some(1200),
+                    eta_given: true,
+                    background: true,
+                    bg_id: Some("bx".into()),
+                    pid: None,
+                    ticks: None,
+                    log: None,
+                    looked_ms: None,
+                },
+                T0,
+            )
+            .expect("a background call shows");
+            call.cmd_running = true;
+            f.rows.push(call);
+            f
+        };
+        let f = with(true);
+        let t = build(Some(&f), &rows, T0);
+        let got: Vec<(&str, usize, Stage, &str)> = t
+            .lines
+            .iter()
+            .map(|l| (l.title.as_str(), l.depth, l.stage, kind_word(l)))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("integ build", 0, Stage::Running, "Cmd"),
+                ("Work w2", 0, Stage::Running, "Subagent"),
+                ("Wait for the fetch", 1, Stage::Running, "Cmd"),
+                ("Work w1", 0, Stage::Running, "Subagent"),
+                ("measure fetch", 1, Stage::Running, "Cmd"),
+            ]
+        );
+        // Each says how it stands: the commands run; w1, done by Claude
+        // Code's list, waits on its command, which runs on by itself.
+        let now: Vec<&str> = t.lines.iter().map(|l| l.now.as_str()).collect();
+        assert_eq!(now[0], "running · cargo build");
+        assert_eq!(now[1], "running");
+        assert!(now[2].starts_with("running · until"), "{}", now[2]);
+        assert_eq!(now[3], "waiting · python3 board.py fetch (5m)");
+        assert_eq!(now[4], "running · python3 board.py fetch");
+        let w1 = &t.lines[3];
+        assert!(w1.click.asleep);
+        assert!(w1.tip().contains("its worker is waiting"), "{}", w1.tip());
+        assert!(w1.tip().contains("row 870c"), "{}", w1.tip());
+        assert!(w1.tip().contains("does not wake it"), "{}", w1.tip());
+        assert!(
+            w1.tip()
+                .contains("1 command of its own under it, 1 running")
+        );
+        assert!(t.lines[4].tip().contains("started by Work w1"));
+        // Ids first; titles indented under their agent's toggle.
+        let drawn = drawn_titles(&t);
+        let want = [
+            "▾ Work w2",
+            "   └ Wait for the fetch",
+            "▾ Work w1",
+            "   └ measure fetch",
+        ];
+        for (d, w) in drawn[1..].iter().zip(want) {
+            assert!(d.ends_with(&format!(" {w}")), "{d:?} / {w:?}");
+        }
+        // The leftmost cell is the kind, eight wide.
+        let cols = Cols::new(&t, 160);
+        assert_eq!(cols.segments(&t.lines[3])[0].1, "Subagent");
+        assert_eq!(cols.segments(&t.lines[4])[0].1, "Cmd");
+        assert_eq!(cols.segments(&t.lines[3])[1].0, STAGE_W + GAP);
+        // Its command ended: w1 is Done as Claude Code says, the command's
+        // row still under it, finished, for its manager to land.
+        let f = with(false);
+        let t = build(Some(&f), &rows, T0);
+        let w1 = t.lines.iter().position(|l| l.title == "Work w1").unwrap();
+        assert_eq!(t.lines[w1].stage, Stage::Done);
+        assert_eq!(t.lines[w1].now, "done");
+        let fetch = &t.lines[w1 + 1];
+        assert_eq!((fetch.title.as_str(), fetch.depth), ("measure fetch", 1));
+        assert!(fetch.now.starts_with(CMD_FINISHED), "{}", fetch.now);
+        assert_eq!(kind_word(fetch), "Cmd");
+    }
+
+    /// giverny#571: a task's worker that ended its turn while a `run` its
+    /// call started runs on is waiting, no land chore, until it ends; a
+    /// Next up row still says `NextUp`.
+    #[test]
+    fn a_task_worker_waits_on_a_run_it_started() {
+        let rows = family(&[("w3", "completed", 0, None)]);
+        let mut f = feed(&format!(
+            r#"{{"version":1,"session":"s","rows":[
+              {{"key":"t3","stage":"running","title":"task three","agent_id":"w3",
+                "started":{}}},
+              {{"key":"t3-run","stage":"running","title":"its fetch","started":{},
+                "run":{{"cmd":"python3 fetch.py","session":"s","agent":"w3","started":{}}},
+                "usage":{{"runs":1}}}},
+              {{"key":"t4","stage":"planned","title":"task four","eta_s":600}}]}}"#,
+            T0 - 600_000,
+            T0 - 300_000,
+            T0 - 300_000
+        ));
+        f.rows[1].cmd_running = true;
+        f.rows[1].running_cmd = Some("python3 fetch.py".into());
+        let t = build(Some(&f), &rows, T0);
+        let t3 = &t.lines[0];
+        assert_eq!(
+            (t3.title.as_str(), t3.stage),
+            ("task three", Stage::Running)
+        );
+        assert_eq!(t3.now, "waiting · python3 fetch.py (5m)");
+        assert_eq!(t.lines[1].title, "its fetch");
+        assert_eq!(t.lines[1].depth, 1);
+        let next = t.lines.iter().find(|l| l.title == "task four").unwrap();
+        assert_eq!(kind_word(next), "NextUp");
+        let land = |f: &Feed| {
+            chores(
+                Drawn::Manager,
+                Some(f),
+                &rows,
+                &Logs::new(),
+                &Shells::new(),
+                T0,
+            )
+            .into_iter()
+            .filter(|c| c.kind == manage_chores::Kind::Land)
+            .map(|c| c.key)
+            .collect::<Vec<_>>()
+        };
+        assert!(land(&f).is_empty(), "waiting: nothing to land");
+        f.rows[1].cmd_running = false;
+        f.rows[1].running_cmd = None;
+        assert_eq!(land(&f), ["t3"], "its command ended: its manager lands it");
     }
 
     #[test]

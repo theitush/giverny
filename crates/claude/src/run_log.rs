@@ -83,6 +83,8 @@ pub struct Started {
     pub transcript: Option<PathBuf>,
     /// Where it ran.
     pub cwd: Option<PathBuf>,
+    /// The subagent of the session whose call started it (giverny#571).
+    pub agent: Option<String>,
 }
 
 impl Started {
@@ -100,6 +102,9 @@ impl Started {
         }
         if let Some(c) = &self.cwd {
             o.insert("cwd".into(), json!(c.to_string_lossy()));
+        }
+        if let Some(a) = &self.agent {
+            o.insert("agent".into(), json!(a));
         }
         Value::Object(o)
     }

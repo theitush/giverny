@@ -144,7 +144,32 @@ struct Doc {
     /// Commands held back once ([`hash`]).
     #[serde(default)]
     held: Vec<String>,
+    /// Who last called `giverny manage run` of each task (giverny#571):
+    /// what `run` stamps on its row, so the pane hangs the command under
+    /// the subagent that started it.
+    #[serde(default)]
+    runs: Vec<RunBy>,
 }
+
+/// A `giverny manage run <task>` call, as the hook saw it go out
+/// (giverny#571): `run` itself cannot tell a subagent's call from its
+/// session's, as both run in the one Claude Code process with the same
+/// environment; the hook's payload says which (`agent_id`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunBy {
+    pub task: String,
+    /// The subagent that called it; `None` for the session's own call.
+    #[serde(default)]
+    pub agent: Option<String>,
+    pub at_ms: u64,
+}
+
+/// How long a [`RunBy`] is kept: a `run` queued for its lease starts long
+/// after its call, but not days after.
+const RUN_BY_KEEP_MS: u64 = 2 * 24 * 3_600_000;
+
+/// How many tasks' [`RunBy`] a session keeps.
+const RUN_BY_MAX: usize = 50;
 
 /// A `PreToolUse` Bash payload, as far as this reads it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -257,7 +282,7 @@ fn read_doc(file: &Path) -> Doc {
 }
 
 fn keep_doc(file: &Path, doc: &Doc) {
-    if doc.calls.is_empty() && doc.held.is_empty() {
+    if doc.calls.is_empty() && doc.held.is_empty() && doc.runs.is_empty() {
         let _ = std::fs::remove_file(file);
         return;
     }
@@ -412,6 +437,7 @@ pub enum Verdict {
 /// together).
 pub fn pre(dir: &Path, p: &Pre, now: u64, ask: bool) -> Verdict {
     if is_manage(&p.cmd) {
+        note_runs(dir, p, now);
         return Verdict::Run;
     }
     let given = eta_marker(&p.cmd);
@@ -464,6 +490,99 @@ pub fn pre(dir: &Path, p: &Pre, now: u64, ask: bool) -> Verdict {
         true
     });
     verdict
+}
+
+/// Note who calls each `giverny manage run <task>` in `p` ([`RunBy`],
+/// giverny#571): the caller's agent, or none for the session's own call,
+/// which then stands as the latest.
+fn note_runs(dir: &Path, p: &Pre, now: u64) {
+    let tasks = run_keys(&p.cmd);
+    if tasks.is_empty() {
+        return;
+    }
+    edit(dir, &p.session, |doc| {
+        doc.runs
+            .retain(|r| !tasks.contains(&r.task) && now.saturating_sub(r.at_ms) < RUN_BY_KEEP_MS);
+        doc.runs.extend(tasks.iter().map(|t| RunBy {
+            task: t.clone(),
+            agent: p.agent.clone(),
+            at_ms: now,
+        }));
+        let over = doc.runs.len().saturating_sub(RUN_BY_MAX);
+        doc.runs.drain(..over);
+        true
+    });
+}
+
+/// The subagent whose call started `task`'s `giverny manage run` in
+/// `session` ([`RunBy`], giverny#571): `None` when the session ran it
+/// itself, or no call of it was seen.
+pub fn run_agent(dir: &Path, session: &str, task: &str) -> Option<String> {
+    if !id_ok(session) {
+        return None;
+    }
+    read_doc(&path(dir, session))
+        .runs
+        .into_iter()
+        .find(|r| r.task == task)
+        .and_then(|r| r.agent)
+}
+
+/// The tasks a command line runs `giverny manage run` of (giverny#571):
+/// `giverny-manage run 870c -- python3 x.py`, `cd ~/p && FOO=1 nohup
+/// giverny-manage run 870c --ram 2G -- …`, `giverny manage run t -- …`.
+/// The task is the word after `run`, past any flag and its value; what
+/// follows `--` is the command, never read. Quotes around a word are
+/// dropped; anything subtler is not a run this finds.
+pub fn run_keys(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in bare(cmd).split(['&', ';', '|', '\n', '(', ')']) {
+        let words: Vec<&str> = part
+            .split_whitespace()
+            .map(|w| w.trim_matches(['"', '\'']))
+            .collect();
+        let Some(at) = words.iter().position(|w| {
+            let name = w.rsplit('/').next().unwrap_or(w);
+            name == "giverny-manage"
+        }) else {
+            // `giverny manage run …`
+            if let Some(i) = words
+                .windows(2)
+                .position(|w| w[0].rsplit('/').next() == Some("giverny") && w[1] == "manage")
+            {
+                out.extend(run_task(&words[i + 2..]));
+            }
+            continue;
+        };
+        out.extend(run_task(&words[at + 1..]));
+    }
+    out.dedup();
+    out
+}
+
+/// The task of `giverny manage`'s arguments when its verb is `run`.
+fn run_task(args: &[&str]) -> Option<String> {
+    let mut pos = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if *a == "--" {
+            break;
+        }
+        if a.starts_with("--") {
+            if manage::takes_value(a) {
+                it.next();
+            }
+            continue;
+        }
+        pos.push(*a);
+        if pos.len() == 2 {
+            break;
+        }
+    }
+    match pos.as_slice() {
+        ["run", task] if !task.is_empty() => Some(task.to_string()),
+        _ => None,
+    }
 }
 
 /// A Bash call that has run: a foreground one comes off, its time kept; a
@@ -696,6 +815,9 @@ pub fn row(c: &Call, now: u64) -> Option<FeedRow> {
     r.started_ms = Some(c.started_ms);
     r.eta_s = c.eta_s;
     r.agent_id = None;
+    // The subagent that made it: the pane hangs it under that agent's row
+    // (giverny#571).
+    r.cmd_agent = c.agent.clone();
     r.cmd = c.pid.map(|pid| crate::manage_cmd::RowCmd {
         pid,
         ticks: c.ticks,
@@ -1067,6 +1189,96 @@ mod tests {
         );
         turn_ended(&d, "s1", Some("a1"));
         assert!(!path(&d, "s1").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// giverny#571: the task of a `giverny manage run` call is read past
+    /// its setup, its flags and their values; the command after `--` never
+    /// counts.
+    #[test]
+    fn a_runs_task_is_read_off_its_call() {
+        let cases: [(&str, &[&str]); 9] = [
+            ("giverny-manage run 870c -- python3 x.py", &["870c"]),
+            (
+                "cd /p && R=/m; FARMERS_R=$R nohup giverny-manage run 870c --ram 2G -- \
+                 python3 b.py fetch > $R/l.log 2>&1 &",
+                &["870c"],
+            ),
+            ("giverny-manage --ram 2G run t1 -- make # eta 5m", &["t1"]),
+            (
+                "/home/u/.local/bin/giverny-manage run 'g#571' -- ls",
+                &["g#571"],
+            ),
+            ("giverny manage run t2 -- cargo build", &["t2"]),
+            (
+                "giverny-manage run a -- x; giverny-manage run b -- y | tail",
+                &["a", "b"],
+            ),
+            ("giverny-manage start 870c --eta 30m", &[]),
+            ("giverny-manage eta run 5m", &[]),
+            ("echo giverny-manage run -- run x", &[]),
+        ];
+        for (cmd, want) in cases {
+            assert_eq!(run_keys(cmd), want, "{cmd}");
+        }
+    }
+
+    /// giverny#571: the hook notes who calls `run` of a task — a subagent,
+    /// or the session itself — and `run` reads the latest.
+    #[test]
+    fn a_runs_caller_is_noted_for_its_row() {
+        let d = scratch("runby");
+        let mut a = call(
+            "toolu_a",
+            "giverny-manage run 870c -- python3 x.py",
+            false,
+            1,
+        );
+        a.agent = Some("a1".into());
+        assert_eq!(pre(&d, &a, T0, true), Verdict::Run);
+        assert_eq!(run_agent(&d, "s1", "870c").as_deref(), Some("a1"));
+        assert_eq!(run_agent(&d, "s1", "870"), None, "another task");
+        assert!(
+            rows(&d, &["s1"], T0 + 60_000).is_empty(),
+            "no row of its own"
+        );
+        // The session's own call of it later: its own.
+        let own = call("toolu_b", "giverny-manage run 870c -- ls", false, 1);
+        pre(&d, &own, T0 + 1_000, true);
+        assert_eq!(run_agent(&d, "s1", "870c"), None);
+        // A subagent's again; another task's note stays.
+        let mut b = call("toolu_c", "giverny-manage run 870b -- ls", false, 1);
+        b.agent = Some("a2".into());
+        pre(&d, &b, T0 + 2_000, true);
+        pre(&d, &a, T0 + 3_000, true);
+        assert_eq!(run_agent(&d, "s1", "870b").as_deref(), Some("a2"));
+        assert_eq!(run_agent(&d, "s1", "870c").as_deref(), Some("a1"));
+        // Two days on, a stale note goes at the next one.
+        pre(&d, &b, T0 + RUN_BY_KEEP_MS + 5_000, true);
+        assert_eq!(run_agent(&d, "s1", "870c"), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// giverny#571: a subagent's call row names it, for the pane to hang the
+    /// row under it.
+    #[test]
+    fn a_subagents_call_row_names_it() {
+        let d = scratch("callagent");
+        let mut w = call("toolu_w", "python long.py", true, DEFAULT_TIMEOUT_MS);
+        w.agent = Some("a1".into());
+        pre(&d, &w, T0, false);
+        pre(
+            &d,
+            &call("toolu_s", "make", true, DEFAULT_TIMEOUT_MS),
+            T0,
+            false,
+        );
+        let mut by: Vec<_> = rows(&d, &["s1"], T0 + 1_000)
+            .into_iter()
+            .map(|r| r.cmd_agent)
+            .collect();
+        by.sort();
+        assert_eq!(by, [None, Some("a1".to_string())]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
