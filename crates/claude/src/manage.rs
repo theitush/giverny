@@ -368,6 +368,38 @@ pub fn parse_dur(s: &str) -> Option<u64> {
     (num.is_empty() && total.is_finite()).then(|| total.round() as u64)
 }
 
+/// Whether `flag` of `giverny manage` takes the word after it as its
+/// value, as [`parse_args`] reads them: what a command line is read past to
+/// find its verb and task ([`crate::calls::run_keys`], giverny#571).
+pub fn takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--eta"
+            | "--gut"
+            | "--title"
+            | "--note"
+            | "--brief"
+            | "--agent"
+            | "--cmd"
+            | "--log"
+            | "--outcome"
+            | "--review"
+            | "--session"
+            | "--why"
+            | "--repo"
+            | "--after"
+            | "--cpu"
+            | "--min-cpu"
+            | "--gpu"
+            | "--ram"
+            | "--vram"
+            | "--min-ram"
+            | "--slot"
+            | "--priority"
+            | "--task"
+    )
+}
+
 /// Parse `giverny manage …`'s arguments (after
 /// `manage`).
 pub fn parse_args(args: &[String]) -> Result<(Cmd, Flags), String> {
@@ -4097,5 +4129,42 @@ mod tests {
         run_line(&dir, "a", "drop t1", T0 + MIN).unwrap();
         assert!(!log.exists(), "dropped with its row");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// giverny#571: what the hook reads a `run` call by agrees with what
+    /// `parse_args` takes: a flag that wants a value says so.
+    #[test]
+    fn the_flags_that_take_a_value_are_known() {
+        let flags = [
+            "--eta",
+            "--gut",
+            "--title",
+            "--note",
+            "--brief",
+            "--agent",
+            "--cmd",
+            "--log",
+            "--heavy-ok",
+            "--outcome",
+            "--review",
+            "--session",
+            "--why",
+            "--repo",
+            "--after",
+            "--cpu",
+            "--min-cpu",
+            "--gpu",
+            "--ram",
+            "--vram",
+            "--min-ram",
+            "--slot",
+            "--priority",
+            "--task",
+            "--wait",
+        ];
+        for f in flags {
+            let args: Vec<String> = ["show".to_string(), f.to_string()].into();
+            let wants = matches!(parse_args(&args), Err(e) if e.contains("needs a value"));
+            assert_eq!(takes_value(f), wants, "{f}");
+        }
     }
 }

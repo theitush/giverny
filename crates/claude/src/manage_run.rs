@@ -883,6 +883,9 @@ fn start_log(dir: &Path, session: &str, task: &str, cmd: &[String]) -> Option<st
         by: crate::names::shown(dir, session, transcript.as_deref()),
         transcript,
         cwd: std::env::current_dir().ok(),
+        // The subagent that called it, as the hook saw the call go out
+        // (giverny#571): its row hangs under that agent's on the pane.
+        agent: crate::calls::run_agent(dir, session, task),
     };
     let on_row = manage::edit_row(dir, session, task, |row| {
         row.insert("log".into(), json!(path.to_string_lossy()));
