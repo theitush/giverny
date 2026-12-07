@@ -26,7 +26,8 @@
 //! time. What tells them apart is the subagent's own transcript
 //! (`agent_transcript_path`): the tool result that started a background
 //! command names its task id (`Command running in background with ID: …`),
-//! and its line's timestamp is when it started. Only the subagent's own
+//! and its line's timestamp is when it started, less `timedOutAfterMs` for
+//! one its timeout moved there (giverny#569). Only the subagent's own
 //! subagents are not asked about: they are the delegated work giverny#363
 //! counts, and they finish on their own. A command Claude Code ends itself
 //! at the subagent's final response (its result says so) is no leftover.
@@ -87,7 +88,8 @@ pub struct Stop {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Leftover {
     pub task: Task,
-    /// When its tool result came back, from the transcript.
+    /// When it started, from the transcript: its tool result's time, less
+    /// the timeout that moved it to the background when one did.
     pub started_ms: Option<u64>,
 }
 
@@ -166,15 +168,10 @@ pub fn owned(transcript: &Path, commands: &[Task]) -> Vec<Leftover> {
                 ended[i] = true;
                 continue;
             }
+            // Less its timeout, for one its timeout moved (giverny#569).
             let started_ms = serde_json::from_str::<Value>(&line)
                 .ok()
-                .and_then(|v| {
-                    v.get("timestamp")?
-                        .as_str()?
-                        .parse::<jiff::Timestamp>()
-                        .ok()
-                })
-                .map(|t| t.as_millisecond().max(0) as u64);
+                .and_then(|v| crate::strays::started_at(&v, &line));
             found[i] = Some(Leftover {
                 task: task.clone(),
                 started_ms,
@@ -357,4 +354,41 @@ pub fn deliver(feed_dir: &Path, session: &str) -> Option<String> {
     let _ = std::fs::remove_file(&tell_file);
     let lines: Vec<String> = tell.into_iter().map(|t| t.line).collect();
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_subagents_command_its_timeout_moved_is_aged_from_its_start() {
+        let d = std::env::temp_dir().join(format!("giverny-leftovers-age-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let moved = json!({
+            "timestamp": "2026-12-07T20:00:00Z",
+            "message": {"content": [{"type": "tool_result", "content":
+                "Command did not complete within its 120s timeout and was moved to the background (ID: b1)."}]},
+            "toolUseResult": {"backgroundTaskId": "b1", "timedOutAfterMs": 120_000},
+        });
+        let started = json!({
+            "timestamp": "2026-12-07T20:00:00Z",
+            "message": {"content": [{"type": "tool_result", "content":
+                "Command running in background with ID: b2"}]},
+        });
+        let transcript = d.join("agent.jsonl");
+        std::fs::write(&transcript, format!("{moved}\n{started}\n")).unwrap();
+        let task = |id: &str| Task {
+            id: id.into(),
+            what: "cat".into(),
+        };
+        let left = owned(&transcript, &[task("b1"), task("b2")]);
+        let at: u64 = "2026-12-07T20:00:00Z"
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_millisecond() as u64;
+        assert_eq!(left[0].started_ms, Some(at - 120_000));
+        assert_eq!(left[1].started_ms, Some(at));
+        assert!(question(&left[..1], at + 60_000).contains("(started 3m ago)"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

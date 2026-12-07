@@ -63,11 +63,11 @@
 //!   or prompt ([`crate::leftovers::deliver`]). Every subagent in a Giverny
 //!   tab, managed or not (giverny#370).
 //! - **What a session leaves running itself.** A shell of its own still
-//!   running at its turn's end, moved to the background by its timeout or
-//!   quiet for ten minutes, holds the stop once with a question
-//!   ([`crate::strays::stop`]); one that goes quiet later is told once on
-//!   its next tool call or prompt ([`crate::strays::between`],
-//!   giverny#450).
+//!   running quiet for ten minutes, started in the background or moved
+//!   there by its timeout, is asked about once on its next tool call or
+//!   prompt ([`crate::strays::between`], giverny#450); its turn's end only
+//!   takes it in and never holds the stop ([`crate::strays::stop`],
+//!   giverny#569).
 //! - **What left the cap afterwards.** A process of the session's that the
 //!   app's sampler found outside its tab's slice is told once, on its next
 //!   tool call or prompt ([`crate::escapes::deliver`], giverny#271). And
@@ -795,8 +795,9 @@ fn calls_post(input: &str, payload: &Value, feeds: &Path, now: u64) {
 pub fn main() -> i32 {
     let mut input = String::new();
     let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
-    // The session's turn's end: held once per background command of its
-    // own that its timeout moved there or that went quiet (giverny#450).
+    // The session's turn's end: its background commands taken in, never
+    // held; one gone quiet is asked about at its next hook call
+    // (giverny#450, giverny#569).
     if let Some(stop) = crate::strays::stop_payload(&input) {
         let feeds = crate::feed::feed_dir();
         // A named session's `/resume` row follows its text (giverny#496).
@@ -808,11 +809,7 @@ pub fn main() -> i32 {
         // Its foreground calls ended with its turn (giverny#562).
         crate::calls::turn_ended(&feeds, &stop.session, None);
         let probe = crate::strays::System;
-        if let Some(out) =
-            crate::strays::stop(&stop, &feeds, manage::now_ms(), &probe, in_giverny_tab)
-        {
-            println!("{out}");
-        }
+        crate::strays::stop(&stop, &feeds, manage::now_ms(), &probe, in_giverny_tab);
         return 0;
     }
     // A subagent's finish: held once when a background command of its own

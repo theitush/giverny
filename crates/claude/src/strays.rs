@@ -1,5 +1,5 @@
-//! A session's own background commands left running (giverny#450): asked
-//! about once each, at its turn's end or on its next hook call.
+//! A session's own background commands left running (giverny#450): told
+//! of once each, on its next hook call once quiet.
 //!
 //! A dispatcher's Bash command (a `head` with an empty file name, waiting on
 //! stdin) hit its 120 s timeout. Claude Code moved it to the background
@@ -8,21 +8,26 @@
 //! working dots with nothing working. [`crate::leftovers`] covers a
 //! subagent's commands (giverny#370); this covers the session's own.
 //!
-//! - **At the turn's end.** The plugin's `Stop` hook ([`stop`]) holds the
-//!   stop once per command, with a question rather than an order — what it
-//!   is, how long it has run, "stop it with TaskStop if it is not needed, or
-//!   say why it runs on" — for a shell of the session's own still running
-//!   that either was moved to the background by its timeout (never meant to
-//!   run on), or has been quiet for [`QUIET_MS`]: its output file has not
-//!   grown and its processes have used no CPU. Giverny never stops one
-//!   itself: a long quiet download or server may be on purpose.
-//! - **Between turns.** The session's next hook call — a tool call's
-//!   `PostToolUse` or its next prompt ([`between`]) — says the same, once
-//!   per command, for any that went quiet since.
-//! - **Never** for a command started in the background that is still making
-//!   progress, nor for a subagent's ([`crate::leftovers`] asks those), nor
-//!   twice for one command. A `Stop` that is already a held stop's second
-//!   (`stop_hook_active`) is let through, so the hook never loops.
+//! - **Quiet only.** A shell of the session's own still running is asked
+//!   about once it has been quiet for [`QUIET_MS`]: its output file has not
+//!   grown and its processes have used no CPU. That goes as much for one its
+//!   timeout moved to the background as for one started there: a busy one
+//!   is not stuck, and Claude Code tells the session when it ends
+//!   (giverny#569). The question names what it is, how long it has run, why
+//!   it is asked — "stop it with TaskStop if it is not needed, or say why it
+//!   runs on". Giverny never stops one itself: a long quiet download or
+//!   server may be on purpose.
+//! - **Never holds the stop** (giverny#569). The plugin's `Stop` hook
+//!   ([`stop`]) only takes the session's shells in, looks at them, and marks
+//!   those already quiet. A held stop made the session answer in a message
+//!   of its own, after the turn's real last one, which focus mode then hid:
+//!   to the person, his question looked ignored. Giverny suggests and the
+//!   session decides, so the question goes into its context instead, at its
+//!   next hook call — a tool call's `PostToolUse` or its next prompt
+//!   ([`between`]) — with any that went quiet since. With no hold, the hook
+//!   cannot loop.
+//! - **Never** for a command still making progress, nor for a subagent's
+//!   ([`crate::leftovers`] asks those), nor twice for one command.
 //!
 //! **What is the session's own.** Measured on Claude Code 2.1.302: a main
 //! session's `Stop` payload carries `background_tasks`
@@ -33,7 +38,9 @@
 //! `Command running in background with ID: <id>`, or, for one its timeout
 //! moved, `Command did not complete within its 3s timeout and was moved to
 //! the background (ID: <id>)` with `timedOutAfterMs`. That line's timestamp
-//! is its start, and it names the file its output goes to. A subagent's
+//! is its start, less `timedOutAfterMs` for one its timeout moved (whose
+//! result is written as it is moved: giverny#569 said "under a minute in"
+//! of an 11-minute build), and it names the file its output goes to. A subagent's
 //! commands start in the subagent's own transcript, so they are not found
 //! here.
 //!
@@ -82,8 +89,6 @@ pub struct Task {
 pub struct Stop {
     pub session: String,
     pub transcript: Option<PathBuf>,
-    /// A held stop's second: let through.
-    pub active: bool,
     pub shells: Vec<Task>,
 }
 
@@ -118,7 +123,6 @@ pub fn stop_payload(input: &str) -> Option<Stop> {
     Some(Stop {
         session,
         transcript: text(&v, "transcript_path").map(PathBuf::from),
-        active: v.get("stop_hook_active").and_then(Value::as_bool) == Some(true),
         shells,
     })
 }
@@ -192,16 +196,52 @@ fn started(line: &Value, id: &str) -> Option<Start> {
     });
     let output = between_words(&text, "Output is being written to: ", ".output")
         .map(|p| format!("{p}.output"));
-    let started_ms = line
-        .get("timestamp")
-        .and_then(Value::as_str)
-        .and_then(|t| t.parse::<jiff::Timestamp>().ok())
-        .map(|t| t.as_millisecond().max(0) as u64);
+    let started_ms = started_at(line, &text);
     Some(Start {
         started_ms,
         output,
         timeout,
     })
+}
+
+/// When the background command a tool-result `line` (whose text is `text`)
+/// started actually began: the line's timestamp, less the timeout that moved
+/// it there when one did. The result of a command its timeout moved is
+/// written as it is moved, a whole timeout after its start (giverny#569).
+pub(crate) fn started_at(line: &Value, text: &str) -> Option<u64> {
+    let at = line
+        .get("timestamp")?
+        .as_str()?
+        .parse::<jiff::Timestamp>()
+        .ok()?
+        .as_millisecond()
+        .max(0) as u64;
+    let waited = line
+        .pointer("/toolUseResult/timedOutAfterMs")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            timeout_ms(between_words(
+                text,
+                "did not complete within its ",
+                " timeout",
+            )?)
+        })
+        .unwrap_or(0);
+    Some(at.saturating_sub(waited))
+}
+
+/// A timeout as a result says it (`600s`, `2m`, `1h`), in ms.
+fn timeout_ms(said: &str) -> Option<u64> {
+    let (n, unit) = said.split_at(said.find(|c: char| !c.is_ascii_digit())?);
+    let n: u64 = n.parse().ok()?;
+    let per = match unit {
+        "ms" => 1,
+        "s" => 1000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        _ => return None,
+    };
+    Some(n * per)
 }
 
 /// A tool-result line's text: its `content`, a string or text blocks.
@@ -360,6 +400,9 @@ struct Cmd {
     changed_ms: u64,
     #[serde(default)]
     asked: bool,
+    /// Found quiet at the turn's end: told at the session's next hook call.
+    #[serde(default)]
+    pending: bool,
 }
 
 /// A session's commands watched.
@@ -394,9 +437,11 @@ impl Cmd {
         self.changed_ms > 0 && now.saturating_sub(self.changed_ms) >= QUIET_MS
     }
 
-    /// Whether it is to be asked about now.
+    /// Whether it is to be asked about now: quiet, whether it was started
+    /// in the background or moved there by its timeout. A busy one is not
+    /// stuck, and Claude Code tells the session when it ends (giverny#569).
     fn due(&self, now: u64) -> bool {
-        !self.asked && (self.timeout.is_some() || self.quiet(now))
+        !self.asked && self.quiet(now)
     }
 
     /// Its line: what, which task, how long, and why it is asked about.
@@ -408,12 +453,13 @@ impl Cmd {
                 d => format!(", {} in", span(d)),
             })
             .unwrap_or_default();
+        let quiet = format!(
+            "no output and no CPU for {}",
+            span(now.saturating_sub(self.changed_ms))
+        );
         let why = match &self.timeout {
-            Some(t) => format!("moved there by its {t} timeout"),
-            None => format!(
-                "no output and no CPU for {}",
-                span(now.saturating_sub(self.changed_ms))
-            ),
+            Some(t) => format!("moved there by its {t} timeout, {quiet}"),
+            None => quiet,
         };
         format!("`{}` (task {}{ran}; {why})", quote(&self.what), self.id)
     }
@@ -493,7 +539,9 @@ fn look_all(w: &mut Watch, probe: &dyn Probe, now: u64) {
     w.checked_ms = now;
 }
 
-/// The `Stop` hook's run: the reply holding the stop, or nothing. `in_tab`
+/// The `Stop` hook's run: never holds the stop (giverny#569). It takes in
+/// the session's shells in flight, looks at them, and marks each found
+/// quiet for [`between`] to tell at the session's next hook call. `in_tab`
 /// is asked only when a shell is in flight.
 pub fn stop(
     stop: &Stop,
@@ -501,7 +549,7 @@ pub fn stop(
     now: u64,
     probe: &dyn Probe,
     in_tab: impl FnOnce() -> bool,
-) -> Option<String> {
+) -> Option<()> {
     if !safe(&stop.session) {
         return None;
     }
@@ -550,26 +598,16 @@ pub fn stop(
         }
     }
     look_all(&mut w, probe, now);
-    let mut lines = Vec::new();
-    if !stop.active {
-        for c in w.cmds.iter_mut().filter(|c| c.due(now)) {
-            lines.push(c.line(now));
-            c.asked = true;
-        }
+    for c in w.cmds.iter_mut() {
+        c.pending = c.due(now);
     }
     // Others alone are kept only while a command of its own is watched.
-    save(&file, &w)?;
-    (!lines.is_empty()).then(|| block(&question(&lines)))
-}
-
-/// The `Stop` reply holding the stop with `reason`.
-fn block(reason: &str) -> String {
-    json!({"decision": "block", "reason": reason}).to_string()
+    save(&file, &w)
 }
 
 /// A session's own hook call between turns (its `PostToolUse`, its
-/// prompt): the line about each command that went quiet since its last
-/// `Stop`, once. A `stat` when nothing is watched; a look at most once
+/// prompt): the line about each command found quiet at its last `Stop` or
+/// since, once. A `stat` when nothing is watched; a look at most once
 /// every [`CHECK_EVERY_MS`].
 pub fn between(feed_dir: &Path, session: &str, now: u64, probe: &dyn Probe) -> Option<String> {
     if !safe(session) {
@@ -579,15 +617,135 @@ pub fn between(feed_dir: &Path, session: &str, now: u64, probe: &dyn Probe) -> O
     std::fs::metadata(&file).ok()?;
     let _lock = Lock::take(&file).ok()?;
     let mut w = read(&file);
-    if now.saturating_sub(w.checked_ms) < CHECK_EVERY_MS || !w.cmds.iter().any(|c| !c.asked) {
+    let look = now.saturating_sub(w.checked_ms) >= CHECK_EVERY_MS;
+    let pending = w.cmds.iter().any(|c| c.pending && !c.asked);
+    if !w.cmds.iter().any(|c| !c.asked) || (!look && !pending) {
         return None;
     }
-    look_all(&mut w, probe, now);
+    if look {
+        look_all(&mut w, probe, now);
+    }
     let mut lines = Vec::new();
-    for c in w.cmds.iter_mut().filter(|c| c.due(now)) {
+    // Found quiet at the `Stop`: told, unless a look since found it busy.
+    for c in w
+        .cmds
+        .iter_mut()
+        .filter(|c| c.due(now) || (!look && c.pending && !c.asked))
+    {
         lines.push(c.line(now));
         c.asked = true;
     }
     save(&file, &w)?;
     (!lines.is_empty()).then(|| question(&lines))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// A test's look: the same output size, and CPU that grows while busy.
+    struct Fake {
+        busy: Cell<bool>,
+        cpu: Cell<u64>,
+    }
+
+    impl Probe for Fake {
+        fn look(&self, outputs: &[Option<&str>]) -> Vec<Look> {
+            if self.busy.get() {
+                self.cpu.set(self.cpu.get() + 100);
+            }
+            let look = Look {
+                size: Some(10),
+                cpu: Some(self.cpu.get()),
+                running: Some(true),
+            };
+            vec![look; outputs.len()]
+        }
+    }
+
+    const MOVED: &str = "2026-12-07T19:54:03.274Z";
+
+    /// A feed dir and a transcript with one command its 600 s timeout moved
+    /// to the background at [`MOVED`]; the moment it was moved, in ms.
+    fn setup(name: &str) -> (PathBuf, Stop, u64) {
+        let d = std::env::temp_dir().join(format!("giverny-strays-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let line = json!({
+            "type": "user",
+            "timestamp": MOVED,
+            "message": {"content": [{"type": "tool_result", "content":
+                "Command did not complete within its 600s timeout and was moved to the background \
+                 (ID: bo1). Output is being written to: /tmp/x/bo1.output. You will be notified."}]},
+            "toolUseResult": {"backgroundTaskId": "bo1", "timedOutAfterMs": 600_000},
+        });
+        let transcript = d.join("t.jsonl");
+        std::fs::write(&transcript, format!("{line}\n")).unwrap();
+        let stop = Stop {
+            session: "s1".into(),
+            transcript: Some(transcript),
+            shells: vec![Task {
+                id: "bo1".into(),
+                what: "build-win --install".into(),
+            }],
+        };
+        let moved = MOVED.parse::<jiff::Timestamp>().unwrap().as_millisecond() as u64;
+        (d, stop, moved)
+    }
+
+    #[test]
+    fn a_busy_timeout_moved_command_is_never_asked_about() {
+        let (d, stop, moved) = setup("busy");
+        let probe = Fake {
+            busy: Cell::new(true),
+            cpu: Cell::new(0),
+        };
+        let t0 = moved + 60_000;
+        assert_eq!(super::stop(&stop, &d, t0, &probe, || true), Some(()));
+        for m in 1..=30 {
+            let now = t0 + m * CHECK_EVERY_MS;
+            assert_eq!(between(&d, "s1", now, &probe), None, "{m}m on");
+            super::stop(&stop, &d, now, &probe, || true);
+        }
+        let w = read(&watch_path(&d, "s1"));
+        assert_eq!(w.cmds[0].started_ms, Some(moved - 600_000));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_quiet_one_is_asked_once_at_the_next_hook_call_with_its_true_age() {
+        let (d, stop, moved) = setup("quiet");
+        let probe = Fake {
+            busy: Cell::new(false),
+            cpu: Cell::new(5),
+        };
+        super::stop(&stop, &d, moved + 60_000, &probe, || true);
+        // Quiet for ten minutes at the turn's end: marked, not held.
+        let end = moved + 60_000 + QUIET_MS;
+        assert_eq!(super::stop(&stop, &d, end, &probe, || true), Some(()));
+        // Told at the very next hook call, though within a check's wait.
+        let told = between(&d, "s1", end + 1_000, &probe).expect("asked");
+        assert!(told.contains("task bo1, 21m in"), "{told}");
+        assert!(
+            told.contains("moved there by its 600s timeout, no output"),
+            "{told}"
+        );
+        assert!(told.contains("TaskStop"), "{told}");
+        // Once.
+        assert_eq!(between(&d, "s1", end + 5 * CHECK_EVERY_MS, &probe), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_start_falls_back_to_the_timeout_the_text_names() {
+        let line = json!({"timestamp": MOVED});
+        let text = "Command did not complete within its 2m timeout and was moved";
+        let moved = MOVED.parse::<jiff::Timestamp>().unwrap().as_millisecond() as u64;
+        assert_eq!(started_at(&line, text), Some(moved - 120_000));
+        assert_eq!(
+            started_at(&line, "Command running in background"),
+            Some(moved)
+        );
+    }
 }
