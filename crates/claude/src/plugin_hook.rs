@@ -806,7 +806,7 @@ pub fn main() -> i32 {
             crate::names::keep_title(&feeds, &payload);
         }
         // Its foreground calls ended with its turn (giverny#562).
-        crate::calls::turn_ended(&feeds, &stop.session, None);
+        crate::calls::turn_ended(&feeds, &stop.session, None, manage::now_ms());
         let probe = crate::strays::System;
         if let Some(out) =
             crate::strays::stop(&stop, &feeds, manage::now_ms(), &probe, in_giverny_tab)
@@ -824,7 +824,7 @@ pub fn main() -> i32 {
         // now, so the manager hears of it with its task (giverny#476).
         backfill(&stop, &feeds, now);
         // Its foreground calls ended with its turn (giverny#562).
-        crate::calls::turn_ended(&feeds, &stop.session, Some(&stop.agent_id));
+        crate::calls::turn_ended(&feeds, &stop.session, Some(&stop.agent_id), now);
         if let Some(out) = crate::leftovers::subagent_stop(&stop, &feeds, now, in_giverny_tab) {
             println!("{out}");
             return 0;

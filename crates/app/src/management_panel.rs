@@ -941,11 +941,27 @@ pub fn with_cmds(mut feed: Feed, sessions: &[&str], now_ms: u64) -> Feed {
             });
         }
         // A Bash call's row (giverny#562): its shell, else its record.
+        // One whose shell is gone is Done at once, at its output's last
+        // write, before the hook next sweeps it (giverny#566).
         if row.call {
+            if row.stage() == Stage::Done {
+                continue;
+            }
             row.cmd_running = match &row.cmd {
                 Some(_) => cmd_alive,
                 None => row.call_until_ms.is_some_and(|u| now_ms < u),
             };
+            if let Some(c) = row.cmd.as_ref().filter(|_| !row.cmd_running) {
+                let seen = *gone.entry((row.key.clone(), c.pid)).or_insert(now_ms);
+                let wrote = row
+                    .log
+                    .as_deref()
+                    .and_then(giverny_claude::manage_cmd::modified_ms);
+                row.stage = Some(Stage::Done);
+                row.ended_ms = Some(wrote.unwrap_or(seen).min(seen));
+                row.landing = Some(giverny_claude::calls::How::Ended.word().to_string());
+                row.running_cmd = None;
+            }
             continue;
         }
         if row.cmd_running {
@@ -969,9 +985,12 @@ pub fn with_cmds(mut feed: Feed, sessions: &[&str], now_ms: u64) -> Feed {
                 .filter(|&end| end >= since),
         };
     }
-    // A call's row goes with its command: it never stands Finished, to be
-    // landed (giverny#562).
-    feed.rows.retain(|r| !r.call || r.cmd_running);
+    // A call's row is Running while its command runs, then Done
+    // (giverny#566); it never stands Finished, to be landed (giverny#562).
+    // A foreground call past its record's time goes: the hook keeps it
+    // Done when it hears.
+    feed.rows
+        .retain(|r| !r.call || r.cmd_running || r.stage() == Stage::Done);
     feed
 }
 
@@ -4341,7 +4360,8 @@ mod tests {
 
     /// Every run on the panel (giverny#562): a session's Bash call is a
     /// Running row while it runs, with its estimate, for a session that is
-    /// no manager and has no feed of its own, and goes with its command.
+    /// no manager and has no feed of its own, and Done when its command
+    /// ends (giverny#566).
     #[test]
     fn a_sessions_call_is_a_row_while_it_runs() {
         use giverny_claude::calls::{Call, row};
@@ -4361,6 +4381,8 @@ mod tests {
             ticks: None,
             log: None,
             looked_ms: None,
+            ended_ms: None,
+            how: None,
         };
         let feed_of = |c: &Call| Feed {
             session: Some("s".into()),
@@ -4389,9 +4411,22 @@ mod tests {
         assert_eq!(t.lines[0].title, "Build the day files");
         // NOW is the command, without its estimate (giverny#564).
         assert_eq!(t.lines[0].now, "python sim.py");
-        // Its shell gone: the row goes, never Finished to land.
+        // Its shell gone: Done at once, never Finished to land.
         let ended = with_cmds(feed_of(&call(Some(4_194_400), true)), &[], T0);
-        assert!(ended.rows.is_empty());
+        let t = table(&ended);
+        assert_eq!(t.lines.len(), 1);
+        assert_eq!(t.lines[0].stage, Stage::Done);
+        assert_eq!(t.lines[0].id, "$ python·AbCd");
+        assert_eq!(t.lines[0].now, "ended");
+        // As the hook keeps it: Done, saying how it ended.
+        let mut kept = call(None, false);
+        kept.ended_ms = Some(T0);
+        kept.how = Some(giverny_claude::calls::How::Unheard);
+        let t = table(&with_cmds(feed_of(&kept), &[], T0 + 60_000));
+        assert_eq!(t.lines.len(), 1);
+        assert_eq!(t.lines[0].stage, Stage::Done);
+        assert_eq!(t.lines[0].now, "failed or stopped");
+        assert_eq!(t.lines[0].elapsed, "1:00", "its start to its end");
         // A foreground call runs while its record says so.
         let fg = with_cmds(feed_of(&call(None, false)), &[], T0);
         assert_eq!(table(&fg).lines.len(), 1);

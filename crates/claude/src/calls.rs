@@ -21,10 +21,17 @@
 //! the tab's session — titled with the call's description, its clock from
 //! its start, its estimate as the row's ETA — once it has run
 //! [`SHOW_AFTER_MS`], or at once when it runs in the background or carries
-//! an estimate of that length. A grep never shows. The row goes when the
-//! command does: a foreground call at its `PostToolUse`, a background one
-//! when its process is gone. Nothing is written into a manager's feed, so
-//! no row of these is ever a chore to land.
+//! an estimate of that length. A grep never shows. The row turns Done when
+//! the command ends: a foreground call at its `PostToolUse`, a background
+//! one when its process is gone. Nothing is written into a manager's feed,
+//! so no row of these is ever a chore to land.
+//!
+//! **Done stays** (giverny#566, Ita: "after a process runs it doesnt stay
+//! as done.. i want it to stay"). A call that was shown while it ran is
+//! kept as a Done row when it ends ([`Doc::done`]): its time against its
+//! estimate, and how it ended as far as that is known ([`How`]). The newest
+//! [`DONE_MAX`] of a session are kept, for [`BG_KEEP_MS`]; the pane shows
+//! them as `management_panel.done_rows` says, like every Done row.
 //!
 //! **An estimate for every run** (Ita's option 1, "ask first"). A call that
 //! is sure to run on — in the background, or with a timeout raised past
@@ -78,6 +85,9 @@ const SEQUENTIAL_MS: u64 = 5_000;
 
 /// A background call no process could be found for is kept this long.
 const BG_KEEP_MS: u64 = 2 * 24 * 3_600_000;
+
+/// How many ended calls a session keeps as Done rows (giverny#566).
+pub const DONE_MAX: usize = 100;
 
 /// How often a background call with no shell found is looked for again.
 const LOOK_EVERY_MS: u64 = 30_000;
@@ -135,6 +145,36 @@ pub struct Call {
     /// was not found: searched again only after [`LOOK_EVERY_MS`].
     #[serde(default)]
     pub looked_ms: Option<u64>,
+    /// When it ended, on a Done call ([`Doc::done`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_ms: Option<u64>,
+    /// How it ended, on a Done call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub how: Option<How>,
+}
+
+/// How a call ended, as far as Giverny can tell (giverny#566).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum How {
+    /// A foreground call's `PostToolUse` came: it ran to its end.
+    Done,
+    /// A foreground call ended with no `PostToolUse`: it failed, or was
+    /// interrupted (its caller's next call, its turn's end, its timeout).
+    Unheard,
+    /// A background call's shell is gone; its exit is not known.
+    Ended,
+}
+
+impl How {
+    /// What a Done row's NOW says.
+    pub fn word(self) -> &'static str {
+        match self {
+            How::Done => "done",
+            How::Unheard => "failed or stopped",
+            How::Ended => "ended",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -144,6 +184,54 @@ struct Doc {
     /// Commands held back once ([`hash`]).
     #[serde(default)]
     held: Vec<String>,
+    /// Calls that ended, oldest first: Done rows (giverny#566).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    done: Vec<Call>,
+}
+
+/// Whether a call ran long enough, or was meant to, to be shown: what
+/// [`row`] draws while it runs, and what is kept as Done when it ends.
+fn shown(c: &Call, at: u64) -> bool {
+    let long = c.eta_s.is_some_and(|s| s * 1000 >= SHOW_AFTER_MS);
+    c.background || long || at.saturating_sub(c.started_ms) >= SHOW_AFTER_MS
+}
+
+impl Doc {
+    /// Keep `c`, ended at `ended` as `how`, as a Done row when it was
+    /// shown; the newest [`DONE_MAX`] stay, none past [`BG_KEEP_MS`].
+    fn finish(&mut self, mut c: Call, ended: u64, how: How, now: u64) {
+        if shown(&c, ended) {
+            c.ended_ms = Some(ended.max(c.started_ms));
+            c.how = Some(how);
+            c.pid = None;
+            c.ticks = None;
+            self.done.retain(|d| d.id != c.id);
+            self.done.push(c);
+        }
+        self.done
+            .retain(|d| now.saturating_sub(d.ended_ms.unwrap_or(d.started_ms)) < BG_KEEP_MS);
+        if self.done.len() > DONE_MAX {
+            let extra = self.done.len() - DONE_MAX;
+            self.done.drain(..extra);
+        }
+    }
+
+    /// Take off the calls `gone` says, each finished as it says.
+    fn end_where(&mut self, now: u64, gone: impl Fn(&Call) -> Option<(u64, How)>) -> bool {
+        let mut ended = Vec::new();
+        self.calls.retain(|c| match gone(c) {
+            Some((at, how)) => {
+                ended.push((c.clone(), at, how));
+                false
+            }
+            None => true,
+        });
+        let changed = !ended.is_empty();
+        for (c, at, how) in ended {
+            self.finish(c, at, how, now);
+        }
+        changed
+    }
 }
 
 /// A `PreToolUse` Bash payload, as far as this reads it.
@@ -257,7 +345,7 @@ fn read_doc(file: &Path) -> Doc {
 }
 
 fn keep_doc(file: &Path, doc: &Doc) {
-    if doc.calls.is_empty() && doc.held.is_empty() {
+    if doc.calls.is_empty() && doc.held.is_empty() && doc.done.is_empty() {
         let _ = std::fs::remove_file(file);
         return;
     }
@@ -423,8 +511,12 @@ pub fn pre(dir: &Path, p: &Pre, now: u64, ask: bool) -> Verdict {
     };
     let mut verdict = Verdict::Run;
     edit(dir, &p.session, |doc| {
-        doc.calls.retain(|c| {
-            c.background || c.agent != p.agent || now.saturating_sub(c.started_ms) < SEQUENTIAL_MS
+        doc.end_where(now, |c| {
+            (!c.background
+                && c.agent == p.agent
+                && c.id != p.id
+                && now.saturating_sub(c.started_ms) >= SEQUENTIAL_MS)
+                .then_some((now, How::Unheard))
         });
         if let Some(why) = &hold
             && !doc.held.contains(&held)
@@ -460,6 +552,8 @@ pub fn pre(dir: &Path, p: &Pre, now: u64, ask: bool) -> Verdict {
             ticks: None,
             log: None,
             looked_ms: None,
+            ended_ms: None,
+            how: None,
         });
         true
     });
@@ -481,7 +575,9 @@ pub fn post(dir: &Path, p: &Post, now: u64, look: &dyn crate::bg_shells::Probe) 
         };
         match &p.bg_id {
             None => {
-                ended = Some(doc.calls.remove(i));
+                let c = doc.calls.remove(i);
+                doc.finish(c.clone(), now, How::Done, now);
+                ended = Some(c);
             }
             Some(bg) => {
                 let c = &mut doc.calls[i];
@@ -528,15 +624,14 @@ pub fn post(dir: &Path, p: &Post, now: u64, look: &dyn crate::bg_shells::Probe) 
 
 /// The caller's turn ended (`Stop` for the session's own, `SubagentStop`
 /// for a subagent's): its foreground calls have too.
-pub fn turn_ended(dir: &Path, session: &str, agent: Option<&str>) {
+pub fn turn_ended(dir: &Path, session: &str, agent: Option<&str>, now: u64) {
     if !path(dir, session).exists() {
         return;
     }
     edit(dir, session, |doc| {
-        let before = doc.calls.len();
-        doc.calls
-            .retain(|c| c.background || c.agent.as_deref() != agent);
-        doc.calls.len() != before
+        doc.end_where(now, |c| {
+            (!c.background && c.agent.as_deref() == agent).then_some((now, How::Unheard))
+        })
     });
 }
 
@@ -549,7 +644,9 @@ pub fn sweep(dir: &Path, session: &str, now: u64, look: &dyn crate::bg_shells::P
         return;
     }
     let doc = read_doc(&file);
-    let mut gone: Vec<(String, Option<u64>)> = Vec::new();
+    // Each call that ended, and how: `None` for one that is only dropped,
+    // its end not known (a background call never found).
+    let mut gone: Vec<(String, Option<(u64, How)>)> = Vec::new();
     let unknown: Vec<&Call> = doc
         .calls
         .iter()
@@ -577,7 +674,7 @@ pub fn sweep(dir: &Path, session: &str, now: u64, look: &dyn crate::bg_shells::P
     let mut found: Vec<(String, Option<u32>)> = Vec::new();
     for (c, f) in unknown.iter().zip(looked) {
         if f.running == Some(false) {
-            gone.push((c.id.clone(), Some(ended_at(c, now))));
+            gone.push((c.id.clone(), Some((ended_at(c, now), How::Ended))));
         } else {
             found.push((c.id.clone(), f.pid));
         }
@@ -609,7 +706,11 @@ pub fn sweep(dir: &Path, session: &str, now: u64, look: &dyn crate::bg_shells::P
             now > c.started_ms + c.timeout_ms + GRACE_MS
         };
         if done && !gone.iter().any(|(id, _)| *id == c.id) {
-            let end = (c.background && c.pid.is_some()).then(|| ended_at(c, now));
+            let end = if !c.background {
+                Some(((c.started_ms + c.timeout_ms).min(now), How::Unheard))
+            } else {
+                c.pid.is_some().then(|| (ended_at(c, now), How::Ended))
+            };
             gone.push((c.id.clone(), end));
         }
     }
@@ -619,20 +720,27 @@ pub fn sweep(dir: &Path, session: &str, now: u64, look: &dyn crate::bg_shells::P
     let mut times: Vec<(Option<String>, String, u64)> = Vec::new();
     edit(dir, session, |doc| {
         let before = doc.calls.len();
+        let mut ended: Vec<(Call, u64, How)> = Vec::new();
         doc.calls
             .retain(|c| match gone.iter().find(|(id, _)| *id == c.id) {
                 Some((_, end)) => {
-                    if let Some(end) = end {
-                        times.push((
-                            c.cwd.clone(),
-                            c.cmd.clone(),
-                            end.saturating_sub(c.started_ms) / 1000,
-                        ));
+                    if let Some((end, how)) = end {
+                        if *how == How::Ended {
+                            times.push((
+                                c.cwd.clone(),
+                                c.cmd.clone(),
+                                end.saturating_sub(c.started_ms) / 1000,
+                            ));
+                        }
+                        ended.push((c.clone(), *end, *how));
                     }
                     false
                 }
                 None => true,
             });
+        for (c, end, how) in ended {
+            doc.finish(c, end, how, now);
+        }
         doc.calls.len() != before
     });
     for (cwd, cmd, secs) in times {
@@ -650,7 +758,8 @@ fn ended_at(c: &Call, now: u64) -> u64 {
 
 /// The pane's rows for a session's calls (any of `ids`, its id and
 /// aliases): each Running, shown once it has run [`SHOW_AFTER_MS`] or at
-/// once when it runs in the background or is expected to take that long.
+/// once when it runs in the background or is expected to take that long;
+/// and those that ended, Done (giverny#566).
 pub fn rows(dir: &Path, ids: &[&str], now: u64) -> Vec<FeedRow> {
     let mut out = Vec::new();
     for id in ids {
@@ -658,8 +767,8 @@ pub fn rows(dir: &Path, ids: &[&str], now: u64) -> Vec<FeedRow> {
             continue;
         }
         let doc = read_doc(&path(dir, id));
-        for c in doc.calls {
-            if let Some(r) = row(&c, now) {
+        for c in doc.calls.iter().chain(&doc.done) {
+            if let Some(r) = row(c, now) {
                 out.push(r);
             }
         }
@@ -667,16 +776,41 @@ pub fn rows(dir: &Path, ids: &[&str], now: u64) -> Vec<FeedRow> {
     out
 }
 
-/// One call's row, or `None` while it is not shown.
+/// One call's row, or `None` while it is not shown: Done once it ended
+/// ([`Call::ended_ms`]).
 pub fn row(c: &Call, now: u64) -> Option<FeedRow> {
-    let ran = now.saturating_sub(c.started_ms);
-    let long = c.eta_s.is_some_and(|s| s * 1000 >= SHOW_AFTER_MS);
-    if !(c.background || long || ran >= SHOW_AFTER_MS) {
+    if let Some(end) = c.ended_ms {
+        let mut r = base_row(c);
+        r.stage = Some(Stage::Done);
+        r.ended_ms = Some(end);
+        r.landing = Some(c.how.unwrap_or(How::Ended).word().to_string());
+        return Some(r);
+    }
+    if !shown(c, now) {
         return None;
     }
     if !c.background && now > c.started_ms + c.timeout_ms + GRACE_MS {
         return None;
     }
+    let mut r = base_row(c);
+    r.cmd = c.pid.map(|pid| crate::manage_cmd::RowCmd {
+        pid,
+        ticks: c.ticks,
+        line: Some(first_line(&c.cmd, 200)),
+        started_ms: Some(c.started_ms),
+    });
+    r.running_cmd = Some(first_line(bare(&c.cmd), 200));
+    r.call_until_ms = Some(if c.background {
+        c.started_ms.saturating_add(BG_KEEP_MS)
+    } else {
+        c.started_ms + c.timeout_ms + GRACE_MS
+    });
+    Some(r)
+}
+
+/// A call's row as it runs and as it ended alike: its id, title, clock,
+/// estimate, output and command.
+fn base_row(c: &Call) -> FeedRow {
     let title = c.title.clone().unwrap_or_else(|| first_line(&c.cmd, 80));
     let short: String =
         c.id.chars()
@@ -696,25 +830,13 @@ pub fn row(c: &Call, now: u64) -> Option<FeedRow> {
     r.started_ms = Some(c.started_ms);
     r.eta_s = c.eta_s;
     r.agent_id = None;
-    r.cmd = c.pid.map(|pid| crate::manage_cmd::RowCmd {
-        pid,
-        ticks: c.ticks,
-        line: Some(first_line(&c.cmd, 200)),
-        started_ms: Some(c.started_ms),
-    });
     r.log = c.log.as_deref().map(PathBuf::from);
-    r.running_cmd = Some(first_line(bare(&c.cmd), 200));
-    r.call_until_ms = Some(if c.background {
-        c.started_ms.saturating_add(BG_KEEP_MS)
-    } else {
-        c.started_ms + c.timeout_ms + GRACE_MS
-    });
     r.note = Some(if c.eta_given || c.eta_s.is_none() {
         first_line(&c.cmd, 200)
     } else {
         format!("{} (estimate: its last runs)", first_line(&c.cmd, 200))
     });
-    Some(r)
+    r
 }
 
 /// The program a command runs, as its row's id shows it: the first word of
@@ -933,7 +1055,7 @@ mod tests {
     }
 
     #[test]
-    fn a_foreground_call_shows_after_thirty_seconds_and_goes_at_its_end() {
+    fn a_foreground_call_shows_after_thirty_seconds_and_is_done_at_its_end() {
         let d = scratch("fg");
         assert_eq!(
             pre(
@@ -959,8 +1081,13 @@ mod tests {
             T0 + 95_000,
             &NoLook,
         );
-        assert!(rows(&d, &["s1"], T0 + 96_000).is_empty());
-        assert!(!path(&d, "s1").exists(), "an empty file goes");
+        // Done, and kept so (giverny#566).
+        let r = rows(&d, &["s1"], T0 + 96_000);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].stage, Some(Stage::Done));
+        assert_eq!(r[0].ended_ms, Some(T0 + 95_000));
+        assert_eq!(r[0].landing.as_deref(), Some("done"));
+        assert!(r[0].call);
         // Its time is the next run's estimate, which shows it at once.
         assert_eq!(
             estimate(&d, Some("/w"), "python sim.py  # eta 3m"),
@@ -976,6 +1103,7 @@ mod tests {
             Verdict::Run
         );
         let r = rows(&d, &["s1"], T0 + 100_001);
+        assert_eq!(r[0].stage, Some(Stage::Running));
         assert_eq!(r[0].eta_s, Some(95));
         // The caller's next call ends it, should no PostToolUse come.
         pre(
@@ -989,9 +1117,23 @@ mod tests {
             doc.calls.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
             ["toolu_c"]
         );
-        // So does its turn's end.
-        turn_ended(&d, "s1", None);
-        assert!(!path(&d, "s1").exists());
+        let ended: Vec<_> = doc
+            .done
+            .iter()
+            .map(|c| (c.id.as_str(), c.how, c.ended_ms))
+            .collect();
+        assert_eq!(
+            ended,
+            [
+                ("toolu_a", Some(How::Done), Some(T0 + 95_000)),
+                ("toolu_b", Some(How::Unheard), Some(T0 + 110_000)),
+            ]
+        );
+        // So does its turn's end; a quick `ls` is not kept.
+        turn_ended(&d, "s1", None, T0 + 112_000);
+        let doc = read_doc(&path(&d, "s1"));
+        assert!(doc.calls.is_empty());
+        assert_eq!(doc.done.len(), 2);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1035,12 +1177,19 @@ mod tests {
         sweep(&d, "s1", T0 + 101_000, &Gone);
         let left: Vec<_> = rows(&d, &["s1"], T0 + 102_000)
             .into_iter()
-            .filter_map(|r| r.title)
+            .map(|r| (r.title.unwrap_or_default(), r.stage, r.landing))
             .collect();
         assert_eq!(
             left,
-            ["run toolu_y"],
-            "the shell's row went; the ls runs on"
+            [
+                ("run toolu_y".into(), Some(Stage::Running), None),
+                (
+                    "run toolu_x".into(),
+                    Some(Stage::Done),
+                    Some("ended".into())
+                ),
+            ],
+            "the shell's row is Done; the ls runs on"
         );
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1059,15 +1208,62 @@ mod tests {
             true,
         );
         assert_eq!(rows(&d, &["s1"], T0 + 41_000).len(), 1);
-        turn_ended(&d, "s1", None);
+        turn_ended(&d, "s1", None, T0 + 41_000);
         assert_eq!(
             read_doc(&path(&d, "s1")).calls.len(),
             1,
             "the session's turn is not the worker's"
         );
-        turn_ended(&d, "s1", Some("a1"));
-        assert!(!path(&d, "s1").exists());
+        turn_ended(&d, "s1", Some("a1"), T0 + 45_000);
+        let doc = read_doc(&path(&d, "s1"));
+        assert!(doc.calls.is_empty());
+        assert_eq!(doc.done.len(), 1, "its python ran 45 s: kept Done");
+        assert_eq!(doc.done[0].how, Some(How::Unheard));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Only a call that was shown is kept Done; the newest [`DONE_MAX`]
+    /// stay, none past two days (giverny#566).
+    #[test]
+    fn done_calls_are_kept_bounded() {
+        let c = |id: &str, started: u64, background: bool| Call {
+            id: id.into(),
+            agent: None,
+            cmd: "python x.py".into(),
+            title: None,
+            cwd: None,
+            started_ms: started,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            eta_s: None,
+            eta_given: false,
+            background,
+            bg_id: None,
+            pid: Some(7),
+            ticks: Some(9),
+            log: None,
+            looked_ms: None,
+            ended_ms: None,
+            how: None,
+        };
+        let mut doc = Doc::default();
+        doc.finish(c("quick", T0, false), T0 + 2_000, How::Done, T0 + 2_000);
+        assert!(doc.done.is_empty(), "a 2 s call never showed");
+        doc.finish(c("bg", T0, true), T0 + 2_000, How::Ended, T0 + 2_000);
+        assert_eq!(doc.done.len(), 1, "a background one showed at once");
+        assert_eq!(doc.done[0].pid, None, "no process is looked at again");
+        for i in 0..DONE_MAX + 5 {
+            let t = T0 + 10_000 + i as u64;
+            doc.finish(c(&format!("c{i}"), t - 40_000, false), t, How::Done, t);
+        }
+        assert_eq!(doc.done.len(), DONE_MAX);
+        assert_eq!(doc.done[0].id, "c5", "the oldest went");
+        let later = T0 + BG_KEEP_MS + 20_000;
+        doc.finish(c("late", later - 40_000, false), later, How::Done, later);
+        assert_eq!(
+            doc.done.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["late"],
+            "none past two days"
+        );
     }
 
     #[test]
