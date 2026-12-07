@@ -2891,6 +2891,7 @@ fn run_feed(
             if existing.is_some() {
                 std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             }
+            crate::run_log::prune(dir, &file, &json!({}));
             Ok(("cleared".into(), Vec::new()))
         }
         _ => {
@@ -3052,6 +3053,10 @@ fn run_feed(
                 msg = format!("{msg}\n{note}");
             }
             write(&file, &doc).map_err(|e| format!("{}: {e}", file.display()))?;
+            // A dropped row's `run` log goes with it (giverny#568).
+            if let Cmd::Drop(_) = cmd {
+                crate::run_log::prune(dir, &file, &doc);
+            }
             if let Cmd::Eta(..) = cmd {
                 crate::manage_progress::mark(dir, session, &doc);
             }
@@ -3446,7 +3451,14 @@ fn clear_done(file: &Path, existing: Option<Value>) -> String {
     if gone == 0 {
         return "no Done rows in the feed".into();
     }
-    match write(file, &doc) {
+    let written = write(file, &doc);
+    // Their `run` logs go with them (giverny#568).
+    if written.is_ok()
+        && let Some(dir) = file.parent()
+    {
+        crate::run_log::prune(dir, file, &doc);
+    }
+    match written {
         Ok(()) => format!(
             "cleared {gone} Done row{} from the feed",
             if gone == 1 { "" } else { "s" }
@@ -4039,5 +4051,51 @@ mod tests {
     fn run_line(dir: &Path, session: &str, l: &str, now: u64) -> Result<(String, i32), String> {
         let (cmd, flags) = parse_args(&line(l))?;
         run_in_code(dir, session, &cmd, &flags, now, Some(&machine()))
+    }
+
+    /// giverny#568: a `run` keeps its command's output, both streams, in
+    /// its row's log, and says on the row what ran; the log goes with the
+    /// row.
+    #[test]
+    fn a_run_keeps_its_output_on_its_row_and_drop_takes_it() {
+        use crate::manage_run::{Mode, Opts, run_with};
+        let dir = scratch("run-log");
+        run_line(&dir, "a", "start t1 --eta 30", T0).unwrap();
+        let (_, flags) = parse_args(&line("run t1 -- sh -c \"echo out; echo err >&2\"")).unwrap();
+        let opts = Opts {
+            mode: Mode::Plain,
+            heartbeat_every: std::time::Duration::from_secs(600),
+            ignore_signals: false,
+            hold: false,
+            stop: None,
+            stop_grace: std::time::Duration::from_secs(1),
+            tee: true,
+        };
+        let ledger = resources::ledger_path(&dir);
+        let (_, code) = run_with(&dir, &ledger, "a", "t1", &flags, Some(&machine()), opts).unwrap();
+        assert_eq!(code, 0);
+        let f = feed::read(&feed::feed_path(&dir, "a")).unwrap();
+        let row = &f.rows[0];
+        let log = row.log.clone().expect("the row names its log");
+        assert!(log.starts_with(dir.join("run-logs")), "{}", log.display());
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("out\n") && text.contains("err\n"), "{text}");
+        let run = row.run.as_ref().expect("the row says what ran");
+        assert_eq!(run.cmd.as_deref(), Some("sh -c echo out; echo err >&2"));
+        assert_eq!(run.session.as_deref(), Some("a"));
+        assert!(run.started_ms.is_some() && run.cwd.is_some());
+        let usage = row.usage.as_ref().unwrap();
+        assert_eq!(usage.last_exit, Some(0));
+        assert!(usage.last_wall_ms.is_some());
+        // A second run appends, under a line saying where it starts.
+        run_with(&dir, &ledger, "a", "t1", &flags, Some(&machine()), opts).unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.matches("── giverny manage run").count(), 1, "{text}");
+        // A task with no row keeps no log.
+        run_with(&dir, &ledger, "a", "t9", &flags, Some(&machine()), opts).unwrap();
+        assert!(!log.with_file_name("t9.log").exists());
+        run_line(&dir, "a", "drop t1", T0 + MIN).unwrap();
+        assert!(!log.exists(), "dropped with its row");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

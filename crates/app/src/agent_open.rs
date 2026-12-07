@@ -86,11 +86,12 @@ pub enum Plan {
     Run { title: String, command: String },
     /// Show text on the page.
     Show { title: String, body: Body },
-    /// Show the tail of a row's own command's output (giverny#545); `live`
-    /// follows it while the command runs.
+    /// Show what a row's own command is and the tail of its output
+    /// (giverny#545, #568); `live` follows it while the command runs. No
+    /// `path`: no output was kept for it.
     Log {
         title: String,
-        path: PathBuf,
+        path: Option<PathBuf>,
         live: bool,
     },
 }
@@ -191,13 +192,12 @@ pub fn plan(click: &RowClick) -> Plan {
                 };
             }
             let id = agent_id(click);
-            // No worker, its own command's output instead (giverny#545).
-            if id.is_none()
-                && let Some(path) = &click.log
-            {
+            // No worker: what its own command is, and its output
+            // (giverny#545, #568).
+            if id.is_none() && (click.log.is_some() || !click.run_head.is_empty()) {
                 return Plan::Log {
                     title,
-                    path: path.clone(),
+                    path: click.log.clone(),
                     live: click.stage == Stage::Running && click.cmd_running,
                 };
             }
@@ -2465,10 +2465,39 @@ mod tests {
             brief: None,
             log: None,
             cmd_running: false,
+            run_head: Vec::new(),
             note: None,
             review: None,
             facts: Vec::new(),
         }
+    }
+
+    /// giverny#568: a row a `run` holds opens on its command's page, with
+    /// or without a log kept for it, and never on "nothing to open".
+    #[test]
+    fn a_run_row_opens_on_its_command() {
+        let mut c = ask_click(Stage::Running, "acme#1", None);
+        c.run_head = vec!["command   make".into()];
+        c.cmd_running = true;
+        assert_eq!(
+            plan(&c),
+            Plan::Log {
+                title: "acme#1 · fix the build".into(),
+                path: None,
+                live: true,
+            }
+        );
+        c.log = Some("/f/run-logs/s/acme_231.log".into());
+        c.cmd_running = false;
+        c.stage = Stage::Done;
+        assert_eq!(
+            plan(&c),
+            Plan::Log {
+                title: "acme#1 · fix the build".into(),
+                path: c.log.clone(),
+                live: false,
+            }
+        );
     }
 
     #[test]

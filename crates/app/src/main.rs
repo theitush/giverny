@@ -6753,7 +6753,9 @@ impl App {
                 transcript,
                 live,
             } => WorkerPage::transcript(parent, title, transcript, live),
-            Plan::Log { title, path, live } => WorkerPage::log(parent, title, path, live),
+            Plan::Log { title, path, live } => {
+                WorkerPage::log(parent, title, path, live, click.run_head.clone())
+            }
             Plan::Show { title, body } => match body {
                 // A brief is what the worker will be given: drawn as its
                 // prompt, as Claude Code draws one (giverny#477).
@@ -7322,6 +7324,11 @@ impl App {
                 }
                 if primary {
                     self.header_close = None;
+                }
+                // A command's page follows its row: CPU and memory, its end
+                // (giverny#568).
+                if let Some(line) = &shown_row {
+                    page.sync_row(&line.click);
                 }
                 if page.header_closed {
                     page.header_h = 0.0;

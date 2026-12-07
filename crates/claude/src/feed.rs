@@ -191,6 +191,9 @@ pub struct FeedRow {
     /// or the file a `giverny manage run`'s output went to): what the pane
     /// opens a row with no worker on (giverny#545).
     pub log: Option<PathBuf>,
+    /// What its latest `giverny manage run` was, as `run` noted it when the
+    /// command started (giverny#568): what the row's page says at its top.
+    pub run: Option<RowRun>,
     /// Its own command runs now, with no worker needed (giverny#545): a
     /// `giverny manage run` of its task, or its `cmd`. Set by the pane
     /// ([`FeedRow::is_run`]); never in the feed file.
@@ -242,6 +245,8 @@ pub struct RowUsage {
     pub last_exit: Option<i64>,
     /// When the last run ended (`last_at`).
     pub last_at_ms: Option<u64>,
+    /// How long the last run took, ms (`last_wall_ms`, giverny#568).
+    pub last_wall_ms: Option<u64>,
     pub last_peak_mb: Option<u64>,
     /// The last run's cap: its RAM, when it was held to one (a `cap_cpu`
     /// from before giverny#387 is ignored: a lease holds no cores).
@@ -265,6 +270,35 @@ pub fn oom_open(u: &Value) -> bool {
     }
 }
 
+/// A row's `run` object: the `giverny manage run` that started last
+/// ([`crate::run_log::Started`], giverny#568).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RowRun {
+    pub cmd: Option<String>,
+    pub started_ms: Option<u64>,
+    /// The manager session that ran it, and its name when it has one.
+    pub session: Option<String>,
+    pub by: Option<String>,
+    /// That session's transcript.
+    pub transcript: Option<PathBuf>,
+    pub cwd: Option<PathBuf>,
+}
+
+fn parse_run(v: &Value) -> Option<RowRun> {
+    let r = v.get("run")?;
+    if !r.is_object() {
+        return None;
+    }
+    Some(RowRun {
+        cmd: str_field(r, "cmd"),
+        started_ms: millis_field(r, "started"),
+        session: str_field(r, "session"),
+        by: str_field(r, "by"),
+        transcript: str_field(r, "transcript").map(PathBuf::from),
+        cwd: str_field(r, "cwd").map(PathBuf::from),
+    })
+}
+
 fn parse_usage(v: &Value) -> Option<RowUsage> {
     let u = v.get("usage")?;
     if !u.is_object() {
@@ -280,6 +314,7 @@ fn parse_usage(v: &Value) -> Option<RowUsage> {
         last_cmd: str_field(u, "last_cmd"),
         last_exit: i64_field(u, "last_exit"),
         last_at_ms: millis_field(u, "last_at"),
+        last_wall_ms: u64_field(u, "last_wall_ms"),
         last_peak_mb: u64_field(u, "last_peak_mb"),
         cap_ram_mb: u64_field(u, "cap_ram_mb"),
         capped: u.get("capped").and_then(Value::as_bool) == Some(true),
@@ -461,7 +496,11 @@ impl Feed {
     /// this side can open (giverny#551).
     pub fn map_paths(&mut self, to: impl Fn(&Path) -> PathBuf) {
         for row in &mut self.rows {
-            for path in [&mut row.brief, &mut row.log].into_iter().flatten() {
+            let transcript = row.run.as_mut().and_then(|r| r.transcript.as_mut());
+            for path in [row.brief.as_mut(), row.log.as_mut(), transcript]
+                .into_iter()
+                .flatten()
+            {
                 *path = to(path);
             }
         }
@@ -588,6 +627,7 @@ fn parse_row(v: &Value) -> Option<FeedRow> {
         live: None,
         cmd: crate::manage_cmd::of_row(v),
         log: str_field(v, "log").map(PathBuf::from),
+        run: parse_run(v),
         cmd_running: false,
         cmd_ended_ms: None,
         running_cmd: None,

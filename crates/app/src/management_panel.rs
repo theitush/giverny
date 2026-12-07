@@ -985,6 +985,100 @@ pub fn with_cmds(mut feed: Feed, sessions: &[&str], now_ms: u64) -> Feed {
     feed
 }
 
+/// The top of the page of a row's own command (giverny#568): what ran,
+/// when and by whom, why (the task and its title), and how it is doing —
+/// its CPU and memory while it runs, its exit and how long it took once it
+/// has ended. Each line `label    value`. Empty for a row that never ran a
+/// command of its own.
+pub fn run_head(f: &FeedRow, now_ms: u64, tz: &jiff::tz::TimeZone) -> Vec<String> {
+    let usage = f.usage.as_ref().filter(|u| u.runs > 0);
+    let running = f.own_command_runs();
+    if f.run.is_none() && f.cmd.is_none() && usage.is_none() && !running && f.log.is_none() {
+        return Vec::new();
+    }
+    let run = f.run.clone().unwrap_or_default();
+    let some = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let line = |label: &str, value: String| format!("{label:<9} {value}");
+    let mut out = Vec::new();
+    let cmd = if running {
+        some(f.running_cmd.as_deref()).or_else(|| some(run.cmd.as_deref()))
+    } else {
+        some(run.cmd.as_deref()).or_else(|| some(usage.and_then(|u| u.last_cmd.as_deref())))
+    }
+    .or_else(|| some(f.cmd.as_ref().and_then(|c| c.line.as_deref())));
+    out.push(line(
+        "command",
+        cmd.unwrap_or_else(|| "(not recorded)".to_string()),
+    ));
+    let started = run
+        .started_ms
+        .or_else(|| f.cmd.as_ref().and_then(|c| c.started_ms));
+    let session = some(run.session.as_deref());
+    let who = match (some(run.by.as_deref()), &session) {
+        (Some(by), Some(s)) => Some(format!("by {by} (manager session {s})")),
+        (Some(by), None) => Some(format!("by {by}")),
+        (None, Some(s)) => Some(format!("by manager session {s}")),
+        (None, None) => None,
+    };
+    let when = started.map(|s| clock_at(s, now_ms, tz));
+    let started_line = match (when, who) {
+        (Some(w), Some(who)) => Some(format!("{w}, {who}")),
+        (w, who) => w.or(who),
+    };
+    if let Some(s) = started_line {
+        out.push(line("started", s));
+    }
+    if let Some(t) = &run.transcript {
+        out.push(line("", t.display().to_string()));
+    }
+    let title = some(f.title.as_deref()).filter(|t| *t != f.key.trim());
+    out.push(line(
+        "why",
+        match title {
+            Some(t) => format!("{} · {t}", f.key),
+            None => f.key.clone(),
+        },
+    ));
+    if running {
+        let mut now = vec!["running".to_string()];
+        if let Some(s) = started {
+            now[0] = format!("running for {}", stopwatch(now_ms.saturating_sub(s) / 1000));
+        }
+        if let Some(l) = f.live {
+            now.push(format!("{}% CPU", l.cpu_pct));
+            now.push(gb(l.mem_mb));
+        }
+        out.push(line("now", now.join("  ·  ")));
+    } else {
+        let ended = usage
+            .and_then(|u| u.last_at_ms)
+            .filter(|e| started.is_none_or(|s| *e >= s))
+            .or(f.cmd_ended_ms);
+        let mut end = match ended {
+            Some(e) => vec![clock_at(e, now_ms, tz)],
+            None => Vec::new(),
+        };
+        let usage = usage.filter(|_| f.run.is_some() || f.cmd.is_none());
+        if let Some(x) = usage.and_then(|u| u.last_exit) {
+            end.push(format!("exit {x}"));
+        }
+        let took = usage
+            .and_then(|u| u.last_wall_ms)
+            .or_else(|| ended.zip(started).map(|(e, s)| e.saturating_sub(s)));
+        if let Some(ms) = took {
+            end.push(format!("took {}", stopwatch(ms.div_ceil(1000))));
+        }
+        if end.is_empty() {
+            end.push("its command has ended".to_string());
+        }
+        out.push(line("ended", end.join("  ·  ")));
+    }
+    if let Some(c) = &run.cwd {
+        out.push(line("in", c.display().to_string()));
+    }
+    out
+}
+
 /// When a row's command log was last written ([`manage_cmd::modified_ms`]).
 /// [`with_cmds`] asks every frame; a log across the WSL share is a round
 /// trip each time, on the UI thread, so its answer is kept for a
@@ -1404,6 +1498,10 @@ pub struct RowClick {
     pub log: Option<PathBuf>,
     /// That command still runs: its log is followed.
     pub cmd_running: bool,
+    /// What a row's own command is, at a glance (giverny#568): the top of
+    /// its page, as of this frame ([`run_head`]). Empty on a row a worker
+    /// holds, or one that never ran a command of its own.
+    pub run_head: Vec<String>,
     /// The feed's `note`.
     pub note: Option<String>,
     /// The feed's `review` line (Done): shown at the overlay's top as is.
@@ -2619,6 +2717,10 @@ fn format_row(
             brief: f.and_then(|f| f.brief.clone()),
             log: f.and_then(|f| f.log.clone()),
             cmd_running: f.is_some_and(FeedRow::own_command_runs),
+            run_head: f
+                .filter(|_| l.is_none() && row.agent_id().is_none())
+                .map(|f| run_head(f, now_ms, &clock.tz))
+                .unwrap_or_default(),
             note: f.and_then(|f| f.note.clone()),
             review: f.and_then(|f| f.review.clone()),
             facts,
@@ -4241,6 +4343,73 @@ struct Drew {
 mod tests {
     use super::*;
     use giverny_claude::subagents::LiveSnapshot;
+
+    /// giverny#568: a row's own command says what it is at the top of its
+    /// page: what, when and by whom, why, and how it is doing or how it
+    /// ended.
+    #[test]
+    fn a_run_rows_head_says_what_ran_and_how_it_went() {
+        let tz = jiff::tz::TimeZone::UTC;
+        let t0 = 1_790_000_000_000; // 14:13:20 UTC
+        let mut f = FeedRow {
+            key: "giverny#568".into(),
+            stage: Some(Stage::Running),
+            title: Some("run rows open to their output".into()),
+            run: Some(feed::RowRun {
+                cmd: Some("cargo build --release".into()),
+                started_ms: Some(t0),
+                session: Some("7bfba9b8".into()),
+                by: Some("Wren Crowder".into()),
+                transcript: Some("/h/.claude/projects/p/7bfba9b8.jsonl".into()),
+                cwd: Some("/w".into()),
+            }),
+            ..FeedRow::default()
+        };
+        assert!(
+            run_head(&FeedRow::default(), t0, &tz).is_empty(),
+            "never ran"
+        );
+        f.cmd_running = true;
+        f.running_cmd = Some("cargo build --release".into());
+        f.live = Some(RunLive {
+            cpu_pct: 45,
+            mem_mb: 1229,
+            gpu_mb: None,
+        });
+        assert_eq!(
+            run_head(&f, t0 + 252_000, &tz),
+            [
+                "command   cargo build --release",
+                "started   14:13, by Wren Crowder (manager session 7bfba9b8)",
+                "          /h/.claude/projects/p/7bfba9b8.jsonl",
+                "why       giverny#568 · run rows open to their output",
+                "now       running for 4:12  ·  45% CPU  ·  1.2G",
+                "in        /w",
+            ]
+        );
+        f.cmd_running = false;
+        f.live = None;
+        f.usage = Some(feed::RowUsage {
+            runs: 1,
+            last_exit: Some(101),
+            last_at_ms: Some(t0 + 192_000),
+            last_wall_ms: Some(192_000),
+            ..Default::default()
+        });
+        assert_eq!(
+            run_head(&f, t0 + 300_000, &tz)[4],
+            "ended     14:16  ·  exit 101  ·  took 3:12"
+        );
+        // A row from before giverny#568, run once: what its usage says.
+        f.run = None;
+        let head = run_head(&f, t0 + 300_000, &tz);
+        assert_eq!(head[0], "command   (not recorded)");
+        assert_eq!(
+            head[1],
+            "why       giverny#568 · run rows open to their output"
+        );
+        assert_eq!(head[2], "ended     14:16  ·  exit 101  ·  took 3:12");
+    }
 
     const T0: u64 = 1_790_000_000_000; // an epoch-ms "now"
 
