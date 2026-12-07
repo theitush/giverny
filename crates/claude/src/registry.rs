@@ -187,6 +187,53 @@ pub fn ambient_config_dirs(extra: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
+/// The entries of WSL accounts read from Windows, by file, with the
+/// modification time and length they were read at (giverny#567).
+type Stamped = std::collections::HashMap<PathBuf, (std::time::SystemTime, u64, SessionEntry)>;
+static WSL_ENTRIES: std::sync::LazyLock<std::sync::Mutex<Stamped>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A WSL account's `sessions/<pid>.json`, read from Windows over
+/// `\\wsl.localhost` only when its pid is running in the distribution and
+/// the file changed since the last read (giverny#567).
+///
+/// Every file there costs a 9P round trip or four, and Claude Code never
+/// removes its own: a registry of hundreds of leftovers took 3 s a pass,
+/// one pass after another, and kept WSL's `plan9` at a third of a core.
+/// Liveness there is the sweep's answer alone ([`entry_is_live`]), so a file
+/// whose pid it did not see is no live session, unread; and the listing
+/// already carries each file's time and length (free on Windows).
+fn wsl_entry(dir: &Path, e: &std::fs::DirEntry, seen: &mut Vec<PathBuf>) -> Option<SessionEntry> {
+    let path = e.path();
+    if let Some(pid) = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.parse::<u32>().ok())
+        && crate::wsl::pid_alive_in(dir, pid, None) != Some(true)
+    {
+        return None;
+    }
+    seen.push(path.clone());
+    let stamp = e
+        .metadata()
+        .ok()
+        .and_then(|m| Some((m.modified().ok()?, m.len())));
+    if let Some((at, len)) = stamp
+        && let Ok(cache) = WSL_ENTRIES.lock()
+        && let Some((was_at, was_len, entry)) = cache.get(&path)
+        && (*was_at, *was_len) == (at, len)
+    {
+        return Some(entry.clone());
+    }
+    let entry = serde_json::from_slice::<SessionEntry>(&std::fs::read(&path).ok()?).ok()?;
+    if let Some((at, len)) = stamp
+        && let Ok(mut cache) = WSL_ENTRIES.lock()
+    {
+        cache.insert(path, (at, len, entry.clone()));
+    }
+    Some(entry)
+}
+
 /// Scan the registries of every config dir for live sessions.
 pub fn scan(config_dirs: impl IntoIterator<Item = PathBuf>) -> Vec<LiveSession> {
     let mut out = Vec::new();
@@ -195,16 +242,26 @@ pub fn scan(config_dirs: impl IntoIterator<Item = PathBuf>) -> Vec<LiveSession> 
         let Ok(entries) = std::fs::read_dir(&sessions) else {
             continue;
         };
+        let wsl = crate::wsl::is_wsl_path(&dir);
+        let mut seen = Vec::new();
         for e in entries.flatten() {
             let path = e.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            let Ok(entry) = serde_json::from_slice::<SessionEntry>(&bytes) else {
-                continue;
+            let entry = if wsl {
+                let Some(entry) = wsl_entry(&dir, &e, &mut seen) else {
+                    continue;
+                };
+                entry
+            } else {
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let Ok(entry) = serde_json::from_slice::<SessionEntry>(&bytes) else {
+                    continue;
+                };
+                entry
             };
             if entry_is_live(&dir, &entry) {
                 out.push(LiveSession {
@@ -212,6 +269,9 @@ pub fn scan(config_dirs: impl IntoIterator<Item = PathBuf>) -> Vec<LiveSession> 
                     config_dir: dir.clone(),
                 });
             }
+        }
+        if wsl && let Ok(mut cache) = WSL_ENTRIES.lock() {
+            cache.retain(|p, _| !p.starts_with(&sessions) || seen.contains(p));
         }
     }
     out

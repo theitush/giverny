@@ -4281,6 +4281,12 @@ impl App {
         #[cfg(not(target_os = "linux"))]
         let _ = pid;
         let local = self.ws.tab(id).and_then(|t| self.local_path(t));
+        // A WSL tab's folder is across the share, a round trip per step of
+        // the walk up to `.git`, on this thread (giverny#567): the repo sweep
+        // reads its branch off it every two seconds anyway.
+        if local.as_deref().is_some_and(wsl::is_wsl_path) {
+            return;
+        }
         let branch = local.as_deref().and_then(giverny_core::git::branch_of);
         if let Some(tab) = self.ws.tab_mut(id) {
             tab.git_branch = branch;

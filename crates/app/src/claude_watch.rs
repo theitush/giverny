@@ -493,6 +493,12 @@ pub struct ClaudeWatch {
     /// nothing, not that nothing is live.
     scanned_once: bool,
     last_jobs: Instant,
+    /// A jobs scan of an account across the WSL share, on a thread
+    /// (giverny#567).
+    jobs_rx: Option<Receiver<Vec<Job>>>,
+    /// The accounts' usage, read on a thread when one is across the WSL
+    /// share (giverny#567).
+    usage_rx: Option<Receiver<Vec<UsageRead>>>,
     last_usage: Instant,
     /// When each account's cache file was last seen changing, so a rewrite is
     /// noticed rather than waited out.
@@ -819,6 +825,18 @@ fn hooks_link_word() -> String {
 /// a statusline push, a finished refresh — updates the panel directly, so
 /// polling harder buys nothing.
 const USAGE_READ_INTERVAL: Duration = Duration::from_secs(60);
+
+/// What an account's panel reads of it: its usage cache, and whether its
+/// settings run Giverny's status line.
+type UsageRead = (PathBuf, Option<AccountUsage>, bool);
+
+fn read_usage(config_dir: &Path) -> UsageRead {
+    (
+        config_dir.to_path_buf(),
+        usage::read(config_dir),
+        hooks::statusline_installed_in(&config_dir.join("settings.json")),
+    )
+}
 /// Sessions heard from within this long of Giverny starting were already
 /// running: what they push is no newer than when it was heard, and may be
 /// much older. One first heard later has just been answered by the API.
@@ -1156,6 +1174,8 @@ impl ClaudeWatch {
             scanned: ScanResult::default(),
             scanned_once: false,
             last_jobs: Instant::now() - Duration::from_secs(10),
+            jobs_rx: None,
+            usage_rx: None,
             last_usage: Instant::now() - USAGE_READ_INTERVAL,
             cache_mtimes: Arc::new(Mutex::new(HashMap::new())),
             last_cache_stat: Instant::now() - CACHE_STAT_INTERVAL,
@@ -1870,13 +1890,40 @@ impl ClaudeWatch {
 
         // Background agents: a handful of small files, so a slower tick than
         // the session registry is plenty.
-        if self.last_jobs.elapsed() >= Duration::from_secs(3) {
+        if let Some(rx) = &self.jobs_rx {
+            match rx.try_recv() {
+                Ok(jobs) => {
+                    self.jobs_rx = None;
+                    self.apply_jobs(jobs, titles, opened, &mut effects);
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => self.jobs_rx = None,
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+            }
+        }
+        if self.jobs_rx.is_none() && self.last_jobs.elapsed() >= Duration::from_secs(3) {
             self.last_jobs = Instant::now();
             let dirs: Vec<PathBuf> = self.profiles.iter().map(|p| p.config_dir.clone()).collect();
             // Finished agents drop off: the list is what still wants
             // watching, not a record of everything that ever ran.
-            let jobs = jobs::scan(dirs);
-            self.apply_jobs(jobs, titles, opened, &mut effects);
+            //
+            // An account inside WSL is read across the share, a round trip a
+            // file, which held this thread for a tenth of a second every
+            // three (giverny#567): that scan runs on a thread.
+            if dirs.iter().any(|d| wsl::is_wsl_path(d)) {
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                if std::thread::Builder::new()
+                    .name("giverny jobs scan".into())
+                    .spawn(move || {
+                        let _ = tx.send(jobs::scan(dirs));
+                    })
+                    .is_ok()
+                {
+                    self.jobs_rx = Some(rx);
+                }
+            } else {
+                let jobs = jobs::scan(dirs);
+                self.apply_jobs(jobs, titles, opened, &mut effects);
+            }
         }
 
         // Re-read the caches when the file says so, when a refresh we asked
@@ -1888,10 +1935,45 @@ impl ClaudeWatch {
         // source there is short of the statusline push.
         self.watch_caches();
         self.look_again(&mut effects);
-        if self.cache_dirty.swap(false, Ordering::Relaxed)
-            || self.last_usage.elapsed() >= USAGE_READ_INTERVAL
+        if let Some(rx) = &self.usage_rx {
+            match rx.try_recv() {
+                Ok(reads) => {
+                    self.usage_rx = None;
+                    self.apply_usage(reads);
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => self.usage_rx = None,
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+            }
+        }
+        if self.usage_rx.is_none()
+            && (self.cache_dirty.swap(false, Ordering::Relaxed)
+                || self.last_usage.elapsed() >= USAGE_READ_INTERVAL)
         {
-            self.refresh_usage();
+            // An account inside WSL is read across the share: its whole
+            // `.claude.json`, rewritten every few seconds, and its settings,
+            // which held this thread each time (giverny#567). Read on a
+            // thread, applied when they come back.
+            if self
+                .profiles
+                .iter()
+                .any(|p| wsl::is_wsl_path(&p.config_dir))
+            {
+                self.last_usage = Instant::now();
+                let dirs: Vec<PathBuf> =
+                    self.profiles.iter().map(|p| p.config_dir.clone()).collect();
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                if std::thread::Builder::new()
+                    .name("giverny usage read".into())
+                    .spawn(move || {
+                        let _ = tx.send(dirs.iter().map(|d| read_usage(d)).collect());
+                    })
+                    .is_ok()
+                {
+                    self.usage_rx = Some(rx);
+                }
+            } else {
+                self.refresh_usage();
+            }
         }
 
         effects
@@ -2198,8 +2280,14 @@ impl ClaudeWatch {
             // on a background job registered the conversation it handed
             // over, while the tab now holds the job's, so matching by
             // conversation found it on one scan and lost it on the next.
+            //
+            // Its pid is the distribution's, no kin of a Windows shell's:
+            // asking the Windows process table took a snapshot of it per
+            // tab, per session, on every scan, on this thread (giverny#567).
+            let in_wsl = wsl::is_wsl_path(&live.config_dir);
             let Some(tab_id) = shell_pids
                 .iter()
+                .filter(|_| !in_wsl)
                 .find(|(_, shell)| registry::has_ancestor(live.entry.pid, **shell))
                 .map(|(id, _)| *id)
                 .or_else(|| {
@@ -2625,7 +2713,20 @@ impl ClaudeWatch {
     }
 
     fn refresh_usage(&mut self) {
+        let reads = self
+            .profiles
+            .iter()
+            .map(|p| read_usage(&p.config_dir))
+            .collect();
+        self.apply_usage(reads);
+    }
+
+    /// The account panels from what [`read_usage`] read of each profile's
+    /// account (`reads`, in the profiles' order, or `None` for one not read).
+    fn apply_usage(&mut self, reads: Vec<UsageRead>) {
         self.last_usage = Instant::now();
+        let mut reads: HashMap<PathBuf, UsageRead> =
+            reads.into_iter().map(|r| (r.0.clone(), r)).collect();
         // The panels are rebuilt from the profiles, so anything the panel
         // learned rather than read — the last push, how far each window has
         // got — has to be carried over or it resets every minute.
@@ -2639,13 +2740,16 @@ impl ClaudeWatch {
             .iter()
             .map(|p| {
                 let (live, peak) = previous.remove(&p.config_dir).unwrap_or_default();
+                // A profile the read did not cover (found since it went) is
+                // read now.
+                let (_, usage, statusline_on) = reads
+                    .remove(&p.config_dir)
+                    .unwrap_or_else(|| read_usage(&p.config_dir));
                 AccountPanel {
-                    usage: usage::read(&p.config_dir),
+                    usage,
                     live,
                     peak,
-                    statusline_on: hooks::statusline_installed_in(
-                        &p.config_dir.join("settings.json"),
-                    ),
+                    statusline_on,
                     profile: p.clone(),
                 }
             })
@@ -3288,6 +3392,8 @@ impl ClaudeWatch {
             scanned: ScanResult::default(),
             scanned_once: false,
             last_jobs: Instant::now(),
+            jobs_rx: None,
+            usage_rx: None,
             last_usage: Instant::now(),
             cache_mtimes: Arc::new(Mutex::new(HashMap::new())),
             last_cache_stat: Instant::now(),

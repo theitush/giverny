@@ -64,6 +64,12 @@ impl WorkerLog {
         &self.path
     }
 
+    /// How much of the file has been read: a length that equals it has
+    /// nothing new.
+    pub fn read_to(&self) -> u64 {
+        self.offset
+    }
+
     pub fn turns(&self) -> &[Turn] {
         &self.turns
     }

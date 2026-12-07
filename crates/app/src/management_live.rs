@@ -59,6 +59,18 @@ pub struct ManagementLive {
     dirty: bool,
     last_refresh: Instant,
     last_save: Instant,
+    /// Each tab's tracker changes made here, counted: a tracker refreshed off
+    /// this thread comes back only to a tab whose count is what it was when
+    /// it went (giverny#567).
+    edits: HashMap<TabId, u64>,
+    /// Tabs a worker's hook spoke for since their tracker last refreshed:
+    /// their sessions' `subagents/` dirs are looked for at once
+    /// ([`Tracker::look_soon`]).
+    look_soon: HashSet<TabId>,
+    /// The trackers of accounts across the WSL share, refreshing on a
+    /// thread of their own: each tab's, with its [`ManagementLive::edits`]
+    /// when it went.
+    refreshing: Option<crossbeam_channel::Receiver<Vec<(TabId, u64, Tracker)>>>,
 }
 
 /// The on-disk form: a list rather than a map, since JSON keys are strings.
@@ -101,6 +113,9 @@ impl ManagementLive {
             dirty: false,
             last_refresh: Instant::now() - REFRESH_INTERVAL,
             last_save: Instant::now(),
+            edits: HashMap::new(),
+            look_soon: HashSet::new(),
+            refreshing: None,
         }
     }
 
@@ -116,6 +131,9 @@ impl ManagementLive {
             dirty: false,
             last_refresh: Instant::now() - REFRESH_INTERVAL,
             last_save: Instant::now(),
+            edits: HashMap::new(),
+            look_soon: HashSet::new(),
+            refreshing: None,
         }
     }
 
@@ -162,6 +180,7 @@ impl ManagementLive {
             && t.end_running(now_ms()) > 0
         {
             self.dirty = true;
+            self.edited(tab);
         }
     }
 
@@ -174,6 +193,7 @@ impl ManagementLive {
     /// The same, for the pane's own edits (a manual clear). Marks the store
     /// for saving.
     pub fn tracker_mut(&mut self, tab: TabId) -> Option<&mut Tracker> {
+        *self.edits.entry(tab).or_default() += 1;
         let t = self.trackers.get_mut(&tab)?;
         self.dirty = true;
         Some(t)
@@ -191,6 +211,7 @@ impl ManagementLive {
         let snap = LiveSnapshot::from_value(event);
         self.up.insert(tab);
         self.waiting.remove(&tab);
+        self.edited(tab);
         let tracker = self
             .trackers
             .entry(tab)
@@ -244,11 +265,14 @@ impl ManagementLive {
             }
             self.trackers.insert(tab, fresh);
             self.dirty = true;
+            self.edited(tab);
             self.refresh_soon();
             return;
         };
+        let mut edited = false;
         if config_dir.is_some() && tracker.config_dir != config_dir {
             tracker.config_dir = config_dir;
+            edited = true;
         }
         if let Some(sid) = session.as_deref() {
             let known = tracker.session_id.as_deref() == Some(sid)
@@ -261,12 +285,17 @@ impl ManagementLive {
                 }
                 tracker.set_session(sid);
                 self.dirty = true;
+                self.edited(tab);
                 self.refresh_soon();
                 return;
             }
         }
         let running = agent.is_some_and(|id| tracker.get(id).is_some_and(|r| r.running()));
+        if edited {
+            self.edited(tab);
+        }
         if !running {
+            self.look_soon.insert(tab);
             self.refresh_soon();
         }
     }
@@ -274,6 +303,12 @@ impl ManagementLive {
     /// Read the disk on the next tick.
     fn refresh_soon(&mut self) {
         self.last_refresh = Instant::now() - REFRESH_INTERVAL;
+    }
+
+    /// `tab`'s tracker is changed here: one refreshing off this thread is
+    /// out of date, and is dropped when it comes back.
+    fn edited(&mut self, tab: TabId) {
+        *self.edits.entry(tab).or_default() += 1;
     }
 
     /// The live sessions and when the claude running each started, from the
@@ -346,6 +381,7 @@ impl ManagementLive {
                     fresh.set_session(sid);
                     self.trackers.insert(tab, fresh);
                     self.dirty = true;
+                    self.edited(tab);
                 }
             }
             return;
@@ -368,6 +404,7 @@ impl ManagementLive {
             }
         }
         self.dirty = true;
+        self.edited(tab);
     }
 
     /// `tab` shows a background job now holding conversation `session` —
@@ -418,6 +455,7 @@ impl ManagementLive {
         let Some(tracker) = self.trackers.get_mut(&tab) else {
             self.trackers.insert(tab, fresh(config));
             self.dirty = true;
+            self.edited(tab);
             return;
         };
         let probe = tracker
@@ -444,6 +482,7 @@ impl ManagementLive {
             None => return,
         }
         self.dirty = true;
+        self.edited(tab);
     }
 
     /// `giverny manage clear-done` in `tab`: drop its Done rows (and hide the
@@ -455,6 +494,7 @@ impl ManagementLive {
             return;
         };
         let gone = tracker.clear_done(at_ms.unwrap_or(now).min(now));
+        *self.edits.entry(tab).or_default() += 1;
         tracing::info!("tab {tab:?}: {gone} Done row(s) cleared from the management panel");
         self.dirty = true;
     }
@@ -468,7 +508,8 @@ impl ManagementLive {
         self.waiting.retain(|id, _| tab_exists(*id));
         self.dirty |= self.trackers.len() != before;
 
-        if self.last_refresh.elapsed() >= REFRESH_INTERVAL {
+        self.take_refreshed();
+        if self.last_refresh.elapsed() >= REFRESH_INTERVAL && self.refreshing.is_none() {
             self.last_refresh = Instant::now();
             self.adopt_managers(&giverny_claude::feed::feed_dir());
             let now = now_ms();
@@ -477,17 +518,82 @@ impl ManagementLive {
                 .iter()
                 .map(|(id, t)| (*id, self.host_of(t)))
                 .collect();
+            let mut remote = Vec::new();
             for (id, host) in hosts {
+                let soon = self.look_soon.remove(&id);
+                let edits = self.edits.get(&id).copied().unwrap_or_default();
                 let Some(tracker) = self.trackers.get_mut(&id) else {
                     continue;
                 };
+                // An account inside WSL, read from Windows: every file op of
+                // a refresh is a round trip across the share, tens of them a
+                // tracker, which held this thread most of each second
+                // (giverny#567). Those refresh on a thread, on copies.
+                if tracker
+                    .config_dir
+                    .as_deref()
+                    .is_some_and(giverny_claude::wsl::is_wsl_path)
+                {
+                    let mut copy = tracker.clone();
+                    if soon {
+                        copy.look_soon();
+                    }
+                    remote.push((id, edits, host, copy));
+                    continue;
+                }
+                if soon {
+                    tracker.look_soon();
+                }
                 let before = signature(tracker);
                 tracker.refresh(host, now);
                 self.dirty |= signature(tracker) != before;
             }
+            if !remote.is_empty() {
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                let spawned = std::thread::Builder::new()
+                    .name("giverny worker tables".into())
+                    .spawn(move || {
+                        let done = remote
+                            .into_iter()
+                            .map(|(id, edits, host, mut tracker)| {
+                                tracker.refresh(host, now);
+                                (id, edits, tracker)
+                            })
+                            .collect();
+                        let _ = tx.send(done);
+                    });
+                if spawned.is_ok() {
+                    self.refreshing = Some(rx);
+                }
+            }
         }
         if self.dirty && self.last_save.elapsed() >= SAVE_INTERVAL {
             self.save();
+        }
+    }
+
+    /// Take back the trackers refreshed off this thread, each only if its
+    /// tab's tracker was not changed here meanwhile: one that was is
+    /// refreshed again at once, from what it is now.
+    fn take_refreshed(&mut self) {
+        let Some(rx) = &self.refreshing else { return };
+        let done = match rx.try_recv() {
+            Ok(done) => done,
+            Err(crossbeam_channel::TryRecvError::Empty) => return,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Vec::new(),
+        };
+        self.refreshing = None;
+        for (id, edits, fresh) in done {
+            if self.edits.get(&id).copied().unwrap_or_default() != edits {
+                self.refresh_soon();
+                continue;
+            }
+            let Some(tracker) = self.trackers.get_mut(&id) else {
+                continue;
+            };
+            let before = signature(tracker);
+            *tracker = fresh;
+            self.dirty |= signature(tracker) != before;
         }
     }
 
@@ -516,6 +622,7 @@ impl ManagementLive {
             fresh.set_session(&sid);
             self.trackers.insert(tab, fresh);
             self.dirty = true;
+            self.edited(tab);
         }
     }
 

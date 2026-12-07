@@ -241,13 +241,43 @@ pub fn subagents_dir(config_dir: &Path, parent_session: &str) -> Option<PathBuf>
 
 /// A parent session's own transcript: `projects/<munged cwd>/<session>.jsonl`,
 /// found by scanning project dirs as [`subagents_dir`] does.
+///
+/// For an account across the WSL share the scan costs a round trip per
+/// project, and the pane, the job watch and a tab's table each ask again and
+/// again (giverny#567): a transcript found is remembered (a session's never
+/// moves), and one not found is not looked for again for ten seconds.
 pub fn session_transcript(config_dir: &Path, session: &str) -> Option<PathBuf> {
-    std::fs::read_dir(config_dir.join("projects"))
-        .ok()?
-        .flatten()
-        .map(|e| e.path().join(format!("{session}.jsonl")))
-        .find(|p| p.is_file())
+    let find = || {
+        std::fs::read_dir(config_dir.join("projects"))
+            .ok()?
+            .flatten()
+            .map(|e| e.path().join(format!("{session}.jsonl")))
+            .find(|p| p.is_file())
+    };
+    if !crate::wsl::is_wsl_path(config_dir) {
+        return find();
+    }
+    type Found = HashMap<(PathBuf, String), Result<PathBuf, std::time::Instant>>;
+    static FOUND: std::sync::LazyLock<std::sync::Mutex<Found>> =
+        std::sync::LazyLock::new(Default::default);
+    let key = (config_dir.to_path_buf(), session.to_string());
+    match FOUND.lock().ok()?.get(&key) {
+        Some(Ok(path)) => return Some(path.clone()),
+        Some(Err(at)) if at.elapsed().as_millis() < u128::from(REMOTE_LOOK_EVERY_MS) => {
+            return None;
+        }
+        _ => {}
+    }
+    let found = find();
+    if let Ok(mut map) = FOUND.lock() {
+        map.insert(key, found.clone().ok_or_else(std::time::Instant::now));
+    }
+    found
 }
+
+/// How long a session whose `subagents/` dir was not found waits before it
+/// is looked for again, for an account across the WSL share (giverny#567).
+const REMOTE_LOOK_EVERY_MS: u64 = 10_000;
 
 /// Lines of a transcript's head the conversation's root can hide in.
 const ROOT_SCAN: usize = 500;
@@ -265,6 +295,25 @@ const ROOT_SCAN: usize = 500;
 /// with no record of its own yet — a session just switched to in the agents
 /// view holds only headers until its next turn.
 pub fn conversation_root(transcript: &Path) -> Option<String> {
+    // Across the WSL share a head read is round trips, asked for again and
+    // again; a root once found is the transcript's for good (giverny#567).
+    if !crate::wsl::is_wsl_path(transcript) {
+        return read_root(transcript);
+    }
+    static ROOTS: std::sync::LazyLock<std::sync::Mutex<HashMap<PathBuf, String>>> =
+        std::sync::LazyLock::new(Default::default);
+    if let Some(root) = ROOTS.lock().ok()?.get(transcript) {
+        return Some(root.clone());
+    }
+    let root = read_root(transcript)?;
+    if let Ok(mut map) = ROOTS.lock() {
+        map.insert(transcript.to_path_buf(), root.clone());
+    }
+    Some(root)
+}
+
+/// [`conversation_root`], read from the file.
+fn read_root(transcript: &Path) -> Option<String> {
     use std::io::BufRead;
     let file = std::fs::File::open(transcript).ok()?;
     for line in std::io::BufReader::new(file).lines().take(ROOT_SCAN) {
@@ -314,6 +363,42 @@ pub fn list_agent_ids(subagents_dir: &Path) -> Vec<String> {
                 .map(str::to_string)
         })
         .collect();
+    ids.sort();
+    ids
+}
+
+/// [`list_agent_ids`], noting each file's `(length, mtime)` the listing
+/// gave in `stats`: on Windows the listing carries them, so a `subagents/`
+/// dir across the WSL share costs one listing, not a stat per file too
+/// (giverny#567).
+fn list_agents_stat(
+    subagents_dir: &Path,
+    stats: &mut HashMap<PathBuf, (u64, Option<u64>)>,
+) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(subagents_dir) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("agent-") {
+            continue;
+        }
+        if let Ok(m) = e.metadata() {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64);
+            stats.insert(e.path(), (m.len(), mtime));
+        }
+        if let Some(id) = name
+            .strip_prefix("agent-")
+            .and_then(|n| n.strip_suffix(".jsonl"))
+        {
+            ids.push(id.to_string());
+        }
+    }
     ids.sort();
     ids
 }
@@ -1209,6 +1294,17 @@ pub struct Tracker {
     /// alone (messaged again, it is Running).
     #[serde(skip)]
     lens: HashMap<String, u64>,
+    /// An account inside WSL, read from Windows (giverny#567): when the
+    /// sessions not found yet are looked for again (epoch ms), as every look
+    /// lists `projects/` and tries each project across the share. Zero: at
+    /// the next refresh, as a new id or [`Tracker::look_soon`] asks.
+    #[serde(skip)]
+    look_after_ms: u64,
+    /// The same account's files as the last refresh's listing of each
+    /// `subagents/` dir gave them, `(length, mtime)` by path: a stat each
+    /// that costs nothing more, where [`file_stat`] is a 9P round trip.
+    #[serde(skip)]
+    listed: HashMap<PathBuf, (u64, Option<u64>)>,
     /// Workers whose Done rows were cleared by hand ([`Tracker::clear_done`]):
     /// not brought back by the disk or the live list unless they run again.
     #[serde(default)]
@@ -1373,6 +1469,29 @@ impl Tracker {
         }
         self.aliases.retain(|a| a != session_id);
         self.session_id = Some(session_id.to_string());
+        self.look_after_ms = 0;
+    }
+
+    /// Look for the sessions' `subagents/` dirs on the next refresh: a hook
+    /// says a worker started. Only an account read across the WSL share
+    /// waits between looks otherwise (giverny#567).
+    pub fn look_soon(&mut self) {
+        self.look_after_ms = 0;
+    }
+
+    /// Worker `id`'s transcript length at the last refresh: what a reader of
+    /// the same file can skip its own `stat` by.
+    pub fn transcript_len(&self, id: &str) -> Option<u64> {
+        self.lens.get(id).copied()
+    }
+
+    /// [`file_stat`], or for an account across the WSL share the listing's
+    /// answer when it had the file.
+    fn stat(&self, path: &Path) -> (u64, Option<u64>) {
+        match self.listed.get(path) {
+            Some(stat) => *stat,
+            None => file_stat(path),
+        }
     }
 
     fn row_mut(&mut self, id: &str, stage: Stage) -> &mut SubagentRow {
@@ -1489,15 +1608,22 @@ impl Tracker {
         let Some(config) = self.config_dir.clone() else {
             return;
         };
+        // Across the WSL share every file op is a round trip (giverny#567).
+        let remote = crate::wsl::is_wsl_path(&config);
         // Resolve each session's dir once; one not found yet (no worker
-        // spawned so far) is looked for again next time.
+        // spawned so far) is looked for again next time — across the share,
+        // ten seconds on unless a new id or a worker's hook says sooner.
         let sessions: Vec<String> = self
             .session_id
             .iter()
             .chain(self.aliases.iter())
             .filter(|s| !self.resolved.contains(s))
+            .filter(|_| !remote || now_ms >= self.look_after_ms)
             .cloned()
             .collect();
+        if remote && !sessions.is_empty() {
+            self.look_after_ms = now_ms + REMOTE_LOOK_EVERY_MS;
+        }
         for sid in sessions {
             if let Some(dir) = subagents_dir(&config, &sid) {
                 if let Some(parent) = dir.parent().and_then(Path::parent) {
@@ -1520,8 +1646,16 @@ impl Tracker {
             }
         }
         let dirs = self.dirs.clone();
+        if remote {
+            self.listed.clear();
+        }
         for dir in &dirs {
-            for id in list_agent_ids(dir) {
+            let ids = if remote {
+                list_agents_stat(dir, &mut self.listed)
+            } else {
+                list_agent_ids(dir)
+            };
+            for id in ids {
                 let host = Host {
                     started_ms: host_started_ms,
                     now_ms,
@@ -1540,7 +1674,7 @@ impl Tracker {
     /// The meta of worker `id`, read again only when its file changed, and
     /// that file's mtime.
     fn meta_of(&mut self, dir: &Path, id: &str) -> (AgentMeta, Option<u64>) {
-        let stat = file_stat(&dir.join(format!("agent-{id}.meta.json")));
+        let stat = self.stat(&dir.join(format!("agent-{id}.meta.json")));
         match self.metas.get(id) {
             Some((seen, meta)) if *seen == stat && stat.1.is_some() => (meta.clone(), stat.1),
             _ => {
@@ -1554,7 +1688,7 @@ impl Tracker {
     /// One worker of [`Tracker::refresh`].
     fn refresh_agent(&mut self, dir: &Path, id: &str, notified: Option<&Completion>, host: Host) {
         let path = agent_transcript(dir, id);
-        let (len, written) = file_stat(&path);
+        let (len, written) = self.stat(&path);
         let before = self.lens.insert(id.to_string(), len);
         let grew = before.filter(|&b| len > b);
         let row = self.rows.iter().find(|r| r.id == id);

@@ -364,7 +364,12 @@ pub type Logs = HashMap<String, WorkerLog>;
 /// Follow each worker's transcript: a new one is read whole once, a known
 /// one only for what was appended (a `stat` when nothing was). Workers no
 /// longer listed are forgotten.
-pub fn poll_logs(logs: &mut Logs, live: &[SubagentRow]) {
+///
+/// A transcript across the WSL share whose length the tracker's last
+/// refresh saw (`lens`) and that was read to there is not opened at all:
+/// the `stat` alone is a round trip, once a second for every row of every
+/// pane, on the UI thread (giverny#567).
+pub fn poll_logs(logs: &mut Logs, live: &[SubagentRow], lens: impl Fn(&str) -> Option<u64>) {
     logs.retain(|id, _| live.iter().any(|l| &l.id == id));
     for l in live {
         let Some(path) = &l.transcript else { continue };
@@ -373,6 +378,12 @@ pub fn poll_logs(logs: &mut Logs, live: &[SubagentRow]) {
             .or_insert_with(|| WorkerLog::new(path));
         if log.path() != path {
             *log = WorkerLog::new(path);
+        }
+        if log.read_to() > 0
+            && lens(&l.id) == Some(log.read_to())
+            && giverny_claude::wsl::is_wsl_path(path)
+        {
+            continue;
         }
         log.poll();
     }
@@ -433,7 +444,9 @@ impl Views {
                 tracker.config_dir.as_deref(),
             );
             if std::mem::take(&mut view.logs_due) {
-                poll_logs(&mut view.logs, tracker.rows());
+                poll_logs(&mut view.logs, tracker.rows(), |id| {
+                    tracker.transcript_len(id)
+                });
             }
             // Worked out from the rows the pane draws: a session with
             // nothing drawn has nothing to be told (giverny#357).
@@ -955,10 +968,7 @@ pub fn with_cmds(mut feed: Feed, sessions: &[&str], now_ms: u64) -> Feed {
         row.cmd_ended_ms = match &row.cmd {
             Some(c) => {
                 let seen = *gone.entry((row.key.clone(), c.pid)).or_insert(now_ms);
-                let wrote = row
-                    .log
-                    .as_deref()
-                    .and_then(giverny_claude::manage_cmd::modified_ms);
+                let wrote = row.log.as_deref().and_then(log_written_ms);
                 Some(wrote.unwrap_or(seen).min(seen))
             }
             None => row
@@ -973,6 +983,31 @@ pub fn with_cmds(mut feed: Feed, sessions: &[&str], now_ms: u64) -> Feed {
     // landed (giverny#562).
     feed.rows.retain(|r| !r.call || r.cmd_running);
     feed
+}
+
+/// When a row's command log was last written ([`manage_cmd::modified_ms`]).
+/// [`with_cmds`] asks every frame; a log across the WSL share is a round
+/// trip each time, on the UI thread, so its answer is kept for a
+/// [`CMDS_EVERY`] (giverny#567).
+///
+/// [`manage_cmd::modified_ms`]: giverny_claude::manage_cmd::modified_ms
+fn log_written_ms(log: &Path) -> Option<u64> {
+    if !giverny_claude::wsl::is_wsl_path(log) {
+        return giverny_claude::manage_cmd::modified_ms(log);
+    }
+    type Wrote = HashMap<PathBuf, (Instant, Option<u64>)>;
+    static WROTE: Mutex<Option<Wrote>> = Mutex::new(None);
+    let mut wrote = WROTE.lock().unwrap_or_else(|p| p.into_inner());
+    let wrote = wrote.get_or_insert_with(HashMap::new);
+    if let Some((at, ms)) = wrote.get(log)
+        && at.elapsed() < CMDS_EVERY
+    {
+        return *ms;
+    }
+    let ms = giverny_claude::manage_cmd::modified_ms(log);
+    wrote.retain(|_, (at, _)| at.elapsed() < CMDS_EVERY * 60);
+    wrote.insert(log.to_path_buf(), (Instant::now(), ms));
+    ms
 }
 
 /// How a row's own command ended ([`Unworked::Finished`]'s `how`): a `run`
@@ -3359,7 +3394,9 @@ pub fn show(
         return (None, None);
     }
     if std::mem::take(&mut view.logs_due) {
-        poll_logs(&mut view.logs, tracker.rows());
+        poll_logs(&mut view.logs, tracker.rows(), |id| {
+            tracker.transcript_len(id)
+        });
     }
     let mut table = build_with(
         feed,
