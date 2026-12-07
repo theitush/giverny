@@ -730,6 +730,11 @@ pub fn gist(cmd: &str) -> String {
         .is_some_and(|f| INTERPRETERS.contains(&base(f)));
     for (i, w) in words.iter().enumerate() {
         let path = w.contains('/') && !interpreter;
+        // `python -m pytest`: the module is what runs (giverny#564).
+        if interpreter && i == 1 && w == "-m" {
+            out.push("-m");
+            continue;
+        }
         if i > 0 && (w.starts_with('-') || is_redirect(w) || path || out.len() >= 3) {
             break;
         }
@@ -1144,6 +1149,31 @@ mod tests {
 
     const T0: u64 = 1_790_000_000_000;
     const MIN: u64 = 60_000;
+
+    /// A command is named past its setup and wrappers (giverny#476), and a
+    /// `python -m` run by its module (giverny#564).
+    #[test]
+    fn a_command_is_named_past_its_setup() {
+        let cases = [
+            (
+                "cd ~/poly; T=/tmp/x; npx wrangler deploy > $T/d.log 2>&1; echo $?",
+                "wrangler deploy",
+            ),
+            ("cd ~/w && cargo build --release", "cargo build"),
+            (
+                ".venv/bin/python -m pytest backtest/tests -q",
+                "python -m pytest",
+            ),
+            (
+                "giverny-manage run bt -- .venv/bin/python run.py --days 3",
+                "python run.py",
+            ),
+            ("node ofer/sim.mjs", "node sim.mjs"),
+        ];
+        for (cmd, name) in cases {
+            assert_eq!(gist(cmd), name, "{cmd}");
+        }
+    }
 
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("giverny-bg-{name}-{}", std::process::id()));

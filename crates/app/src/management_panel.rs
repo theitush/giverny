@@ -931,6 +931,15 @@ pub fn with_cmds(mut feed: Feed, sessions: &[&str], now_ms: u64) -> Feed {
         let run = runs.iter().find(|(t, _)| *t == row.key);
         let cmd_alive = row.cmd.as_ref().is_some_and(|c| c.alive());
         row.cmd_running = run.is_some() || cmd_alive;
+        // What it runs, for NOW (giverny#564).
+        if !row.call {
+            row.running_cmd = run.and_then(|(_, r)| r.cmd.clone()).or_else(|| {
+                row.cmd
+                    .as_ref()
+                    .filter(|_| cmd_alive)
+                    .and_then(|c| c.line.clone())
+            });
+        }
         // A Bash call's row (giverny#562): its shell, else its record.
         if row.call {
             row.cmd_running = match &row.cmd {
@@ -2369,12 +2378,11 @@ fn format_row(
                     Some(e) => format!("{how} {}", clock_at(e, now_ms, &clock.tz)),
                     None => how.to_string(),
                 },
-                Some(Unworked::Finished { ended_ms, .. }) => {
-                    turn_ended(ended_ms, waiting, now_ms, &clock.tz)
-                }
-                // Its own command runs, no worker on it (giverny#545).
+                Some(Unworked::Finished { how, .. }) => turn_ended(how, waiting),
+                // Its own command runs, no worker on it (giverny#545): the
+                // command (giverny#564).
                 None if l.is_none() && f.is_some_and(FeedRow::own_command_runs) => {
-                    CMD_RUNS.to_string()
+                    f.map_or_else(|| CMD_RUNS.to_string(), command_now)
                 }
                 _ => l
                     .filter(|l| l.running())
@@ -2443,7 +2451,10 @@ fn format_row(
                     w
                 }
                 None if f.is_some_and(FeedRow::own_command_runs) => {
-                    "no worker; its own command runs — click to see its output".into()
+                    match f.and_then(|f| f.running_cmd.as_deref()) {
+                        Some(c) => format!("no worker; it runs `{c}` — click to see its output"),
+                        None => "no worker; its own command runs — click to see its output".into(),
+                    }
                 }
                 None if f.is_some_and(|f| f.cmd_ended_ms.is_some()) => {
                     "no worker; its own command ran".into()
@@ -3045,24 +3056,32 @@ fn asleep_why(
 
 /// A paused row's hover: `paused since 15:10: <note>`, else why its
 /// clock stands.
-/// NOW of a Running row whose worker ended its turn (giverny#471): when,
-/// and the wait it marked, if any — `turn ended 11:41 · waiting: machine
-/// time`.
-fn turn_ended(
-    ended_ms: Option<u64>,
-    waiting: Option<(u64, Option<&str>)>,
-    now_ms: u64,
-    tz: &jiff::tz::TimeZone,
-) -> String {
-    let ended = match ended_ms {
-        Some(e) => format!("turn ended {}", clock_at(e, now_ms, tz)),
-        None => "turn ended".into(),
-    };
+/// NOW of a Running row whose worker ended its turn (giverny#471,
+/// giverny#564): `landing`, its manager's to land; `waiting: machine time`
+/// when the worker marked a wait, as it is not done; its end (`failed`)
+/// when it did not finish. When it ended is in the hover.
+fn turn_ended(how: &str, waiting: Option<(u64, Option<&str>)>) -> String {
     match waiting {
-        Some((_, Some(n))) if !n.trim().is_empty() => format!("{ended} · waiting: {}", n.trim()),
-        Some(_) => format!("{ended} · waiting"),
-        None => ended,
+        Some((_, Some(n))) if !n.trim().is_empty() => format!("waiting: {}", n.trim()),
+        Some(_) => "waiting".into(),
+        None if how == "finished" => LANDING.into(),
+        None => how.into(),
     }
+}
+
+/// NOW of a Running row whose worker finished, for its manager to land
+/// (giverny#564).
+pub const LANDING: &str = "landing";
+
+/// NOW of a row whose own command runs (giverny#564): the command, named
+/// past its setup as an asleep worker's shell is (`cd x && .venv/bin/python
+/// a.py` → `python a.py`), else [`CMD_RUNS`].
+fn command_now(f: &FeedRow) -> String {
+    f.running_cmd
+        .as_deref()
+        .map(bg_shells::gist)
+        .filter(|g| !g.trim().is_empty())
+        .unwrap_or_else(|| CMD_RUNS.to_string())
 }
 
 /// The hover's line for a worker's open wait (giverny#471).
@@ -4271,7 +4290,7 @@ mod tests {
             feed(&format!(
                 r#"{{"version":1,"session":"s","writer":"giverny/manage","rows":[
                     {{"key":"build","stage":"running","started":{},"eta_s":1200,
-                      "cmd":{{"pid":{pid},"started":{}}}}},
+                      "cmd":{{"pid":{pid},"line":"cd ~/w && cargo build --release","started":{}}}}},
                     {{"key":"note","stage":"running","started":{},"eta_s":600}}]}}"#,
                 T0 - 5 * 60_000,
                 T0 - 5 * 60_000,
@@ -4305,7 +4324,16 @@ mod tests {
             "only the command's row, not the bare note"
         );
         assert_eq!(t.lines[0].stage, Stage::Running);
-        assert_eq!(t.lines[0].now, CMD_RUNS);
+        // NOW names the command, past its setup (giverny#564).
+        assert_eq!(t.lines[0].now, "cargo build");
+        assert!(
+            t.lines[0]
+                .why
+                .iter()
+                .any(|w| w.contains("`cd ~/w && cargo build --release`")),
+            "the hover has it whole: {:?}",
+            t.lines[0].why
+        );
         let ended = with_cmds(row(4_194_400), &[], T0);
         assert!(!feed::runs_own(&ended));
         assert!(table(&ended).is_empty());
@@ -4359,12 +4387,28 @@ mod tests {
         assert_eq!(t.lines[0].stage, Stage::Running);
         assert_eq!(t.lines[0].id, "$ python·AbCd");
         assert_eq!(t.lines[0].title, "Build the day files");
+        // NOW is the command, without its estimate (giverny#564).
+        assert_eq!(t.lines[0].now, "python sim.py");
         // Its shell gone: the row goes, never Finished to land.
         let ended = with_cmds(feed_of(&call(Some(4_194_400), true)), &[], T0);
         assert!(ended.rows.is_empty());
         // A foreground call runs while its record says so.
         let fg = with_cmds(feed_of(&call(None, false)), &[], T0);
         assert_eq!(table(&fg).lines.len(), 1);
+        assert_eq!(table(&fg).lines[0].now, "python sim.py");
+    }
+
+    /// A finished worker's row reads `landing`, not when its turn ended;
+    /// one with a wait open reads the wait (giverny#564).
+    #[test]
+    fn a_finished_workers_row_reads_landing() {
+        assert_eq!(turn_ended("finished", None), LANDING);
+        assert_eq!(
+            turn_ended("finished", Some((T0, Some(" machine time ")))),
+            "waiting: machine time"
+        );
+        assert_eq!(turn_ended("finished", Some((T0, None))), "waiting");
+        assert_eq!(turn_ended("failed", None), "failed");
     }
 
     #[test]

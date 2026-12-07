@@ -703,6 +703,7 @@ pub fn row(c: &Call, now: u64) -> Option<FeedRow> {
         started_ms: Some(c.started_ms),
     });
     r.log = c.log.as_deref().map(PathBuf::from);
+    r.running_cmd = Some(first_line(bare(&c.cmd), 200));
     r.call_until_ms = Some(if c.background {
         c.started_ms.saturating_add(BG_KEEP_MS)
     } else {

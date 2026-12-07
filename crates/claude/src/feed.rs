@@ -199,6 +199,10 @@ pub struct FeedRow {
     /// its last `run`'s since it started. Set by the pane; never in the
     /// feed file.
     pub cmd_ended_ms: Option<u64>,
+    /// The command it runs now, with no worker (giverny#564): its `run`'s,
+    /// its `cmd`'s line, or its Bash call's. What NOW shows. Set by the
+    /// pane and [`crate::calls`]; never in the feed file.
+    pub running_cmd: Option<String>,
     /// When the worker's end its manager was told to land was
     /// ([`crate::manage_chores`], `land_nudged`).
     pub land_nudged_ms: Option<u64>,
@@ -586,6 +590,7 @@ fn parse_row(v: &Value) -> Option<FeedRow> {
         log: str_field(v, "log").map(PathBuf::from),
         cmd_running: false,
         cmd_ended_ms: None,
+        running_cmd: None,
         land_nudged_ms: millis_field(v, "land_nudged"),
         start_nudged_ms: millis_field(v, "start_nudged"),
         worker_nudged_ms: millis_field(v, "worker_nudged"),
