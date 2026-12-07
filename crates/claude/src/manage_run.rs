@@ -408,6 +408,9 @@ pub struct Opts {
     pub stop: Option<&'static AtomicI32>,
     /// How long the scope's processes have between SIGTERM and SIGKILL.
     pub stop_grace: Duration,
+    /// Keep the command's output in its row's log as well
+    /// ([`crate::run_log`], giverny#568), passing it on unchanged.
+    pub tee: bool,
 }
 
 /// The signal `run` caught while its scope ran (0: none).
@@ -431,15 +434,8 @@ pub fn run(
         hold: user_cap::active(),
         stop: Some(&CAUGHT),
         stop_grace: STOP_GRACE,
+        tee: true,
     };
-    // Where the command's output goes, when a file: the row's page shows
-    // its tail, so a manager's own command needs no worker to follow it
-    // (giverny#545). The command inherits this output.
-    if let Some(log) = crate::manage_cmd::stdout_file() {
-        manage::edit_row(dir, session, task, |row| {
-            row.insert("log".into(), json!(log.to_string_lossy()));
-        });
-    }
     run_with(dir, ledger, session, task, flags, cap, opts)
 }
 
@@ -491,7 +487,22 @@ pub fn run_with(
             session.to_string(),
             opts.heartbeat_every,
         );
-        let m = execute(ledger, session, task, &cap, limit, &flags.command, opts);
+        // The row's page shows what ran and its output (giverny#545, #568),
+        // so a manager's own command needs no worker to follow it.
+        let log = opts
+            .tee
+            .then(|| start_log(dir, session, task, &flags.command))
+            .flatten();
+        let m = execute(
+            ledger,
+            session,
+            task,
+            &cap,
+            limit,
+            &flags.command,
+            opts,
+            log,
+        );
         drop(hb);
         m.map(|m| (m, cap))
     })();
@@ -841,9 +852,59 @@ fn stats_path(ledger: &Path) -> Result<PathBuf, String> {
     )))
 }
 
+/// The row's log, opened for this run, with the row told what runs
+/// (`log`, `run`: [`crate::run_log`], giverny#568). `None` when the task
+/// has no row in this session (nothing would show it) or the log cannot be
+/// written: the command runs as it would have, its output only passed on.
+fn start_log(dir: &Path, session: &str, task: &str, cmd: &[String]) -> Option<std::fs::File> {
+    use crate::run_log;
+    let now = manage::now_ms();
+    let feed = manage::file_for(dir, session);
+    let path = run_log::log_file(&run_log::logs_dir(dir, &feed), task);
+    let line = run_log::line_of(cmd);
+    let when = jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S").to_string();
+    let existed = path.exists();
+    let file = match run_log::open(&path, &line, &when) {
+        Ok(f) => f,
+        Err(e) => {
+            say(
+                task,
+                &format!("could not keep its output in {}: {e}", path.display()),
+            );
+            return None;
+        }
+    };
+    let transcript = crate::continuation::config_dir()
+        .and_then(|c| crate::subagents::session_transcript(&c, session));
+    let started = run_log::Started {
+        cmd: line,
+        started_ms: now,
+        session: session.to_string(),
+        by: crate::names::shown(dir, session, transcript.as_deref()),
+        transcript,
+        cwd: std::env::current_dir().ok(),
+    };
+    let on_row = manage::edit_row(dir, session, task, |row| {
+        row.insert("log".into(), json!(path.to_string_lossy()));
+        row.insert("run".into(), started.to_json(&manage::stamp));
+    });
+    if !on_row {
+        if !existed {
+            let _ = std::fs::remove_file(&path);
+            if let Some(d) = path.parent() {
+                let _ = std::fs::remove_dir(d);
+            }
+        }
+        return None;
+    }
+    Some(file)
+}
+
 /// Run `cmd` under `cap` and measure it. A scope systemd would not make
 /// falls back to running plain, held by Giverny itself where it holds the
-/// limits (macOS: [`crate::user_cap`]) under `limit`.
+/// limits (macOS: [`crate::user_cap`]) under `limit`. With a `log`, the
+/// command's output goes through `run` into it as well ([`crate::run_log`]).
+#[allow(clippy::too_many_arguments)]
 fn execute(
     ledger: &Path,
     session: &str,
@@ -852,7 +913,9 @@ fn execute(
     limit: user_cap::Ceiling,
     cmd: &[String],
     opts: Opts,
+    log: Option<std::fs::File>,
 ) -> Result<Measured, String> {
+    let log_for = || log.as_ref().and_then(|f| f.try_clone().ok());
     if let Mode::Systemd { expand_flag } = opts.mode {
         let shim = shim_path(ledger)?;
         let stats = stats_path(ledger)?;
@@ -896,6 +959,7 @@ fn execute(
             "systemd-run",
             opts.ignore_signals,
             stop.as_mut(),
+            log_for(),
             |_| (),
         )
         .map(|w| w.0);
@@ -1010,9 +1074,18 @@ fn execute(
     #[cfg(unix)]
     let catching = (opts.ignore_signals && stop.is_some()).then(CatchSignals::new);
     let t = task.to_string();
-    let waited = spawn_wait(&mut c, &cmd[0], opts.ignore_signals, stop.as_mut(), |pid| {
-        held.map(|ceiling| user_cap::RunGuard::start(pid, ceiling, hold_cpu, move |s| say(&t, s)))
-    });
+    let waited = spawn_wait(
+        &mut c,
+        &cmd[0],
+        opts.ignore_signals,
+        stop.as_mut(),
+        log_for(),
+        |pid| {
+            held.map(|ceiling| {
+                user_cap::RunGuard::start(pid, ceiling, hold_cpu, move |s| say(&t, s))
+            })
+        },
+    );
     #[cfg(unix)]
     drop(catching);
     let (w, guard) = waited?;
@@ -1067,15 +1140,24 @@ struct Waited {
 /// is reaped.
 /// With `stop`, the wait polls it, and once it has stopped the scope (or
 /// the command's tree) it sees that empty (or killed) before returning.
+/// With a `log`, the child's stdout and stderr come through `run`, which
+/// passes them on and keeps them there too ([`crate::run_log::Tee`]).
 fn spawn_wait<G, S: Stop>(
     c: &mut Command,
     what: &str,
     ignore_signals: bool,
     stop: Option<&mut S>,
+    log: Option<std::fs::File>,
     watch: impl FnOnce(u32) -> G,
 ) -> Result<(Waited, G), String> {
+    use std::process::Stdio;
+    if log.is_some() {
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
     let t0 = Instant::now();
     let mut child = c.spawn().map_err(|e| format!("{what}: {e}"))?;
+    let tee =
+        log.map(|log| crate::run_log::Tee::start(child.stdout.take(), child.stderr.take(), log));
     let watching = watch(child.id());
     #[cfg(unix)]
     {
@@ -1111,6 +1193,9 @@ fn spawn_wait<G, S: Stop>(
             s.finish();
         }
         let wall_ms = t0.elapsed().as_millis() as u64;
+        if let Some(t) = tee {
+            t.finish();
+        }
         let (exit, signal) = if libc::WIFEXITED(status) {
             (libc::WEXITSTATUS(status), None)
         } else if libc::WIFSIGNALED(status) {
@@ -1143,6 +1228,9 @@ fn spawn_wait<G, S: Stop>(
     {
         let _ = (ignore_signals, stop);
         let st = child.wait().map_err(|e| format!("{what}: wait: {e}"))?;
+        if let Some(t) = tee {
+            t.finish();
+        }
         Ok((
             Waited {
                 exit: st.code().unwrap_or(1),
@@ -1622,6 +1710,8 @@ pub fn record_usage(
     u.insert("cpu_s".into(), json!(cpu_s));
     let wall_s = get(&u, "wall_s") + m.wall_ms.div_ceil(1000);
     u.insert("wall_s".into(), json!(wall_s));
+    // What the row's page says of its last run (giverny#568).
+    u.insert("last_wall_ms".into(), json!(m.wall_ms));
     u.insert(
         "oom_kills".into(),
         json!(get(&u, "oom_kills") + m.oom_kills),

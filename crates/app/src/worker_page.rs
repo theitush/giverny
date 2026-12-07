@@ -38,6 +38,8 @@
 //! top.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, Key, Rect};
@@ -144,83 +146,206 @@ const LOG_TAIL_BYTES: u64 = 64 * 1024;
 /// How many of its last lines the page shows.
 const LOG_TAIL_LINES: usize = 400;
 
-/// A row's own command's output (giverny#545), as the page shows it: its
-/// last lines, re-read as the file grows while the command runs.
+/// A row's own command (giverny#545, #568), as the page shows it: what it
+/// is, at a glance ([`crate::management_panel::run_head`], kept up to date
+/// from the pane's row each frame, [`WorkerPage::sync_row`]), then the
+/// last lines of its output, re-read as the file grows while it runs.
+///
+/// The file is read on a thread of its own, never on the UI thread: the
+/// Windows app reads a log in WSL across `\\wsl.localhost`, a round trip
+/// a file operation (giverny#567). The page only takes what the thread
+/// last read.
 pub struct LogView {
-    pub path: PathBuf,
+    /// No path: no output was kept for the command.
+    pub path: Option<PathBuf>,
     /// The command still runs: the file is followed.
     pub live: bool,
+    head: Vec<String>,
     lines: Vec<String>,
     /// Why the file could not be read, when it could not.
     error: Option<String>,
-    /// The file's length and last write when it was last read.
-    seen: Option<(u64, std::time::SystemTime)>,
-    polled: Instant,
+    /// The thread has read the file once.
+    loaded: bool,
+    reader: Option<LogReader>,
+}
+
+/// What the log's thread read.
+enum LogRead {
+    Lines(Vec<String>),
+    Error(String),
+}
+
+/// The thread that reads a log, and how to tell it the command still runs
+/// or that the page has gone.
+struct LogReader {
+    rx: crossbeam_channel::Receiver<LogRead>,
+    live: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for LogReader {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// How often the log's thread looks at a log whose command has ended: a
+/// new run of the row's task appends to it.
+const LOG_IDLE_POLL: Duration = Duration::from_secs(2);
+/// How often it looks at a running command's log across the WSL share.
+const LOG_WSL_POLL: Duration = Duration::from_secs(1);
+
+impl LogReader {
+    fn start(path: PathBuf, live: bool) -> Option<LogReader> {
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let live = Arc::new(AtomicBool::new(live));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (l, st) = (live.clone(), stop.clone());
+        let wsl = giverny_claude::wsl::is_wsl_path(&path);
+        std::thread::Builder::new()
+            .name("giverny log page".into())
+            .spawn(move || {
+                let mut seen = None;
+                let mut said_error: Option<String> = None;
+                while !st.load(Ordering::Relaxed) {
+                    let read = match read_tail(&path, &mut seen) {
+                        Ok(None) => None,
+                        Ok(Some(lines)) => {
+                            said_error = None;
+                            Some(LogRead::Lines(lines))
+                        }
+                        Err(err) => {
+                            let msg = format!("Could not read {}: {err}", path.display());
+                            (said_error.as_deref() != Some(msg.as_str())).then(|| {
+                                said_error = Some(msg.clone());
+                                // Read again in full once it can be.
+                                seen = None;
+                                LogRead::Error(msg)
+                            })
+                        }
+                    };
+                    if let Some(r) = read
+                        && tx.send(r).is_err()
+                    {
+                        return;
+                    }
+                    let every = match (l.load(Ordering::Relaxed), wsl) {
+                        (false, _) => LOG_IDLE_POLL,
+                        (true, true) => LOG_WSL_POLL,
+                        (true, false) => POLL,
+                    };
+                    let until = Instant::now() + every;
+                    while Instant::now() < until && !st.load(Ordering::Relaxed) {
+                        std::thread::sleep(POLL.min(every));
+                    }
+                }
+            })
+            .ok()?;
+        Some(LogReader { rx, live, stop })
+    }
+}
+
+/// The last lines of the log at `path`, when its length or last write
+/// changed since `seen` (which it updates).
+fn read_tail(
+    path: &std::path::Path,
+    seen: &mut Option<(u64, std::time::SystemTime)>,
+) -> std::io::Result<Option<Vec<String>>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let meta = f.metadata()?;
+    let mark = (meta.len(), meta.modified()?);
+    if *seen == Some(mark) {
+        return Ok(None);
+    }
+    *seen = Some(mark);
+    let from = meta.len().saturating_sub(LOG_TAIL_BYTES);
+    f.seek(SeekFrom::Start(from))?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)?;
+    Ok(Some(log_lines(&buf, from > 0)))
 }
 
 impl LogView {
-    fn new(path: PathBuf, live: bool) -> Self {
-        let mut v = LogView {
+    fn new(path: Option<PathBuf>, live: bool, head: Vec<String>) -> Self {
+        let reader = path.clone().and_then(|p| LogReader::start(p, live));
+        LogView {
             path,
             live,
+            head,
             lines: Vec::new(),
             error: None,
-            seen: None,
-            polled: Instant::now(),
-        };
-        v.poll();
-        v
-    }
-
-    /// Read the file's end again if it changed. True when the lines did.
-    fn poll(&mut self) -> bool {
-        use std::io::{Read, Seek, SeekFrom};
-        self.polled = Instant::now();
-        let read = (|| -> std::io::Result<Option<Vec<String>>> {
-            let mut f = std::fs::File::open(&self.path)?;
-            let meta = f.metadata()?;
-            let mark = (meta.len(), meta.modified()?);
-            if self.seen == Some(mark) {
-                return Ok(None);
-            }
-            self.seen = Some(mark);
-            let from = meta.len().saturating_sub(LOG_TAIL_BYTES);
-            f.seek(SeekFrom::Start(from))?;
-            let mut buf = Vec::new();
-            f.read_to_end(&mut buf)?;
-            Ok(Some(log_lines(&buf, from > 0)))
-        })();
-        match read {
-            Ok(None) => false,
-            Ok(Some(lines)) => {
-                self.error = None;
-                let changed = lines != self.lines;
-                self.lines = lines;
-                changed
-            }
-            Err(err) => {
-                let msg = format!("Could not read {}: {err}", self.path.display());
-                let changed = self.error.as_deref() != Some(msg.as_str());
-                self.error = Some(msg);
-                changed
-            }
+            loaded: false,
+            reader,
         }
     }
 
-    fn rows(&self) -> Vec<Row> {
-        let head = if self.live {
-            format!("output of its command, followed: {}", self.path.display())
-        } else {
-            format!(
-                "output of its command, which has ended: {}",
-                self.path.display()
-            )
+    /// Take what the thread read since. True when the lines did change.
+    fn poll(&mut self) -> bool {
+        let Some(reader) = &self.reader else {
+            return false;
         };
-        let mut rows = vec![Row::one(Tone::Dim, format!("  {head}"))];
+        // The thread sends only what changed.
+        let mut changed = false;
+        while let Ok(read) = reader.rx.try_recv() {
+            self.loaded = true;
+            changed = true;
+            match read {
+                LogRead::Lines(lines) => {
+                    self.error = None;
+                    self.lines = lines;
+                }
+                LogRead::Error(msg) => self.error = Some(msg),
+            }
+        }
+        changed
+    }
+
+    /// The pane's row as of this frame: its head, and whether its command
+    /// runs. True when the page changed.
+    fn sync(&mut self, head: &[String], live: bool) -> bool {
+        if let Some(r) = &self.reader {
+            r.live.store(live, Ordering::Relaxed);
+        }
+        let changed = self.head != head || self.live != live;
+        if changed {
+            self.head = head.to_vec();
+            self.live = live;
+        }
+        changed
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        let mut rows: Vec<Row> = self
+            .head
+            .iter()
+            .map(|h| {
+                let (label, value) = h.split_at(h.len().min(10));
+                let mut row = Row::one(Tone::Dim, format!("  {label}"));
+                row.spans.push(transcript::Span {
+                    tone: Tone::Plain,
+                    text: value.to_string(),
+                });
+                row
+            })
+            .collect();
+        let head = match (&self.path, self.live) {
+            (None, _) => "no output was kept for this command".to_string(),
+            (Some(p), true) => format!("output, followed: {}", p.display()),
+            (Some(p), false) => format!("output: {}", p.display()),
+        };
+        let mut title = Row::one(Tone::Dim, format!("  {head}"));
+        title.starts = !rows.is_empty();
+        rows.push(title);
+        if self.path.is_none() {
+            return rows;
+        }
         if let Some(err) = &self.error {
             let mut row = Row::one(Tone::Error, format!("  {err}"));
             row.starts = true;
             rows.push(row);
+        } else if !self.loaded {
+            rows.push(Row::one(Tone::Dim, "  (reading it…)"));
         } else if self.lines.is_empty() {
             rows.push(Row::one(Tone::Dim, "  (no output yet)"));
         }
@@ -336,10 +461,32 @@ impl WorkerPage {
         Self::with(tab, title, Content::Transcript(Box::new(view)))
     }
 
-    /// The tail of a row's own command's output (giverny#545), opened at
-    /// its end and followed while `live`.
-    pub fn log(tab: TabId, title: String, path: PathBuf, live: bool) -> Self {
-        Self::with(tab, title, Content::Log(Box::new(LogView::new(path, live))))
+    /// A row's own command (giverny#545, #568): `head`, what it is, then
+    /// the tail of its output, opened at its end and followed while `live`.
+    pub fn log(
+        tab: TabId,
+        title: String,
+        path: Option<PathBuf>,
+        live: bool,
+        head: Vec<String>,
+    ) -> Self {
+        Self::with(
+            tab,
+            title,
+            Content::Log(Box::new(LogView::new(path, live, head))),
+        )
+    }
+
+    /// The pane's row for this page as of this frame (giverny#568): a
+    /// command's page follows its head (CPU and memory, its end) and
+    /// whether it runs.
+    pub fn sync_row(&mut self, click: &RowClick) {
+        if let Content::Log(v) = &mut self.content
+            && self.row.as_ref().is_some_and(|r| r.same_row(click))
+            && v.sync(&click.run_head, click.cmd_running)
+        {
+            self.generation += 1;
+        }
     }
 
     /// Rows in the transcript's look: a brief as the prompt it will be.
@@ -503,7 +650,8 @@ impl WorkerPage {
     fn follow(&mut self) -> bool {
         let changed = match &mut self.content {
             Content::Transcript(v) => v.polled.elapsed() >= POLL && v.poll(),
-            Content::Log(v) if v.live => v.polled.elapsed() >= POLL && v.poll(),
+            // Only takes what the log's thread read: cheap every frame.
+            Content::Log(v) => v.poll(),
             _ => return false,
         };
         if changed {
@@ -966,6 +1114,46 @@ mod tests {
             vec!["first", "green", "100%", "    done"]
         );
         assert_eq!(log_lines(b"one\ntwo", false), vec!["one", "two"]);
+    }
+
+    /// giverny#568: the page says what the command is before any output,
+    /// then its output's tail, read on the log's own thread.
+    #[test]
+    fn a_commands_page_heads_its_output() {
+        let head = vec!["command   make".to_string(), "why       acme#1".to_string()];
+        let none = LogView::new(None, true, head.clone());
+        let text: Vec<String> = none.rows().iter().map(Row::plain).collect();
+        assert_eq!(
+            text,
+            [
+                "  command   make",
+                "  why       acme#1",
+                "  no output was kept for this command",
+            ]
+        );
+        let dir = std::env::temp_dir().join(format!("giverny-log-page-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.log");
+        std::fs::write(&path, "").unwrap();
+        let mut v = LogView::new(Some(path.clone()), true, head);
+        let wait = |v: &mut LogView| {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !v.poll() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait(&mut v);
+        let text: Vec<String> = v.rows().iter().map(Row::plain).collect();
+        assert_eq!(text.last().unwrap(), "  (no output yet)", "{text:?}");
+        std::fs::write(&path, "built\n").unwrap();
+        wait(&mut v);
+        let text: Vec<String> = v.rows().iter().map(Row::plain).collect();
+        assert_eq!(text.last().unwrap(), "  built", "{text:?}");
+        assert!(v.sync(&["command   make all".to_string()], false));
+        assert!(!v.sync(&["command   make all".to_string()], false));
+        assert_eq!(v.rows()[0].plain(), "  command   make all");
+        drop(v);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn input() -> Input {

@@ -39,6 +39,7 @@ pub mod reach_guard;
 pub mod registry;
 pub mod resources;
 pub mod run_live;
+pub mod run_log;
 pub mod session_use;
 pub mod sleeps;
 pub mod strays;
