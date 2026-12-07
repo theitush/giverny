@@ -43,7 +43,11 @@
 //!
 //! **Dropping off.** A shell drops off when a `SubagentStop` no longer
 //! lists it in flight, when a look at `/proc` finds nothing holding its
-//! output file, or two days after it started. The file goes when its last
+//! output file, or two days after it started. The file is looked for by
+//! its shell id under any session's folder: Claude Code keeps writing
+//! under the id the session had when its process started, and a resume
+//! re-ids the session but not that folder (giverny#565, poly's
+//! `41732387…` writing under `10627074…/tasks/`). The file goes when its last
 //! shell does.
 //!
 //! **Cheap.** A `PostToolUse` writes only for a background shell; a
@@ -152,9 +156,9 @@ fn look_proc(session: &str, shells: &[Shell]) -> Vec<Found> {
 }
 
 /// One look at `/proc`: for each shell, the processes holding its output
-/// file (`…/<session>/tasks/<id>.output`), each with its start (clock
-/// ticks after boot), and every process's parent. `None` when `/proc`
-/// could not be read.
+/// file (`…/<any session>/tasks/<id>.output`, [`output_suffix`]), each
+/// with its start (clock ticks after boot), and every process's parent.
+/// `None` when `/proc` could not be read.
 #[cfg(target_os = "linux")]
 struct Held {
     pids: Vec<Vec<(u32, u64)>>,
@@ -162,7 +166,7 @@ struct Held {
 }
 
 #[cfg(target_os = "linux")]
-fn holders_proc(session: &str, shells: &[Shell]) -> Option<Held> {
+fn holders_proc(_session: &str, shells: &[Shell]) -> Option<Held> {
     use std::collections::HashSet;
     if shells.is_empty() {
         return Some(Held {
@@ -184,10 +188,7 @@ fn holders_proc(session: &str, shells: &[Shell]) -> Option<Held> {
             _ => break,
         }
     }
-    let wanted: Vec<String> = shells
-        .iter()
-        .map(|s| format!("/{session}/tasks/{}.output", s.id))
-        .collect();
+    let wanted: Vec<String> = shells.iter().map(|s| output_suffix(&s.id)).collect();
     let mut pids: Vec<Vec<(u32, u64)>> = vec![Vec::new(); shells.len()];
     for p in &table {
         if mine.contains(&p.pid) {
@@ -211,6 +212,13 @@ fn holders_proc(session: &str, shells: &[Shell]) -> Option<Held> {
         }
     }
     Some(Held { pids, parent })
+}
+
+/// The end of shell `id`'s output file's path, under any session's
+/// folder: `/tasks/<id>.output` (giverny#565).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn output_suffix(id: &str) -> String {
+    format!("/tasks/{id}.output")
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1014,15 +1022,30 @@ fn wsl_holders(session: &str, shells: &[Shell]) -> Option<Vec<Pids>> {
     let mut young = false;
     for sh in shells {
         let first = *asked.entry(sh.id.clone()).or_insert(now);
-        let pids = r
-            .held
-            .get(&format!("{session}/{}", sh.id))
-            .cloned()
-            .unwrap_or_default();
+        let pids = held_by(&r.held, session, &sh.id);
         young |= pids.is_empty() && now.duration_since(first) < WSL_FIRST_LOOK;
         out.push(pids);
     }
     (!young).then_some(out)
+}
+
+/// Who holds shell `id`'s output file in a WSL reading, keyed
+/// `<session folder>/<id>`: under `session`'s folder, else under any, since
+/// a re-id'd session's shells write under its first id (giverny#565).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn held_by(
+    held: &std::collections::BTreeMap<String, Vec<(u32, u64)>>,
+    session: &str,
+    id: &str,
+) -> Pids {
+    held.get(&format!("{session}/{id}"))
+        .or_else(|| {
+            held.iter()
+                .find(|(k, _)| k.rsplit_once('/').is_some_and(|(_, i)| i == id))
+                .map(|(_, v)| v)
+        })
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// What the pane knows of one shell.
@@ -1172,6 +1195,43 @@ mod tests {
         ];
         for (cmd, name) in cases {
             assert_eq!(gist(cmd), name, "{cmd}");
+        }
+    }
+
+    /// A resumed session's shell writes under the session's first id; it
+    /// is found there, by the Linux look and in WSL's reading alike
+    /// (giverny#565, poly's hit-mix read `turn ended` while it trained).
+    #[test]
+    fn a_re_ided_sessions_shell_is_found_under_its_first_id() {
+        let shell = |id: &str| Shell {
+            id: id.into(),
+            agent: "a1".into(),
+            task: "hit-mix".into(),
+            cmd: "sleep 30".into(),
+            started_ms: T0,
+        };
+        let held: std::collections::BTreeMap<String, Vec<(u32, u64)>> =
+            [("first-id/bpf04geia".to_string(), vec![(42, 9)])].into();
+        assert_eq!(held_by(&held, "new-id", "bpf04geia"), vec![(42, 9)]);
+        assert_eq!(held_by(&held, "first-id", "bpf04geia"), vec![(42, 9)]);
+        assert!(held_by(&held, "new-id", "bpf04gei").is_empty());
+        assert!(held_by(&held, "new-id", "other").is_empty());
+
+        #[cfg(target_os = "linux")]
+        {
+            let d = temp("reid").join("first-id").join("tasks");
+            std::fs::create_dir_all(&d).unwrap();
+            let out = d.join("breid0001.output");
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .stdout(std::fs::File::create(&out).unwrap())
+                .spawn()
+                .unwrap();
+            let found = look_proc("new-id", &[shell("breid0001"), shell("breid0002")]);
+            let _ = child.kill();
+            let _ = child.wait();
+            assert_eq!(found[0].running, Some(true), "held under its first id");
+            assert_eq!(found[1].running, Some(false), "nothing holds it");
         }
     }
 
