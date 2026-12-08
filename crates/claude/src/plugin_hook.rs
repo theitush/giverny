@@ -59,6 +59,12 @@
 //!   judge ([`crate::manage_progress`], giverny#473), and a `run` command
 //!   starved at its memory cap or gone quiet, with what would fix it
 //!   ([`crate::run_health`], giverny#577).
+//! - **Every session's command rows** (giverny#580). A background Bash
+//!   call on the panel ([`crate::calls`]) that runs past its estimate,
+//!   starves for memory or goes quiet is told once to its caller, and a
+//!   subagent's to the session too; a session with one running and no
+//!   `giverny-manage watch` is told once to keep one going
+//!   ([`crate::call_checks`]).
 //! - **What a subagent leaves running.** A subagent finishing with a
 //!   background shell or monitor of its own still running is asked, once,
 //!   whether it should keep running ([`crate::leftovers::subagent_stop`]);
@@ -346,6 +352,15 @@ pub fn run_with(
             worker(&caller, payload, dir, now, in_tab),
             crate::escapes::deliver(dir, session),
             crate::unrowed::deliver(dir, session, Some(&caller.agent_id), now),
+            // Its own command rows past their estimate, starved or quiet
+            // (giverny#580).
+            crate::call_checks::deliver(
+                dir,
+                session,
+                crate::call_checks::To::Agent(&caller.agent_id),
+                now,
+                &crate::call_checks::System,
+            ),
         ]
         .into_iter()
         .flatten()
@@ -387,6 +402,15 @@ pub fn run_with(
         // A `run` command starved at its memory cap or gone quiet
         // (giverny#577), shared with the watch.
         crate::run_health::deliver(dir, session, now).told,
+        // Its command rows and its subagents' past their estimate, starved
+        // or quiet, and the watch to keep while one runs (giverny#580).
+        crate::call_checks::deliver(
+            dir,
+            session,
+            crate::call_checks::To::Main,
+            now,
+            &crate::call_checks::System,
+        ),
         crate::bg_shells::deliver(dir, session, now, &crate::bg_shells::System),
         spawned(payload, dir, session, in_tab),
         crate::leftovers::deliver(dir, session),
@@ -885,6 +909,17 @@ pub fn main() -> i32 {
         let unrowed = session
             .as_deref()
             .and_then(|s| crate::unrowed::deliver(&feeds, s, None, manage::now_ms()));
+        // Its command rows past their estimate, starved or quiet
+        // (giverny#580).
+        let call_rows = session.as_deref().and_then(|s| {
+            crate::call_checks::deliver(
+                &feeds,
+                s,
+                crate::call_checks::To::Main,
+                manage::now_ms(),
+                &crate::call_checks::System,
+            )
+        });
         // What happened since its last turn, first (giverny#373).
         let away = session
             .as_deref()
@@ -897,6 +932,7 @@ pub fn main() -> i32 {
             strays.as_deref(),
             escaped.as_deref(),
             unrowed.as_deref(),
+            call_rows.as_deref(),
         ];
         if let Some(out) = prompt_reply(&contexts) {
             println!("{out}");

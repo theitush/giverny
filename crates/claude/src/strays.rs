@@ -605,6 +605,20 @@ pub fn stop(
     save(&file, &w)
 }
 
+/// The ids of the shells the session's `Stop` hook watches as its own:
+/// asked about here once quiet, so [`crate::call_checks`] does not tell
+/// them quiet again (giverny#580).
+pub fn watched_ids(feed_dir: &Path, session: &str) -> Vec<String> {
+    if !safe(session) {
+        return Vec::new();
+    }
+    read(&watch_path(feed_dir, session))
+        .cmds
+        .into_iter()
+        .map(|c| c.id)
+        .collect()
+}
+
 /// A session's own hook call between turns (its `PostToolUse`, its
 /// prompt): the line about each command found quiet at its last `Stop` or
 /// since, once. A `stat` when nothing is watched; a look at most once
