@@ -161,10 +161,9 @@ pub fn header(
     // it under the mark.
     let y = rect.center().y - 1.0;
     let mut right = rect.max.x - 24.0;
-    let pausable = crate::rail::pane_pausable(app, tab);
-    let pause = pausable && ui.rect_contains_pointer(rect);
-    let pause_rect = Rect::from_center_size(Pos2::new(right - 6.0, y), Vec2::splat(16.0));
-    if pausable {
+    let pausable = crate::rail::pane_pause(app, tab);
+    let pause = pausable.clone().filter(|_| ui.rect_contains_pointer(rect));
+    if pausable.is_some() {
         right -= 18.0;
     }
     if let Some(u) = crate::rail::pane_use(app, tab) {
@@ -204,11 +203,10 @@ pub fn header(
         ui.scope_id().with(("pane-close", tab.0)),
         Sense::click(),
     );
-    p.text(
+    let close_ink = crate::rail::close_mark(
+        &p,
         close_rect.center(),
-        Align2::CENTER_CENTER,
-        "×",
-        FontId::monospace(12.5),
+        12.5,
         if close.hovered() {
             Color32::from_rgb(0xd9, 0x7f, 0x70)
         } else {
@@ -220,21 +218,20 @@ pub fn header(
         return;
     }
     // Pause on hover, left of the close and drawn as the rail's is: it
-    // stops this terminal alone and keeps it (giverny#490).
-    if pause {
-        let button = ui.interact(
-            pause_rect,
-            ui.id().with(("pane-pause", tab.0)),
-            Sense::click(),
+    // parks this terminal's agent, or stops it and keeps it (giverny#490,
+    // #575).
+    if let Some(pause) = pause {
+        let before = actions.len();
+        crate::rail::pause_button(
+            ui,
+            &p,
+            close_ink,
+            ("pane-pause", tab.0),
+            c.dim,
+            pause,
+            actions,
         );
-        let color = if button.hovered() {
-            Color32::from_rgb(0xd9, 0x7f, 0x70)
-        } else {
-            c.dim
-        };
-        crate::rail::pause_mark(&p, pause_rect.center(), color);
-        if button.clicked() {
-            actions.push(Action::StopTabNow(tab));
+        if actions.len() > before {
             return;
         }
     }

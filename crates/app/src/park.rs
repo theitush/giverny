@@ -55,6 +55,10 @@ pub enum Blocked {
     /// Background shells or subagents of its agent are still running:
     /// closing the terminal would end them.
     Background,
+    /// Its conversation runs as a Claude Code background job, which the tab
+    /// shows or was opened for (giverny#242, #243): the job is not the tab's
+    /// to close.
+    Job,
 }
 
 impl Blocked {
@@ -65,6 +69,7 @@ impl Blocked {
             Blocked::Working => "the agent is working",
             Blocked::WaitingOnYou => "the agent is waiting on you",
             Blocked::Background => "something it started still runs in the background",
+            Blocked::Job => "its conversation runs as a background job",
         }
     }
 }

@@ -3764,7 +3764,7 @@ pub fn show(
     let min_h = row_h * 1.5;
     let max_h = (ui.available_height() * 0.5).max(row_h * 3.0);
     let fit = want.clamp(min_h, max_h);
-    let id = egui::Id::new(("management_panel", tab));
+    let id = egui::Id::unique(("management_panel", tab));
     follow_rows(ui.ctx(), id, &mut view.fit, fit);
 
     let mut clicked = None;

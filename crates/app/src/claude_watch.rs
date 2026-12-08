@@ -150,6 +150,13 @@ impl ClaudeTab {
         self.rests
     }
 
+    /// Something this session started still works while the agent waits at
+    /// its prompt: a background shell or delegated work. What keeps a tab
+    /// from being parked (`park`): closing its terminal would end them.
+    pub fn working_in_background(&self) -> bool {
+        self.background || self.agents
+    }
+
     /// `agents` from what still runs.
     fn sync_agents(&mut self) {
         self.agents = self.agents_unnamed || !self.subagents.is_empty();
@@ -466,10 +473,11 @@ pub struct ClaudeWatch {
     pub jobs: Vec<Job>,
     /// The job each tab's claude parked on (`parkedJobId`), from the last
     /// registry scan: that claude is a client of the background daemon.
-    parked: HashMap<TabId, String>,
+    /// Claude Code's parking, not Giverny's parked tabs (`park`).
+    on_job: HashMap<TabId, String>,
     /// The session of each tab's parked claude itself — the client, not
     /// the job — from the same scan.
-    parked_by: HashMap<TabId, String>,
+    on_job_by: HashMap<TabId, String>,
     /// Every job of the last jobs scan, shown or not.
     all_jobs: Vec<Job>,
     /// What each tab's `claude attach` names (an id, a conversation, a
@@ -1114,7 +1122,7 @@ fn reset_time(window: &serde_json::Value) -> Option<jiff::Timestamp> {
 
 /// Which tab shows each background job, by the job's short id.
 ///
-/// A claude parked on a job (`parked`, by tab) is a client of the daemon,
+/// A claude parked on a job (`on_job`, by tab) is a client of the daemon,
 /// and Claude Code's agents view switches it between jobs without saying so
 /// anywhere on disk: `parkedJobId` keeps naming the first. What does follow
 /// the switch is the tab's title, which Claude Code sets to the shown
@@ -1194,8 +1202,8 @@ impl ClaudeWatch {
             profiles,
             tabs: HashMap::new(),
             jobs: Vec::new(),
-            parked: HashMap::new(),
-            parked_by: HashMap::new(),
+            on_job: HashMap::new(),
+            on_job_by: HashMap::new(),
             all_jobs: Vec::new(),
             attached: HashMap::new(),
             viewing: HashMap::new(),
@@ -1444,7 +1452,7 @@ impl ClaudeWatch {
     /// BACKGROUND (`opened`, its `bg_job`) with no claude seen in it yet —
     /// the job it was opened for. [`jobs_on_screen`] then follows the title.
     fn jobs_by_tab(&self, opened: &HashMap<TabId, String>, jobs: &[Job]) -> HashMap<TabId, String> {
-        let mut on = self.parked.clone();
+        let mut on = self.on_job.clone();
         for (&tab, target) in &self.attached {
             if let Some(job) = attach::resolve(target, jobs) {
                 on.insert(tab, job.id.clone());
@@ -2268,11 +2276,11 @@ impl ClaudeWatch {
     /// other one — and the placeholder is neither an agent to list under
     /// BACKGROUND nor what the tab shows (giverny#243).
     fn placeholders(&self, jobs: &[Job]) -> HashSet<String> {
-        self.parked
+        self.on_job
             .iter()
             .filter_map(|(tab, id)| {
                 let job = jobs.iter().find(|j| &j.id == id)?;
-                let client = self.parked_by.get(tab)?;
+                let client = self.on_job_by.get(tab)?;
                 (job.untouched && job.forked_from.as_deref() == Some(client.as_str()))
                     .then(|| job.id.clone())
             })
@@ -2291,6 +2299,13 @@ impl ClaudeWatch {
                 .map(|s| s.entry.session_id.clone())
                 .collect()
         })
+    }
+
+    /// Whether tab `tab`'s claude is a client of a background job
+    /// (`parkedJobId`, giverny#242): its conversation runs in Claude Code's
+    /// daemon, which Giverny's parking must not close over.
+    pub fn on_job(&self, tab: TabId) -> bool {
+        self.on_job.contains_key(&tab)
     }
 
     /// The running background job whose conversation `session` is — the one
@@ -2332,8 +2347,8 @@ impl ClaudeWatch {
             .iter()
             .filter_map(|(id, tab)| Some((tab.session_id.clone()?, *id)))
             .collect();
-        self.parked.clear();
-        self.parked_by.clear();
+        self.on_job.clear();
+        self.on_job_by.clear();
         self.attached = self.scanned.attached.clone();
         for &tab in self.attached.keys() {
             // A claude is there, showing a job: the job's hooks own its
@@ -2394,8 +2409,8 @@ impl ClaudeWatch {
         {
             for (tab_id, live) in shown {
                 if let Some(job) = &live.entry.parked_job_id {
-                    self.parked.insert(tab_id, job.clone());
-                    self.parked_by.insert(tab_id, live.entry.session_id.clone());
+                    self.on_job.insert(tab_id, job.clone());
+                    self.on_job_by.insert(tab_id, live.entry.session_id.clone());
                 }
                 let account = self.account_of(Some(&live.config_dir));
                 let entry = self.tabs.entry(tab_id).or_default();
@@ -3476,8 +3491,8 @@ impl ClaudeWatch {
             profiles: Vec::new(),
             tabs: HashMap::new(),
             jobs: Vec::new(),
-            parked: HashMap::new(),
-            parked_by: HashMap::new(),
+            on_job: HashMap::new(),
+            on_job_by: HashMap::new(),
             all_jobs: Vec::new(),
             attached: HashMap::new(),
             viewing: HashMap::new(),

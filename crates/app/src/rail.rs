@@ -404,7 +404,7 @@ fn park_items(app: &App, ui: &mut Ui, id: TabId, actions: &mut Vec<Action>) {
     let idle = app
         .rt
         .keys()
-        .filter(|&&t| !app.on_screen(t) && app.park_check(t).is_ok())
+        .filter(|&&t| !app.is_on_screen(t) && app.park_check(t).is_ok())
         .count();
     if idle > 0
         && ui
@@ -751,6 +751,71 @@ fn listed_row(app: &App, t: &giverny_core::tabs::Tab) -> bool {
             .row_tabs(t.id)
             .iter()
             .any(|&m| app.ws.tab(m).is_some_and(|m| m.bg_job.is_none()))
+}
+
+/// What the pause button of `id`'s row does (giverny#490, #575): pause
+/// these terminals, each parked if an agent tab and stopped if not
+/// ([`Action::Pause`]); or nothing now, for this reason, shown dimmed.
+/// `None` when the row has nothing to pause at all.
+pub type Pause = Result<Vec<TabId>, crate::park::Blocked>;
+
+fn row_pause(app: &App, id: TabId) -> Option<Pause> {
+    let mut ready = Vec::new();
+    let mut why = None;
+    for t in app.ws.row_tabs(id) {
+        match app.pause_check(t) {
+            Ok(()) => ready.push(t),
+            Err(crate::park::Blocked::NotLive | crate::park::Blocked::NoAgent) => {}
+            Err(b) => {
+                why.get_or_insert(b);
+            }
+        }
+    }
+    if !ready.is_empty() {
+        Some(Ok(ready))
+    } else {
+        why.map(Err)
+    }
+}
+
+/// The pause button beside a close whose ink is `close_ink` ([`pause_mark`]):
+/// a click pauses what `pause` names; one that cannot pause now is drawn
+/// faint and says why on hover.
+pub fn pause_button(
+    ui: &mut Ui,
+    p: &egui::Painter,
+    close_ink: Rect,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    dim: Color32,
+    pause: Pause,
+    actions: &mut Vec<Action>,
+) {
+    let (ready, why) = match pause {
+        Ok(tabs) => (tabs, None),
+        Err(b) => (Vec::new(), Some(b)),
+    };
+    // Around where the strokes go: on the ×'s line, just left of it.
+    let hit = Rect::from_center_size(
+        Pos2::new(close_ink.min.x - PAUSE_GAP - 2.0, close_ink.center().y),
+        Vec2::splat(16.0),
+    );
+    let button = ui.interact(hit, ui.scope_id().with(salt), Sense::click());
+    let color = match why {
+        Some(_) => dim.gamma_multiply(0.45),
+        None if button.hovered() => Color32::from_rgb(0xd9, 0x7f, 0x70),
+        None => dim,
+    };
+    pause_mark(p, close_ink, color);
+    match why {
+        Some(why) => {
+            button.on_hover_text(format!("Not now: {}.", why.why()));
+        }
+        None => {
+            if button.clicked() {
+                actions.extend(ready.into_iter().map(Action::Pause));
+            }
+        }
+    }
 }
 
 /// The terminals of `id`'s row that a stop would end (giverny#474).
@@ -1481,7 +1546,7 @@ fn jobs_section(app: &mut App, ui: &mut Ui, dim: Color32, fg: Color32, actions: 
             let close = ui
                 .interact(
                     close_rect,
-                    ui.id().with(("job-stop", job.id.as_str())),
+                    ui.scope_id().with(("job-stop", job.id.as_str())),
                     Sense::click(),
                 )
                 .on_hover_text(STOP_TIP);
@@ -2126,9 +2191,12 @@ impl Mark {
     }
 }
 
-/// How far left of the close the pause button sits, and the room a title
-/// leaves it (giverny#490).
+/// The room a title leaves the pause button left of the close
+/// (giverny#490).
 const PAUSE_W: f32 = 18.0;
+
+/// The gap between the pause's ink and the close's (giverny#575).
+const PAUSE_GAP: f32 = 6.0;
 
 /// Whether a row shows the pause button on hover (giverny#490): its shell
 /// is live — started and not exited, an idle one at its prompt included,
@@ -2146,18 +2214,52 @@ fn runs_command(row: &RowData) -> bool {
     row.command && row.started && !row.exited && row.claude != ClaudeState::None
 }
 
-/// The pause glyph, two upright strokes the size of the close's × beside
-/// it: six pixels tall on the ×'s own line (it sits a pixel below the
-/// button's centre), a pixel wide each, two apart. On the half pixel, so
-/// each stroke covers one column whole rather than two by halves.
-pub fn pause_mark(p: &egui::Painter, center: Pos2, color: Color32) {
-    let stroke = Stroke::new(1.0, color);
-    for dx in [-1.5, 1.5] {
-        p.line_segment(
-            [center + Vec2::new(dx, -2.0), center + Vec2::new(dx, 4.0)],
-            stroke,
+/// Draw a close's × of `size` centred on `center`, and return where its
+/// ink is: what the pause beside it lines up with (giverny#575). The ink,
+/// not the box laid out for it: a font's × sits well above the middle of
+/// its line, by more in some fonts than in others, and a pause put on the
+/// box's centre came out low.
+pub fn close_mark(p: &egui::Painter, center: Pos2, size: f32, color: Color32) -> Rect {
+    let galley = p.layout_no_wrap("×".into(), FontId::monospace(size), color);
+    let at = center - galley.size() / 2.0;
+    let ink = galley.rows.first().and_then(|placed| {
+        let g = placed.row.glyphs.first()?;
+        (!g.uv_rect.is_nothing()).then(|| {
+            // On whole pixels, as the glyph's quad is drawn.
+            let ppp = p.pixels_per_point();
+            let min = at + placed.pos.to_vec2() + g.pos.to_vec2() + g.uv_rect.offset;
+            let min = Pos2::new((min.x * ppp).round() / ppp, (min.y * ppp).round() / ppp);
+            Rect::from_min_size(min, g.uv_rect.size)
+        })
+    });
+    p.galley(at, galley, color);
+    ink.unwrap_or_else(|| Rect::from_center_size(center, Vec2::splat(size * 0.45)))
+}
+
+/// The pause glyph beside a close (giverny#490): two upright strokes as
+/// tall as the ×'s ink and level with it, top and bottom (giverny#575),
+/// [`PAUSE_GAP`] left of it, a pixel wide each and as far apart as the ×
+/// is wide, less its strokes. Snapped to whole pixels, so each stroke
+/// covers one column rather than two by halves. Returns where they are.
+pub fn pause_mark(p: &egui::Painter, close_ink: Rect, color: Color32) -> Rect {
+    let px = 1.0 / p.pixels_per_point();
+    let gap = ((close_ink.width() - 2.0 * px).clamp(2.0, 4.0) / px).round() * px;
+    let right = p.round_to_pixel_center(close_ink.min.x - PAUSE_GAP) + px / 2.0;
+    let left = right - gap;
+    for x in [left, right] {
+        p.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(x - px, close_ink.min.y),
+                Pos2::new(x, close_ink.max.y),
+            ),
+            0.0,
+            color,
         );
     }
+    Rect::from_min_max(
+        Pos2::new(left - px, close_ink.min.y),
+        Pos2::new(right, close_ink.max.y),
+    )
 }
 
 /// A row's status mark (see [`Mark`]) at `dot`. `rect` is what an animated
@@ -2286,10 +2388,17 @@ fn pane_row(app: &App, tab: TabId) -> Option<RowData> {
     Some(row_data(app, t, color, None))
 }
 
-/// Whether one terminal shows the pause button on hover (giverny#490), as
-/// its row would alone.
-pub fn pane_pausable(app: &App, tab: TabId) -> bool {
-    pane_row(app, tab).is_some_and(|r| pausable(&r)) && app.stoppable(tab)
+/// What one terminal's pause button does on hover (giverny#490), as its
+/// row's would alone: `None` when it shows none.
+pub fn pane_pause(app: &App, tab: TabId) -> Option<Pause> {
+    if !pane_row(app, tab).is_some_and(|r| pausable(&r)) {
+        return None;
+    }
+    match app.pause_check(tab) {
+        Ok(()) => Some(Ok(vec![tab])),
+        Err(crate::park::Blocked::NotLive | crate::park::Blocked::NoAgent) => None,
+        Err(b) => Some(Err(b)),
+    }
 }
 
 /// Whether one terminal's agent runs a command: the header over it leaves
@@ -2506,12 +2615,16 @@ fn tab_row(
 
     // The pause button left of the close (giverny#490): on a hovered live
     // row, idle shell included, and a title with no figures to keep it clear
-    // stops short of it. A split's pauses every terminal of it that runs.
-    let pause = hovered && pausable(row) && !row_stoppable(app, row.id).is_empty();
+    // stops short of it. An agent tab parks, any other stops (giverny#575);
+    // a split's pauses every terminal of it that can be. One that cannot be
+    // now (a working agent) shows it dimmed, saying why.
+    let pause = (hovered && pausable(row))
+        .then(|| row_pause(app, row.id))
+        .flatten();
 
     // Title (char-budget truncation; the rail is monospace).
     let mut reserved = figures_w + glyph_w;
-    if pause {
+    if pause.is_some() {
         reserved = reserved.max(PAUSE_W);
     }
     let char_budget = ((width - 68.0 - reserved) / 7.2).max(4.0) as usize;
@@ -2551,6 +2664,7 @@ fn tab_row(
     }
 
     // Close button on hover.
+    let mut close_ink = None;
     if hovered {
         let close_rect = Rect::from_min_size(
             Pos2::new(rect.max.x - 24.0, rect.min.y + 4.0),
@@ -2561,48 +2675,35 @@ fn tab_row(
             ui.scope_id().with(("tab-close", row.id.0)),
             Sense::click(),
         );
-        p.text(
+        close_ink = Some(close_mark(
+            &p,
             close_rect.center(),
-            Align2::CENTER_CENTER,
-            "×",
-            FontId::monospace(13.0),
+            13.0,
             if close.hovered() {
                 Color32::from_rgb(0xd9, 0x7f, 0x70)
             } else {
                 dim
             },
-        );
+        ));
         if close.clicked() {
             actions.push(close_row(row));
             return rect;
         }
     }
-    // Pause on hover, just left of the close and drawn as it is: dim, lit
-    // the close's red under the pointer. Two strokes, not a typed ‖, which
-    // a font may lack. It stops the tab as right-click "stop" does, with
-    // no confirm (giverny#490).
-    if pause {
-        let pause_rect = Rect::from_min_size(
-            Pos2::new(rect.max.x - 24.0 - PAUSE_W, rect.min.y + 4.0),
-            Vec2::splat(18.0),
+    // Pause on hover, just left of the close, on its line and its size, and
+    // drawn as it is: dim, lit the close's red under the pointer. Two
+    // strokes, not a typed ‖, which a font may lack. No confirm
+    // (giverny#490).
+    if let (Some(pause), Some(close_ink)) = (pause, close_ink) {
+        pause_button(
+            ui,
+            &p,
+            close_ink,
+            ("tab-pause", row.id.0),
+            dim,
+            pause,
+            actions,
         );
-        let button = ui.interact(
-            pause_rect,
-            ui.id().with(("tab-pause", row.id.0)),
-            Sense::click(),
-        );
-        let color = if button.hovered() {
-            Color32::from_rgb(0xd9, 0x7f, 0x70)
-        } else {
-            dim
-        };
-        pause_mark(&p, pause_rect.center(), color);
-        if button.clicked() {
-            for tab in row_stoppable(app, row.id) {
-                actions.push(Action::StopTabNow(tab));
-            }
-            return rect;
-        }
     }
 
     // Right-click: tab management.
@@ -2652,8 +2753,17 @@ fn tab_row(
         }
         ui.separator();
         // Ends what runs here and keeps the tab for next time (giverny#474):
-        // a split's every terminal that runs.
-        let stoppable = row_stoppable(app, row.id);
+        // a split's every terminal that runs. An agent tab comes out of it
+        // parked; one at rest has `park` above for that, and a stop is for
+        // what a park cannot take: a working agent, background work
+        // (giverny#575).
+        let mut stoppable = row_stoppable(app, row.id);
+        if let [only] = stoppable[..]
+            && app.agent_tab(only)
+            && app.park_check(only).is_ok()
+        {
+            stoppable.clear();
+        }
         let stop = match stoppable.len() {
             0 => None,
             1 => Some("stop".to_string()),

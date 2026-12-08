@@ -9,8 +9,8 @@ mod codex_watch;
 mod desktop;
 mod hover_open;
 mod icon;
-mod job_end;
 mod ime;
+mod job_end;
 mod keymap;
 mod list_hide;
 mod management_live;
@@ -1141,10 +1141,11 @@ pub enum Action {
     /// run and keep the tabs, asking first when more than an idle prompt
     /// would die.
     StopTabs(Vec<TabId>),
-    /// The pause button beside a tab's × (giverny#490): stop it as
-    /// [`Action::StopTabs`] does, without the confirm — the button is the
-    /// user's own click on what is running.
-    StopTabNow(TabId),
+    /// The pause button beside a tab's × (giverny#490): park an agent tab
+    /// ([`App::park_tab`]), stop any other as [`Action::StopTabs`] does,
+    /// without the confirm — the button is the user's own click on what is
+    /// running (giverny#575).
+    Pause(TabId),
     /// The stop confirm's answer: stop them (`true`), or leave them be.
     ConfirmStop(bool),
     /// Open a terminal beside `from`, in its row.
@@ -3179,8 +3180,12 @@ impl App {
                     self.stop_confirm = Some(StopConfirm { tabs, lines });
                 }
             }
-            Action::StopTabNow(id) => {
-                if self.stoppable(id) {
+            Action::Pause(id) => {
+                if self.agent_tab(id) {
+                    if let Err(why) = self.park_tab(ctx, id) {
+                        tracing::info!("tab {id:?}: not parked: {}", why.why());
+                    }
+                } else if self.stoppable(id) {
                     self.stop_tabs(&[id]);
                 }
             }
@@ -3212,7 +3217,7 @@ impl App {
                     .rt
                     .keys()
                     .copied()
-                    .filter(|&id| !self.on_screen(id))
+                    .filter(|&id| !self.is_on_screen(id))
                     .collect();
                 let parked = ids
                     .into_iter()
@@ -5210,11 +5215,21 @@ impl App {
     /// resumes — so the next focus starts it the way a restored tab starts
     /// ([`App::queue_resume`]). What runs ends as closing a tab ends it, and
     /// what outlives that is terminated ([`tab_stop::end`]).
+    ///
+    /// An agent tab comes out of it parked (giverny#575), as
+    /// [`App::park_tab`] leaves one: its last screen and the resume button.
+    /// A stop is the park a busy agent, or one with work in the background,
+    /// cannot have: everything in it ends.
     fn stop_tab(&mut self, id: TabId) {
         if !self.stoppable(id) {
             return;
         }
-        // What the restart's tab would come back with.
+        let agent = self.agent_tab(id);
+        // What the restart's tab would come back with: for an agent tab, its
+        // screen as it is now, whatever the sweep saved before.
+        if agent {
+            self.snapshots.remove(&id);
+        }
         self.snapshot_tab(id);
         let Some(rt) = self.rt.remove(&id) else {
             return;
@@ -5248,7 +5263,16 @@ impl App {
         let _ = giverny_claude::hooks::set_viewing(&self.paths.hook_spool(), &tab_env_id(id), None);
         self.claude.stopped(id);
         self.codex.tabs.remove(&id);
-        if self.on_screen().contains(&id) {
+        self.finish_input.remove(&id);
+        self.snapshots.remove(&id);
+        self.pending_inject.retain(|(_, tab, _)| *tab != id);
+        if agent {
+            self.park.parked(id, Instant::now());
+            match state::load_screen(&self.paths, id) {
+                Some(text) => self.park.set_view(id, &text),
+                None => self.park.forget_view(id),
+            }
+        } else if self.is_on_screen(id) {
             let dump = state::load_snapshot(&self.paths, id);
             self.held
                 .insert(id, walk::Preview::new(id, dump.as_deref()));
@@ -5366,12 +5390,23 @@ impl App {
     /// makes it a parked tab, shown as its last screen rather than started
     /// as a shell. `None` for a plain shell tab, a live one, one whose shell
     /// exited, and every tab when resuming is off.
-    fn parked_agent(&self, id: TabId) -> Option<&'static str> {
+    ///
+    /// Nor a tab whose conversation a running background job holds, nor one
+    /// opened from BACKGROUND: shown, it attaches to the job as it always
+    /// has (giverny#242, #243, #570), there being nothing parked to resume.
+    pub fn parked_agent(&self, id: TabId) -> Option<&'static str> {
         if self.rt.contains_key(&id) || self.cfg.behavior.resume == config::Resume::Off {
             return None;
         }
         let tab = self.ws.tab(id)?;
-        if tab.exited {
+        if tab.exited || tab.bg_job.is_some() {
+            return None;
+        }
+        if tab
+            .claude_session
+            .as_deref()
+            .is_some_and(|sid| self.claude.live_job_holding(sid).is_some())
+        {
             return None;
         }
         if let Some(session) = &tab.agent_session
@@ -5400,17 +5435,43 @@ impl App {
         if !live {
             return Err(park::Blocked::NotLive);
         }
-        let background = self
-            .claude
-            .tabs
-            .get(&id)
-            .is_some_and(|c| c.working_in_background());
+        // A conversation a background job runs is the daemon's: closing the
+        // tab's terminal over it is not parking it (giverny#242, #243).
+        if self.ws.tab(id).is_some_and(|t| t.bg_job.is_some()) || self.claude.on_job(id) {
+            return Err(park::Blocked::Job);
+        }
+        let ct = self.claude.tabs.get(&id);
+        // Workers a manager runs, and `manage run` commands of the session,
+        // end with the terminal as a background shell does.
+        let background = ct.is_some_and(|c| c.working_in_background())
+            || self.claude.agents.running_workers(id) > 0
+            || ct.and_then(|c| c.session_id.as_deref()).is_some_and(|sid| {
+                let runs_dir = giverny_claude::run_live::runs_dir(
+                    &giverny_claude::resources::ledger_path(&giverny_claude::feed::feed_dir()),
+                );
+                !giverny_claude::run_live::session_runs(&runs_dir, sid).is_empty()
+            });
         park::parkable(self.agent_state(id), background)
     }
 
-    /// Whether `id` is drawn in any window.
-    fn on_screen(&self, id: TabId) -> bool {
-        self.ws.visible().contains(&id) || self.shown_elsewhere(id).is_some()
+    /// Whether the pause button beside tab `id`'s × may act now, or why not
+    /// (giverny#490, #575): an agent tab parks ([`Self::park_check`]), any
+    /// other live tab stops ([`Self::stoppable`]).
+    pub fn pause_check(&self, id: TabId) -> Result<(), park::Blocked> {
+        // A tab opened from BACKGROUND has its job's own `stop agent`.
+        if !self.stoppable(id) {
+            return Err(park::Blocked::NotLive);
+        }
+        if self.agent_tab(id) {
+            self.park_check(id)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether `id` is drawn in any window ([`Self::on_screen`]).
+    pub fn is_on_screen(&self, id: TabId) -> bool {
+        self.on_screen().contains(&id)
     }
 
     /// Park `id`: save its screen and scrollback as they are, then close its
@@ -5432,9 +5493,14 @@ impl App {
         prompt_bar::hide(ctx, id);
         self.osc_running.remove(&id);
         self.fg_running.remove(&id);
+        self.fg_since.remove(&id);
         self.finish_input.remove(&id);
         self.snapshots.remove(&id);
         self.pending_inject.retain(|(_, tab, _)| *tab != id);
+        // Nothing of the Claude that ran there is live, as after a stop
+        // (giverny#474): no pane rows, and a status line naming no worker.
+        let _ = giverny_claude::hooks::set_viewing(&self.paths.hook_spool(), &tab_env_id(id), None);
+        self.claude.stopped(id);
         if let Some(session) = rt.session {
             // As a close does: off the UI thread. The shell and the agent in
             // it get the hangup a quit sends them, and write what they write
@@ -5452,10 +5518,12 @@ impl App {
     /// agent resuming its conversation in it. The preview stays over the
     /// terminal until the agent has drawn.
     fn resume_parked(&mut self, ctx: &egui::Context, id: TabId, clicked: bool) {
-        if self.rt.contains_key(&id) {
+        if self.rt.contains_key(&id) || self.starting.contains_key(&id) {
             return;
         }
-        let preseed = state::load_snapshot(&self.paths, id)
+        let dump = state::load_snapshot(&self.paths, id);
+        let preseed = dump
+            .as_ref()
             .map(|dump| format!("{dump}\x1b[0m\x1b[2m── restored ──\x1b[0m\r\n\r\n"));
         self.park.start_resuming(id, Instant::now());
         // A click is the go-ahead `codex.restore = "prompt"` would ask for.
@@ -5466,6 +5534,15 @@ impl App {
             .is_some_and(|s| s.provider == giverny_core::agent::AgentKind::Codex);
         if clicked && codex {
             self.park.confirmed.insert(id);
+        }
+        if cfg!(windows) {
+            // As a restored tab starts there: the shell and the resume plan
+            // decided across WSL's share off the UI thread (giverny#552),
+            // the parked screen up meanwhile. `process_starts` uncovers it
+            // if nothing is resumed after all.
+            tracing::info!("tab {id:?}: resuming from parked");
+            self.begin_start(ctx, id, dump.as_deref(), preseed);
+            return;
         }
         self.spawn_session(ctx, id, preseed);
         if self.queue_resume(id, ctx) {
@@ -5520,7 +5597,7 @@ impl App {
         }
         let after = Duration::from_secs(u64::from(minutes) * 60);
         let due = live.into_iter().find(|&id| {
-            !self.on_screen(id)
+            !self.is_on_screen(id)
                 && self.park.idle_for(id, after, now)
                 && self.park_check(id).is_ok()
                 && self
@@ -5558,6 +5635,9 @@ impl App {
     /// What planning tab `id`'s resume needs, when it will want one: what
     /// [`Self::queue_resume`] would hand [`resume_plan`].
     fn resume_ask(&mut self, id: TabId) -> Option<tab_start::ResumeAsk> {
+        if self.cfg.behavior.resume == config::Resume::Off {
+            return None;
+        }
         let tab = self.ws.tab(id)?;
         if tab.bg_job.is_some()
             || tab
@@ -5611,13 +5691,20 @@ impl App {
                     }
                     tab_start::Next::Resume(plan) => {
                         self.starting.remove(&id);
-                        if self.ws.tab(id).is_some() && spawned {
-                            self.queue_resume_planned(id, ctx, plan);
+                        let resumed = self.ws.tab(id).is_some()
+                            && spawned
+                            && self.cfg.behavior.resume != config::Resume::Off
+                            && self.queue_resume_planned(id, ctx, plan);
+                        if !resumed {
+                            // A parked tab's cover waits on nothing now.
+                            self.park.stop_resuming(id);
+                            self.park.confirmed.remove(&id);
                         }
                         break;
                     }
                     tab_start::Next::Lost(before_shell) => {
                         self.starting.remove(&id);
+                        self.park.stop_resuming(id);
                         if before_shell && let Some(tab) = self.ws.tab_mut(id) {
                             tab.exited = true;
                             tab.auto_title = "start failed".into();
@@ -6908,6 +6995,7 @@ impl App {
                         unit: egui::MouseWheelUnit::Line,
                         delta: egui::vec2(0.0, lines),
                         phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
                         modifiers: egui::Modifiers::NONE,
                     }]);
                 }
@@ -7448,14 +7536,21 @@ impl App {
         // every restored tab did before parking; not while a keyboard walk
         // is held over it, as below.
         if let Some(agent) = self.parked_agent(tab) {
-            if self.cfg.behavior.resume == config::Resume::Focus && !walking {
+            let starting = self.starting.contains_key(&tab);
+            if self.cfg.behavior.resume == config::Resume::Focus && !walking && !starting {
                 self.resume_parked(ctx, tab, false);
             } else {
                 let paths = &self.paths;
                 let view = self.park.view(tab, || state::load_screen(paths, tab));
-                let bar = park::Bar::Parked {
-                    agent,
-                    focus_button: focused && !overlay && !walking,
+                // Its shell on the way off the UI thread (Windows,
+                // giverny#552): resuming already.
+                let bar = if starting {
+                    park::Bar::Resuming
+                } else {
+                    park::Bar::Parked {
+                        agent,
+                        focus_button: focused && !overlay && !walking,
+                    }
                 };
                 // It paints its own see-through background, like a live
                 // terminal, so the backdrop has to leave its area alone.
@@ -7858,7 +7953,7 @@ impl App {
             if ui
                 .interact(
                     rect,
-                    ui.id().with(("stopped-tab", tab.0)),
+                    ui.scope_id().with(("stopped-tab", tab.0)),
                     egui::Sense::click(),
                 )
                 .clicked()
@@ -8474,13 +8569,33 @@ static DEBUG_INPUT: std::sync::Mutex<Vec<Vec<egui::Event>>> = std::sync::Mutex::
 #[cfg(debug_assertions)]
 static DEBUG_CTRL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-impl eframe::App for App {
+/// Whether the last frame was told Ctrl is held (`DEBUG_CTRL`): its `ctrl
+/// up` is told once, as a real key's release.
+#[cfg(debug_assertions)]
+static DEBUG_CTRL_TOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl App {
+    /// `debug_cmd`'s input, fed in ahead of the frame as the window's own
+    /// would be.
     #[cfg(debug_assertions)]
-    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        if DEBUG_CTRL.load(std::sync::atomic::Ordering::Relaxed) {
-            raw_input.modifiers.ctrl = true;
-            raw_input.modifiers.command = !cfg!(target_os = "macos");
+    fn debug_input(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        use std::sync::atomic::Ordering;
+        // egui 0.38 takes held modifiers as an event, not a field.
+        if DEBUG_CTRL.load(Ordering::Relaxed) {
+            let held = egui::Modifiers {
+                ctrl: true,
+                command: !cfg!(target_os = "macos"),
+                ..Default::default()
+            };
+            raw_input
+                .events
+                .insert(0, egui::Event::ModifiersChanged(held));
             raw_input.focused = true;
+            DEBUG_CTRL_TOLD.store(true, Ordering::Relaxed);
+        } else if DEBUG_CTRL_TOLD.swap(false, Ordering::Relaxed) {
+            raw_input
+                .events
+                .insert(0, egui::Event::ModifiersChanged(egui::Modifiers::default()));
         }
         if let Ok(mut q) = DEBUG_INPUT.lock()
             && !q.is_empty()
@@ -8500,13 +8615,19 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
     }
+}
+
+impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        ime::drop_idle_preedits(&mut raw_input.events, &mut self.ime_composing);
+        #[cfg(debug_assertions)]
+        self.debug_input(ctx, raw_input);
+        #[cfg(not(debug_assertions))]
+        let _ = ctx;
+    }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         translucency::clear_color(self.see_through)
-    }
-
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        ime::drop_idle_preedits(&mut raw_input.events, &mut self.ime_composing);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {

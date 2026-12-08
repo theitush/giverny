@@ -72,6 +72,7 @@ impl Capture {
             saved: 0,
             warmup: 0,
             close_when_done: false,
+            shots: channel(),
         })
     }
 
