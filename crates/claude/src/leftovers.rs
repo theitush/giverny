@@ -82,6 +82,9 @@ pub struct Stop {
     /// Every id in flight, commands and agents alike: a recorded shell not
     /// among them has ended ([`crate::bg_shells::turn_ended`]).
     pub in_flight: Vec<String>,
+    /// The session's working directory: the repo a plain subagent's
+    /// history line is of ([`crate::manage_land`], giverny#580).
+    pub cwd: Option<PathBuf>,
 }
 
 /// A command of the subagent's own, still running as it finishes.
@@ -142,6 +145,7 @@ pub fn stop_payload(input: &str) -> Option<Stop> {
         description,
         commands,
         in_flight,
+        cwd: text(&v, "cwd").map(PathBuf::from),
     })
 }
 

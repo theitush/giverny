@@ -15,10 +15,10 @@
 //!   pid is not taken for it; `line`, `started`) and `log`.
 //!
 //! The pane draws such a row in Running with its clock, opens it on its
-//! `log`'s tail, and once the command has ended reads it finished and tells
-//! its manager to land it, as for a worker that finished. Nothing here
-//! stops anything, and the row never lands itself: Giverny suggests,
-//! managers decide.
+//! `log`'s tail, and once the command has ended reads it finished. The row
+//! then lands itself and its manager is told to check the output
+//! ([`crate::manage_land`], giverny#580), as for a worker that finished.
+//! Nothing here stops anything: Giverny suggests, managers decide.
 
 use std::path::{Path, PathBuf};
 

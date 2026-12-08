@@ -38,6 +38,11 @@
 //! dispatcher's own Bash call running `eta <task>` drops that task's pending
 //! more-time ask ([`own_eta`]).
 //!
+//! **A task that landed itself** (giverny#580, [`crate::manage_land`]) is
+//! told the same two ways: the watch ends on its notice too, looks for a
+//! row's own command's end every [`LAND_POLL_MS`] while one waits on it,
+//! and wakes on a plain subagent's notice, which changes no feed.
+//!
 //! **Two ways in, one state.** The manager hears a check on its next own
 //! tool call ([`deliver`]), or, idle, from `giverny manage watch`
 //! ([`watch`]): a command it keeps running in the background, which sleeps
@@ -535,11 +540,19 @@ pub enum Watch {
 /// at their cap or gone quiet ([`Look::runs`], giverny#577) — so what is
 /// told here is not told again on the hook, nor what was told there here.
 pub fn watch_step(feed_dir: &Path, session: &str, now: u64, look: &dyn Look) -> Watch {
+    // A task that landed itself (giverny#580), first: what the manager
+    // checks next.
+    let landed = crate::manage_land::deliver(feed_dir, session, now);
     let (told, doc) = check(feed_dir, session, None, now, look);
     let cap = look.cap(now);
     let runs = look.runs(now);
-    if told.is_some() || cap.is_some() || runs.told.is_some() {
-        let all: Vec<String> = told.into_iter().chain(cap).chain(runs.told).collect();
+    if landed.is_some() || told.is_some() || cap.is_some() || runs.told.is_some() {
+        let all: Vec<String> = landed
+            .into_iter()
+            .chain(told)
+            .chain(cap)
+            .chain(runs.told)
+            .collect();
         return Watch::Told(all.join("\n\n"));
     }
     // A `run` with no Running row is watched too: its command can starve.
@@ -557,8 +570,19 @@ pub fn watch_step(feed_dir: &Path, session: &str, now: u64, look: &dyn Look) -> 
         return Watch::Idle;
     }
     // Never sooner than a moment on: what is due now was just looked at.
-    Watch::Until(doc.as_ref().and_then(next_due).map(|t| t.max(now + 1000)))
+    let due = doc.as_ref().and_then(next_due).map(|t| t.max(now + 1000));
+    // A row waiting on a command of its own to land is looked at again
+    // soon: nothing changes the feed when that command ends (giverny#580).
+    if crate::manage_land::is_pending(feed_dir, session) {
+        let soon = now + LAND_POLL_MS;
+        return Watch::Until(Some(due.map_or(soon, |d| d.min(soon))));
+    }
+    Watch::Until(due)
 }
+
+/// How often the watch looks for a row's own command's end while one
+/// waits on it to land (giverny#580).
+pub const LAND_POLL_MS: u64 = 5000;
 
 /// How often the watch looks at the feed between due times.
 pub const POLL_MS: u64 = 2000;
@@ -604,10 +628,15 @@ impl WatchLock {
     }
 }
 
-/// What tells the watch the feed changed: the feed's mtime and whether a
-/// check is pending.
-fn feed_stamp(feed_dir: &Path, session: &str, file: &Path) -> (Option<u128>, bool) {
-    (mtime_ns(file), marker(feed_dir, session).exists())
+/// What tells the watch the feed changed: the feed's mtime, whether a
+/// check is pending, and whether a landing notice waits (giverny#580: a
+/// plain subagent's end changes no feed).
+fn feed_stamp(feed_dir: &Path, session: &str, file: &Path) -> (Option<u128>, bool, bool) {
+    (
+        mtime_ns(file),
+        marker(feed_dir, session).exists(),
+        crate::manage_land::has_notices(feed_dir, session),
+    )
 }
 
 /// `giverny manage watch`: wait until a progress check is due on this
