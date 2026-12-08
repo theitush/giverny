@@ -31,9 +31,9 @@
 //!
 //! It is registered only while the manage skill is in
 //! (`management_panel.manage_skill`): with the skill off there is nothing to
-//! point at ([`crate::plugin`]). The same hook carries the reuse hint
-//! ([`crate::reuse_hint`], giverny#580); both notices ride one reply
-//! ([`pre_context`]).
+//! point at ([`crate::plugin`]). The same hook holds a spawn once for the
+//! reuse hint ([`crate::reuse_hint`], giverny#580); the nudge then rides
+//! that deny's reason, else it is plain context ([`pre_context`]).
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};

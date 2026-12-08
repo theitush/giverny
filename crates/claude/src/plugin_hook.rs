@@ -8,8 +8,8 @@
 //! subagent's report (`SubagentHandback`), which holds a task worker's report
 //! back once while background shells of its own still run ([`handback`],
 //! giverny#478), and, with the manage skill in, its `PreToolUse` Agent
-//! hook, which tells a session spawning a worker of an idle one of its own
-//! it could reuse ([`crate::reuse_hint`], giverny#580) and nudges a session
+//! hook, which holds a session's spawn of a worker once when an idle one of
+//! its own could be reused ([`crate::reuse_hint`], giverny#580) and nudges a session
 //! that is no manager toward the skill when a subagent it starts looks like
 //! task work ([`crate::manage_hint`], giverny#358), and the plugin's
 //! `UserPromptSubmit` hook, which sends a prompt that asks to manage to the
@@ -949,13 +949,14 @@ pub fn main() -> i32 {
         return 0;
     }
     // A session's own `Agent` call (a hook there only with the manage
-    // skill in): maybe the nudge toward the skill (giverny#358), and an
-    // idle worker of its own to reuse instead (giverny#580). A subagent's spawn goes on to the
+    // skill in): maybe the nudge toward the skill (giverny#358), and held
+    // once for an idle worker of its own to reuse instead (giverny#580). A subagent's spawn goes on to the
     // Bash check, which has nothing to say about it.
     if let Some(spawn) = crate::manage_hint::spawn_of(&input) {
         let feeds = crate::feed::feed_dir();
         let nudge = crate::manage_hint::nudge(&spawn, &feeds);
-        let reuse = crate::reuse_hint::hint(
+        // Held once to suggest an idle worker; the nudge rides the reason.
+        let held = crate::reuse_hint::hold(
             &spawn,
             &crate::reuse_hint::Env {
                 feeds: &feeds,
@@ -964,9 +965,11 @@ pub fn main() -> i32 {
                 now: manage::now_ms(),
             },
         );
-        let all: Vec<&str> = [nudge, reuse.as_deref()].into_iter().flatten().collect();
-        if !all.is_empty() {
-            println!("{}", crate::manage_hint::pre_context(&all.join("\n\n")));
+        if let Some(why) = held {
+            let all: Vec<&str> = [Some(why.as_str()), nudge].into_iter().flatten().collect();
+            println!("{}", deny(&all.join("\n\n")));
+        } else if let Some(nudge) = nudge {
+            println!("{}", crate::manage_hint::pre_context(nudge));
         }
         return 0;
     }

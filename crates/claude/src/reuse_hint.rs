@@ -29,11 +29,17 @@
 //! description names the task it worked on (its manager row's key, else
 //! the key its spawn description starts with). A brief file the prompt
 //! points to (`*.md` by absolute path, under [`BRIEF_MAX`] bytes) is read
-//! as part of the prompt. Then the call gets
-//! non-blocking context naming the worker, its context against the limit,
-//! what it shares with the new brief, and how to switch: for a manager
-//! session `giverny-manage start <task> --agent <id>` then SendMessage, for
-//! a plain one SendMessage. Only the [`LOOK_AT`] most recently written
+//! as part of the prompt. Then the call is **held once** ([`hold`]), as
+//! an estimate-less run is (giverny#562, Ita's "ask first"): denied with a
+//! reason naming the worker, its context against the limit, what it shares
+//! with the new brief, and how to reuse it — for a manager session
+//! `giverny-manage start <task> --agent <id>` then SendMessage, for a plain
+//! one SendMessage — or, to spawn fresh anyway, to repeat the same call.
+//! Held rather than told on a call that goes ahead: a spawn that went ahead
+//! is a worker to stop before the reuse, every time the hint is taken. The
+//! same call again (same session, prompt and description) passes, silently:
+//! its key is kept in `<feeds>/reuse-hint/<session>.json` while it is held
+//! and dropped as it passes. Only the [`LOOK_AT`] most recently written
 //! finished workers are looked at, so a session with a hundred workers
 //! costs a handful of transcript reads.
 //!
@@ -42,11 +48,11 @@
 //! manage skill is in: with the skill off there is no hint either.
 //!
 //! **Silent** for a read-only helper's spawn, a subagent's spawn, and when
-//! nothing qualifies; a worker over the limit is never suggested. The call
-//! is never held: the context rides on it, the spawn goes ahead, and the
-//! session decides (Giverny suggests, managers decide). One notice per
-//! spawn at most, naming the best fit: the task named first, then the most
-//! files in common, then the lightest.
+//! nothing qualifies; a worker over the limit is never suggested. A hold
+//! that could not be recorded is not made, since its retry could not pass.
+//! Giverny suggests, the session decides: one repeat and the spawn goes
+//! ahead. One hold per spawn at most, naming the best fit: the task named
+//! first, then the most files in common, then the lightest.
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
@@ -480,21 +486,84 @@ fn notice(fit: &Fit, max: u64, task: Option<&str>) -> String {
             shown.join(", ")
         ));
     }
-    let switch = match task {
-        Some(t) => format!(
-            "TaskStop the worker this call starts, run `giverny-manage start {t} --agent {id}`, \
-             then SendMessage {id} the same brief"
-        ),
-        None => {
-            format!("TaskStop the worker this call starts, then SendMessage {id} the same brief")
+    let reuse = match task {
+        Some(t) => {
+            format!("`giverny-manage start {t} --agent {id}`, then SendMessage {id} the brief")
         }
+        None => format!("SendMessage {id} the brief"),
     };
     format!(
-        "Giverny: worker {who} is idle, {weight}, and {}. This spawn goes ahead; if {id} \
-         suits the task better, it would start with what it already knows: {switch}. A fresh \
-         worker is the better choice when the task is unrelated. Your call.",
+        "Giverny: worker {who} is idle, {weight}, and {}. To reuse it: {reuse}. To spawn fresh \
+         anyway, repeat this same call — it goes through. A fresh worker is the better choice \
+         when the task is unrelated.",
         why.join(" and ")
     )
+}
+
+/// The directory under the feed dir the held spawns are kept in.
+pub const DIR: &str = "reuse-hint";
+
+/// How many held spawns a session remembers.
+const HELD_MAX: usize = 50;
+
+/// The hold on `spawn` (see the module doc): the deny reason the first
+/// time a worker qualifies, `None` when nothing does and for the same call
+/// repeated after a hold, which passes once and is forgotten.
+pub fn hold(spawn: &Spawn, env: &Env) -> Option<String> {
+    if !crate::manage_hint::is_worker(spawn) {
+        return None;
+    }
+    let file = held_path(env.feeds, &spawn.session)?;
+    let key = spawn_key(spawn);
+    let mut held: Vec<String> = std::fs::read(&file)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if held.contains(&key) {
+        held.retain(|k| *k != key);
+        let _ = keep_held(&file, &held);
+        return None;
+    }
+    let why = hint(spawn, env)?;
+    held.push(key);
+    let over = held.len().saturating_sub(HELD_MAX);
+    held.drain(..over);
+    if let Err(e) = keep_held(&file, &held) {
+        tracing::debug!("reuse hold for {} not recorded: {e}", spawn.session);
+        return None;
+    }
+    Some(why)
+}
+
+/// `<feeds>/reuse-hint/<session>.json`; `None` for an id unfit for a file
+/// name.
+fn held_path(feeds: &Path, session: &str) -> Option<PathBuf> {
+    let safe = !session.is_empty() && !session.contains(['/', '\\']) && !session.starts_with('.');
+    safe.then(|| feeds.join(DIR).join(format!("{session}.json")))
+}
+
+fn keep_held(file: &Path, held: &[String]) -> std::io::Result<()> {
+    if held.is_empty() {
+        return match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = file.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec(held)?)?;
+    std::fs::rename(&tmp, file)
+}
+
+/// A short stable name for a spawn: its prompt and description.
+fn spawn_key(spawn: &Spawn) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    spawn.prompt.hash(&mut h);
+    spawn.description.hash(&mut h);
+    format!("{:016x}", h.finish())
 }
 
 #[cfg(test)]
@@ -650,7 +719,10 @@ mod tests {
         // `lib.rs` alone says no file.
         assert!(!out.contains("lib.rs"), "{out}");
         // A plain session: SendMessage, no giverny-manage.
-        assert!(out.contains("SendMessage a1 the same brief"), "{out}");
+        assert!(
+            out.contains("To reuse it: SendMessage a1 the brief."),
+            "{out}"
+        );
         assert!(!out.contains("giverny-manage"), "{out}");
     }
 
@@ -776,8 +848,41 @@ mod tests {
         );
         assert!(out.contains("worked on `580-land`"), "{out}");
         assert!(
-            out.contains("`giverny-manage start 580-more --agent a1`, then SendMessage a1"),
+            out.contains("To reuse it: `giverny-manage start 580-more --agent a1`, then SendMessage a1 the brief."),
             "{out}"
+        );
+    }
+
+    #[test]
+    fn a_spawn_is_held_once_and_its_repeat_passes_silently() {
+        let w = World::new("hold");
+        w.worker("a1", "x", true, 10_000, &["/r/src/manage_hint.rs"]);
+        let spawn = w.spawn(None, "Edit src/manage_hint.rs");
+        let env = Env {
+            feeds: &w.feeds,
+            config: Some(&w.config),
+            probe: &Quiet,
+            now: 1_800_000_000_000,
+        };
+        let why = hold(&spawn, &env).expect("held");
+        assert!(
+            why.contains("repeat this same call — it goes through"),
+            "{why}"
+        );
+        assert_eq!(hold(&spawn, &env), None, "the repeat passes");
+        assert!(
+            !w.feeds.join(DIR).join("s.json").exists(),
+            "and is forgotten"
+        );
+        // Another spawn is a spawn of its own; the same one later is held again.
+        let mut other = spawn.clone();
+        other.description = Some("another".into());
+        assert!(hold(&other, &env).is_some());
+        assert!(hold(&spawn, &env).is_some());
+        // A read-only helper is never held.
+        assert_eq!(
+            hold(&w.spawn(Some("Explore"), "Edit src/manage_hint.rs"), &env),
+            None
         );
     }
 
