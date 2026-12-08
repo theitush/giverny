@@ -629,13 +629,19 @@ impl WatchLock {
 }
 
 /// What tells the watch the feed changed: the feed's mtime, whether a
-/// check is pending, and whether a landing notice waits (giverny#580: a
-/// plain subagent's end changes no feed).
-fn feed_stamp(feed_dir: &Path, session: &str, file: &Path) -> (Option<u128>, bool, bool) {
+/// check is pending, whether a landing notice waits (giverny#580: a plain
+/// subagent's end changes no feed), and the app's chores file.
+fn feed_stamp(
+    feed_dir: &Path,
+    session: &str,
+    file: &Path,
+) -> (Option<u128>, bool, bool, Option<u128>) {
     (
         mtime_ns(file),
         marker(feed_dir, session).exists(),
         crate::manage_land::has_notices(feed_dir, session),
+        // The app's chores: a missed stop's row to land (giverny#580).
+        mtime_ns(&crate::manage_chores::path(feed_dir, session)),
     )
 }
 

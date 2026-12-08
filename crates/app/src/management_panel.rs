@@ -2311,9 +2311,11 @@ pub fn due_chores(
 }
 
 /// What the rows ask of their manager rather than of the person
-/// (giverny#310): a paused Running row whose worker has finished, unlanded
-/// ([`Unworked::Finished`]), drawn under Next up (giverny#379) — a Running
-/// one lands itself since giverny#580; a Next up row waiting on nothing recorded
+/// (giverny#310): a Running row whose worker has finished, unlanded
+/// ([`Unworked::Finished`]) — since giverny#580 not a line to the manager
+/// but the fallback the hook lands it on, should its `SubagentStop` never
+/// have come — drawn under Next up when its manager paused it
+/// (giverny#379); a Next up row waiting on nothing recorded
 /// ([`Wait::idle_since`]); and a Running row with no worker at all, drawn
 /// under Next up ([`Unworked::NoWorker`], giverny#334) unless its manager
 /// paused or held it — the very rows the pane once drew in amber, from the
@@ -2331,20 +2333,37 @@ pub fn chores(
     feed: Option<&Feed>,
     live: &[SubagentRow],
     logs: &Logs,
-    _shells: &Shells,
+    shells: &Shells,
     now_ms: u64,
 ) -> Vec<Chore> {
     with_rows(feed, live, logs, now_ms, |_, rows| {
+        let shells = &cmd_shells(shells, &rows);
         let mut out = Vec::new();
         for row in rows.iter().filter(|r| drawn.keeps(r)) {
             let Some(key) = row.feed.map(|f| f.key.clone()) else {
                 continue;
             };
             let chore = match row.stage {
-                // A Running row whose worker finished, or whose own command
-                // ended, lands itself and its manager is told to check it
-                // (giverny#580, `manage_land`): no chore.
-                Stage::Running => None,
+                // Asleep on its own shell: Claude Code wakes it, nothing to
+                // land (giverny#476).
+                Stage::Running if asleep_on(row, shells, now_ms).is_some() => None,
+                // Killed with its session: its worker never finished, and
+                // the manager heard it on its comeback (giverny#489).
+                Stage::Running if killed(row) => None,
+                // Its worker finished, or its own command ended, and the
+                // row has not landed: it lands itself at the worker's
+                // `SubagentStop` (giverny#580); should that never come
+                // (TaskStop, the session's end), this chore is the
+                // fallback, and the hook lands it the same way.
+                Stage::Running => match unworked(row, now_ms) {
+                    Some(Unworked::Finished { how, ended_ms }) => ended_ms.map(|since| Chore {
+                        key,
+                        kind: manage_chores::Kind::Land,
+                        since,
+                        how: Some(how.to_string()),
+                    }),
+                    _ => None,
+                },
                 // A Running row benched for want of a worker: spawn or hand
                 // it one, or set it aside. One its manager paused or held is
                 // set aside already. A paused one whose worker finished,
@@ -4815,7 +4834,8 @@ mod tests {
         assert!(t.lines[0].click.cmd_running);
         assert_eq!(todo(&running, T0), vec![]);
         // Ended: still Running until the hook lands it (giverny#580), read
-        // finished, and no chore: landing is the hook's, not the manager's.
+        // finished; three minutes on, the fallback chore the hook lands it
+        // on, should nothing have landed it.
         let ended = with_cmds(row(4_194_400), &[], T0);
         let t = table(&ended, T0 + 60_000);
         assert_eq!(t.lines[0].stage, Stage::Running);
@@ -4825,7 +4845,10 @@ mod tests {
             t.lines[0].now
         );
         let later = T0 + manage_chores::LAND_GRACE_MS;
-        assert_eq!(todo(&ended, later), vec![]);
+        assert_eq!(
+            todo(&ended, later),
+            vec![(manage_chores::Kind::Land, Some(CMD_FINISHED.to_string()))]
+        );
     }
 
     /// A session that is no manager (giverny#560): its own command's row is
@@ -5570,7 +5593,7 @@ mod tests {
 
     /// giverny#571: a task's worker that ended its turn while a `run` its
     /// call started runs on is waiting until it ends; a Next up row still
-    /// says `NextUp`. No land chore either way: the row lands itself
+    /// says `NextUp`. Then the land chore, the hook's fallback
     /// (giverny#580).
     #[test]
     fn a_task_worker_waits_on_a_run_it_started() {
@@ -5610,15 +5633,16 @@ mod tests {
                 T0,
             )
             .into_iter()
-            .filter(|c| c.key == "t3")
+            .filter(|c| c.kind == manage_chores::Kind::Land)
             .map(|c| c.key)
             .collect::<Vec<_>>()
         };
         assert!(land(&f).is_empty(), "waiting: nothing to land");
         f.rows[1].cmd_running = false;
         f.rows[1].running_cmd = None;
-        // Its command ended: the hook lands it (giverny#580), no chore.
-        assert!(land(&f).is_empty(), "the row lands itself");
+        // Its command ended: the fallback chore the hook lands it on
+        // (giverny#580), should its worker's stop not have.
+        assert_eq!(land(&f), ["t3"], "its command ended: the hook lands it");
     }
 
     #[test]

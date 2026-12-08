@@ -14,10 +14,13 @@
 //! too, `no worker yet`); the manager session that owns them hears of each
 //! once, as one line on its next tool call.
 //!
-//! A Running row whose worker finished is no chore any more (giverny#580):
-//! it lands itself and its manager is told to check the work
-//! ([`crate::manage_land`]). A paused one does not: its manager set it
-//! aside, and lands or resumes it.
+//! A Running row whose worker finished is no line to the manager any more
+//! (giverny#580): it lands itself at the worker's `SubagentStop` and its
+//! manager is told to check the work ([`crate::manage_land`]). Should that
+//! stop never come (a worker stopped with TaskStop, its session ended), the
+//! app's [`Kind::Land`] chore is the fallback, and the hook lands the row
+//! the same way on it ([`take_land`]). A paused one does not land: its
+//! manager set it aside, and lands or resumes it.
 //!
 //! **Only of drawn rows** (giverny#357). The chores come from the rows the
 //! pane draws, and a session that is no manager draws only rows a real
@@ -75,6 +78,13 @@ pub const CHORES_DIR: &str = "chores";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
+    /// Its worker finished (or its own command ended) and the row has not
+    /// landed: the fallback for a `SubagentStop` that never came — a worker
+    /// stopped with TaskStop, its session ended (giverny#580). Not told:
+    /// the hook lands the row itself, as at the worker's end, and tells
+    /// the manager to check the work ([`take_land`],
+    /// [`crate::manage_land::deliver`]).
+    Land,
     /// Its worker finished and its row is paused (giverny#379): land it, or
     /// resume it. A row paused for a Giverny restart whose worker finished
     /// meanwhile sat under Next up as `paused since …`, work done, and
@@ -100,19 +110,19 @@ impl Kind {
     /// The row field delivering it stamps.
     fn field(self) -> &'static str {
         match self {
-            Kind::LandPaused | Kind::NowPaused => "land_nudged",
+            Kind::Land | Kind::LandPaused | Kind::NowPaused => "land_nudged",
             Kind::Start => "start_nudged",
             Kind::Worker => "worker_nudged",
         }
     }
 
     /// Whether a row of the manager session's file in `stage` is still
-    /// this chore's: a Next up row still planned; a paused finished
-    /// worker's row not landed (whether it is still paused, [`stamp`]
-    /// asks); a row with no worker still Running.
+    /// this chore's: a Next up row still planned; a finished worker's row
+    /// not landed (whether a paused one is still paused, [`stamp`] asks); a
+    /// row with no worker still Running.
     fn stands_in(self, stage: Option<Stage>) -> bool {
         match self {
-            Kind::LandPaused | Kind::NowPaused => {
+            Kind::Land | Kind::LandPaused | Kind::NowPaused => {
                 matches!(stage, Some(Stage::Running | Stage::Planned))
             }
             Kind::Start => stage == Some(Stage::Planned),
@@ -122,7 +132,7 @@ impl Kind {
 
     fn threshold_ms(self) -> u64 {
         match self {
-            Kind::LandPaused => LAND_GRACE_MS,
+            Kind::Land | Kind::LandPaused => LAND_GRACE_MS,
             Kind::NowPaused => 0,
             Kind::Start => IDLE_PLANNED_MS,
             Kind::Worker => feed::HANDOFF_WINDOW_MS,
@@ -157,7 +167,7 @@ impl Chore {
     /// The manager has been told of it already: `row` carries its stamp.
     pub fn told(&self, row: &FeedRow) -> bool {
         let stamp = match self.kind {
-            Kind::LandPaused | Kind::NowPaused => row.land_nudged_ms,
+            Kind::Land | Kind::LandPaused | Kind::NowPaused => row.land_nudged_ms,
             Kind::Start => row.start_nudged_ms,
             Kind::Worker => row.worker_nudged_ms,
         };
@@ -172,6 +182,11 @@ impl Chore {
         let key = &self.key;
         let ago = feed::fmt_span((now.saturating_sub(self.since) / 1000) as i64);
         match self.kind {
+            // Never told: the hook lands the row ([`take_land`]). Should a
+            // line be asked for, it says what Giverny does.
+            Kind::Land => format!(
+                "Giverny: `{key}`'s worker ended {ago} ago with no landing: Giverny lands it."
+            ),
             // Its worker may have finished before the pause as well as
             // during it: the line says only that both are so.
             Kind::LandPaused => format!(
@@ -302,7 +317,11 @@ pub fn deliver(feed_dir: &Path, session: &str, now: u64) -> Option<String> {
     std::fs::metadata(&path).ok()?;
     let _lock = Lock::take(&path).ok()?;
     let (chores, finishing) = read_all(&path);
-    let (due, later): (Vec<Chore>, Vec<Chore>) = chores.into_iter().partition(|c| c.is_due(now));
+    // A finished worker's unlanded row is the hook's to land, not a line
+    // ([`take_land`]): kept for it.
+    let (due, later): (Vec<Chore>, Vec<Chore>) = chores
+        .into_iter()
+        .partition(|c| c.is_due(now) && c.kind != Kind::Land);
     let lines = if due.is_empty() {
         Vec::new()
     } else {
@@ -310,6 +329,31 @@ pub fn deliver(feed_dir: &Path, session: &str, now: u64) -> Option<String> {
     };
     let _ = write(&path, &later, &finishing);
     (!lines.is_empty()).then(|| lines.join("\n\n"))
+}
+
+/// The hook's side of the fallback landing (giverny#580): `session`'s due
+/// [`Kind::Land`] chores, taken from the file, each as its row's key and
+/// the worker's end. A `stat` when there are none.
+pub fn take_land(feed_dir: &Path, session: &str, now: u64) -> Vec<(String, u64)> {
+    if !safe(session) {
+        return Vec::new();
+    }
+    let path = path(feed_dir, session);
+    if std::fs::metadata(&path).is_err() {
+        return Vec::new();
+    }
+    let Ok(_lock) = Lock::take(&path) else {
+        return Vec::new();
+    };
+    let (chores, finishing) = read_all(&path);
+    let (land, rest): (Vec<Chore>, Vec<Chore>) = chores
+        .into_iter()
+        .partition(|c| c.kind == Kind::Land && c.is_due(now));
+    if land.is_empty() {
+        return Vec::new();
+    }
+    let _ = write(&path, &rest, &finishing);
+    land.into_iter().map(|c| (c.key, c.since)).collect()
 }
 
 /// Stamp each of `due` that still stands on its row in `session`'s file, and

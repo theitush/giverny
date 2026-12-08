@@ -148,6 +148,8 @@ usage: giverny manage <command> [args] [--session <id>]
   reply <msg-id> \"<text>\"     answer an ask (or a reply); it reaches the asker
                               the same way
   run   <task> [--ram 3G ...] -- <cmd…>
+                              (on a task that landed itself, it reopens it
+                              first: Running again until the command ends)
                               run a worker's heavy command under the task's
                               lease: capped by a systemd scope where there is
                               one (else plain, advisory), its slots locked for
@@ -682,7 +684,7 @@ fn reopen(row: &mut Map<String, Value>, key: &str, agent: &str, f: &Flags, now: 
         row.insert("paused_since".into(), json!(stamp(ended)));
     }
     close_pause(row, now);
-    for k in ["ended", "landing", "review", "worker_ended"] {
+    for k in ["ended", "landing", "review", "worker_ended", "auto_landed"] {
         row.remove(k);
     }
     row.insert("stage".into(), json!("running"));
@@ -1506,6 +1508,7 @@ pub fn apply(
                     "cmd",
                     "log",
                     "worker_ended",
+                    "auto_landed",
                 ] {
                     row.remove(k);
                 }
@@ -1725,6 +1728,11 @@ pub fn apply(
             row.insert("ended".into(), json!(stamp(now)));
             row.insert("landing".into(), json!(landing));
             row.remove("worker_ended");
+            // Landed by Giverny on its work's end: a `run` or `start --cmd`
+            // of it reopens it ([`reopen_auto`]).
+            if f.auto_land {
+                row.insert("auto_landed".into(), json!(true));
+            }
             // `run_in` gives the lease back to the ledger.
             row.remove("lease");
             set_str(row, "review", &f.review);
@@ -1834,6 +1842,8 @@ fn landing_of(f: &Flags) -> String {
 fn reland(row: &mut Map<String, Value>, key: &str, f: &Flags) -> String {
     let landing = landing_of(f);
     row.insert("landing".into(), json!(landing));
+    // Landed by hand now: a `run` of it no longer reopens it.
+    row.remove("auto_landed");
     match &f.review {
         Some(r) => {
             row.insert("review".into(), json!(r));
@@ -1845,6 +1855,67 @@ fn reland(row: &mut Map<String, Value>, key: &str, f: &Flags) -> String {
     set_str(row, "note", &f.note);
     format!("{key} had landed already: its outcome is now {landing}; its times stand")
 }
+
+/// A `run` or `start --cmd` of `task`, whose row landed itself
+/// (giverny#580: its worker ended, or its command), when more work goes on
+/// under it: the row is Running again, as `start --agent` revives a landed
+/// row, the time it sat landed left out of its working time; the landing's
+/// history line is told again as `Reopened`, which teaches no estimate
+/// (its next landing counts the whole); its notice, not yet read, goes.
+/// A row its worker held lands again when the command ends (its worker had
+/// ended). A row landed by hand, or with an outcome, is left alone. Says
+/// what it did, or `None`.
+pub(crate) fn reopen_auto(dir: &Path, session: &str, task: &str, now: u64) -> Option<String> {
+    let file = file_for(dir, session);
+    std::fs::metadata(&file).ok()?;
+    let (landed, gap, worker) = {
+        let _lock = Lock::take(&file).ok()?;
+        let mut doc = read_doc(dir, session)?;
+        let rows = rows_mut(&mut doc).ok()?;
+        let i = find(rows, task)?;
+        let row = rows[i].as_object_mut()?;
+        if stage_of(row) != Some(feed::Stage::Done)
+            || row.get("auto_landed").and_then(Value::as_bool) != Some(true)
+        {
+            return None;
+        }
+        let landed = record_of(row, session, &sleeps::load(dir));
+        let ended = ms_of(row, "ended").unwrap_or(now);
+        if !row.contains_key("paused_since") {
+            row.insert("paused_since".into(), json!(stamp(ended)));
+        }
+        close_pause(row, now);
+        for k in ["ended", "landing", "review", "auto_landed"] {
+            row.remove(k);
+        }
+        row.insert("stage".into(), json!("running"));
+        let worker = row.contains_key("agent_id");
+        if worker {
+            row.insert("worker_ended".into(), json!(stamp(ended)));
+        }
+        write(&file, &doc).ok()?;
+        (landed, now.saturating_sub(ended), worker)
+    };
+    if let (Some(h), Some(mut rec)) = (manage_history::path(dir), landed) {
+        rec.outcome = Some(REOPENED.to_string());
+        if let Err(e) = manage_history::append(&h, &rec) {
+            eprintln!("giverny manage: {}: {e}", h.display());
+        }
+    }
+    crate::manage_land::retract(dir, session, task);
+    if worker {
+        crate::manage_land::mark_pending(dir, session);
+    }
+    Some(format!(
+        "{task} had landed itself; reopened, Running again: the {} since it landed is left \
+         out of its time, and it lands again when this ends",
+        feed::fmt_span((gap / 1000) as i64)
+    ))
+}
+
+/// The outcome a reopened landing's history line is told again with: no
+/// finished task, so it teaches no estimate.
+pub const REOPENED: &str = "Reopened";
 
 /// What a Next up row waits on, as `show` says it: the dispatcher's hold,
 /// the task it is planned after (until that lands), a queued lease.
@@ -2187,6 +2258,17 @@ pub fn run_in_code(
     {
         eprintln!("giverny manage: {e}");
     }
+    // More work under a task that landed itself — a `run` of it, a `start
+    // --cmd` — puts it back in Running (giverny#580): a manager runs
+    // several commands under one task.
+    let reopened = match cmd {
+        Cmd::Run(task) => reopen_auto(dir, session, task, now),
+        Cmd::Start(task) if flags.cmd_pid.is_some() => reopen_auto(dir, session, task, now),
+        _ => None,
+    };
+    if let (Cmd::Run(task), Some(r)) = (cmd, &reopened) {
+        eprintln!("giverny manage run {task}: {r}");
+    }
     match cmd {
         Cmd::Claim(task) => return claim(dir, &ledger, session, task, flags, now, cap),
         Cmd::Run(task) => {
@@ -2308,6 +2390,9 @@ pub fn run_in_code(
     if let Cmd::Resume(task) = cmd {
         let live = crate::bg_shells::task_shells(dir, session, task, &crate::bg_shells::System);
         msg.push_str(&crate::bg_shells::still_running(task, &live, now));
+    }
+    if let (Cmd::Start(_), Some(r)) = (cmd, &reopened) {
+        msg = format!("{r}\n{msg}");
     }
     // A row tied to a command of its own lands when that ends: Giverny
     // looks for its end on the manager's calls and its watch (giverny#580).

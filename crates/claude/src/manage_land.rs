@@ -22,6 +22,19 @@
 //! (its next tool call) is no longer ended: its stamp goes
 //! ([`woke`]).
 //!
+//! **A missed stop.** Should a worker's `SubagentStop` never come (one
+//! stopped with TaskStop, its session ended: not known to fire it), the
+//! app, which sees Claude Code's own word that the worker finished, keeps a
+//! `land` chore for its Running row three minutes on; the hook takes it on
+//! the manager's next call or its watch and lands the row the same way, at
+//! the worker's end ([`deliver`]). Done there rather than in the app: the
+//! Windows app has no `/proc` to tell what of the task still runs.
+//!
+//! **More work under it.** A `run` or `start --cmd` of a row that landed
+//! itself puts it back in Running, the time it sat landed left out, and
+//! takes back its notice if unread ([`manage::reopen_auto`], [`retract`]);
+//! one landed by hand is left alone.
+//!
 //! **The spawning session is told**, once: the notice waits in
 //! `<feed dir>/landed/<session>.json` for its next own tool call or prompt
 //! ([`deliver`]), or its `giverny-manage watch`, which ends on it and so
@@ -243,7 +256,7 @@ fn land(feed_dir: &Path, session: &str, key: &str, now: u64) -> bool {
         return false;
     }
     if let Some(line) = manager_notice(feed_dir, session, key) {
-        push(feed_dir, session, line);
+        push(feed_dir, session, Some(key), line);
     }
     true
 }
@@ -323,7 +336,58 @@ pub fn deliver(feed_dir: &Path, session: &str, now: u64) -> Option<String> {
         return None;
     }
     sweep(feed_dir, session, now);
+    for (key, ended_ms) in crate::manage_chores::take_land(feed_dir, session, now) {
+        missed_stop(feed_dir, session, &key, ended_ms, now);
+    }
     take(feed_dir, session)
+}
+
+/// The fallback for a `SubagentStop` that never came (giverny#580): the app
+/// saw row `key`'s worker finished at `ended_ms`, three minutes or more
+/// ago, with nothing of it running and no landing ([`crate::manage_chores::Kind::Land`]).
+/// It lands as at that end, stamped then: now when nothing of it runs,
+/// else when what runs ends; with shells of the worker's own running, at
+/// its next end. The same notice goes to its manager.
+fn missed_stop(feed_dir: &Path, session: &str, key: &str, ended_ms: u64, now: u64) {
+    let Some(doc) = manage::read_doc(feed_dir, session) else {
+        return;
+    };
+    let Some(r) = row(&doc, key).filter(|r| under_way(r)) else {
+        return;
+    };
+    let at = ended_ms
+        .max(manage::ms_of(r, "started").unwrap_or(0))
+        .min(now);
+    let still = manage::still_runs_but_worker(feed_dir, session, key, &doc, now);
+    if still.is_empty() {
+        land(feed_dir, session, key, at);
+        return;
+    }
+    let agent = r.get("agent_id").and_then(Value::as_str);
+    if !still
+        .shells
+        .iter()
+        .any(|l| Some(l.shell.agent.as_str()) == agent)
+    {
+        stamp_ended(feed_dir, session, key, Some(at));
+        mark_pending(feed_dir, session);
+    }
+}
+
+/// One notice waiting: the row it is of (none for a plain subagent's),
+/// and its line.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct Notice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
+    line: String,
+}
+
+fn read_notices(path: &Path) -> Vec<Notice> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
 /// The notices waiting, taken.
@@ -331,12 +395,30 @@ fn take(feed_dir: &Path, session: &str) -> Option<String> {
     let path = notices_path(feed_dir, session);
     std::fs::metadata(&path).ok()?;
     let _lock = Lock::take(&path).ok()?;
-    let lines: Vec<String> = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let lines: Vec<String> = read_notices(&path).into_iter().map(|n| n.line).collect();
     let _ = std::fs::remove_file(&path);
     (!lines.is_empty()).then(|| lines.join("\n\n"))
+}
+
+/// Row `key` is Running again ([`manage::reopen_auto`]): its landing's
+/// notice, not read yet, goes.
+pub fn retract(feed_dir: &Path, session: &str, key: &str) {
+    let path = notices_path(feed_dir, session);
+    if std::fs::metadata(&path).is_err() {
+        return;
+    }
+    let Ok(_lock) = Lock::take(&path) else { return };
+    let mut all = read_notices(&path);
+    let before = all.len();
+    all.retain(|n| n.key.as_deref() != Some(key));
+    if all.len() == before {
+        return;
+    }
+    if all.is_empty() {
+        let _ = std::fs::remove_file(&path);
+    } else {
+        let _ = manage::write(&path, &json!(all));
+    }
 }
 
 /// Whether notices wait for `session`.
@@ -344,8 +426,8 @@ pub fn has_notices(feed_dir: &Path, session: &str) -> bool {
     safe(session) && notices_path(feed_dir, session).exists()
 }
 
-/// Queue `line` for `session`.
-fn push(feed_dir: &Path, session: &str, line: String) {
+/// Queue `line` for `session`, of row `key` when it is a row's.
+fn push(feed_dir: &Path, session: &str, key: Option<&str>, line: String) {
     let path = notices_path(feed_dir, session);
     if let Some(d) = path.parent()
         && std::fs::create_dir_all(d).is_err()
@@ -353,12 +435,12 @@ fn push(feed_dir: &Path, session: &str, line: String) {
         return;
     }
     let Ok(_lock) = Lock::take(&path) else { return };
-    let mut lines: Vec<String> = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    lines.push(line);
-    let _ = manage::write(&path, &json!(lines));
+    let mut all = read_notices(&path);
+    all.push(Notice {
+        key: key.map(String::from),
+        line,
+    });
+    let _ = manage::write(&path, &json!(all));
 }
 
 fn span(s: u64) -> String {
@@ -499,6 +581,7 @@ pub fn plain_stopped(feed_dir: &Path, stop: &Stop, now: u64) {
     push(
         feed_dir,
         &stop.session,
+        None,
         format!(
             "Giverny: {what} ({agent}) is done ({}): read its report and diff, run the tests.",
             against(work_s, Some(first), Some(last))
@@ -643,6 +726,112 @@ mod tests {
         };
         assert!(t.contains("`bt`'s command ended"), "{t}");
         assert_eq!(watch_step(&dir, s, T0 + 3 * MIN, &Quiet), Watch::Idle);
+    }
+
+    #[test]
+    fn more_work_under_a_row_that_landed_itself_reopens_it() {
+        let (dir, s) = (scratch("reopen"), "land-reopen");
+        // A worker's row lands at its end; its notice waits, unread.
+        run(&dir, s, "start t1 --eta 20 --agent w1", T0).unwrap();
+        worker_stopped(&dir, &stop(s, "w1"), T0 + 10 * MIN);
+        assert_eq!(stage(&dir, s, "t1"), Some(feed::Stage::Done));
+        // A `run` of it (as `run_in` does for one) puts it back: Running,
+        // the 5m it sat landed left out, its notice gone.
+        let runs = crate::run_live::runs_dir(&crate::resources::ledger_path(&dir));
+        std::fs::create_dir_all(&runs).unwrap();
+        let live = crate::run_live::register(&runs.join("3-0.stats"), "t1", s, T0 + 15 * MIN);
+        let said = manage::reopen_auto(&dir, s, "t1", T0 + 15 * MIN).unwrap();
+        assert!(said.contains("reopened"), "{said}");
+        let r = the_row(&dir, s, "t1");
+        assert_eq!(manage::stage_of(&r), Some(feed::Stage::Running));
+        assert!(!r.contains_key("ended") && !r.contains_key("landing"));
+        assert_eq!(manage::u64_of(&r, "paused_s"), Some(5 * 60));
+        assert!(r.contains_key(ENDED), "its worker had ended");
+        assert_eq!(deliver(&dir, s, T0 + 15 * MIN), None, "the notice went");
+        // The first landing teaches nothing now.
+        let h = history(&dir);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].outcome.as_deref(), Some(manage::REOPENED));
+        assert_eq!(
+            manage_history::instinct(&h, manage_history::Track::Guess, None, None),
+            None
+        );
+        // The command ends: it lands again, its whole working time counted.
+        drop(live);
+        after_run(&dir, s, "t1", T0 + 25 * MIN);
+        assert_eq!(stage(&dir, s, "t1"), Some(feed::Stage::Done));
+        let h = history(&dir);
+        assert_eq!(h.len(), 2);
+        assert_eq!(
+            (h[1].outcome.as_deref(), h[1].work_s),
+            (Some("Done"), 20 * 60)
+        );
+        let told = deliver(&dir, s, T0 + 26 * MIN).unwrap();
+        assert!(told.contains("`t1` is done (20m, est. 20m)"), "{told}");
+
+        // A `start --cmd` of a row that landed itself goes through `run_in`.
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let said = run(
+            &dir,
+            s,
+            &format!("start t1 --cmd {}", child.id()),
+            T0 + 30 * MIN,
+        )
+        .unwrap();
+        assert!(said.contains("reopened"), "{said}");
+        assert_eq!(stage(&dir, s, "t1"), Some(feed::Stage::Running));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(deliver(&dir, s, T0 + 31 * MIN).is_some());
+        assert_eq!(stage(&dir, s, "t1"), Some(feed::Stage::Done));
+
+        // One landed by hand with an outcome is left alone.
+        run(&dir, s, "land t1 --outcome Blocked", T0 + 32 * MIN).unwrap();
+        assert_eq!(manage::reopen_auto(&dir, s, "t1", T0 + 33 * MIN), None);
+        assert_eq!(stage(&dir, s, "t1"), Some(feed::Stage::Done));
+        run(&dir, s, "start t2 --eta 5", T0).unwrap();
+        run(&dir, s, "land t2", T0 + MIN).unwrap();
+        assert_eq!(manage::reopen_auto(&dir, s, "t2", T0 + 2 * MIN), None);
+    }
+
+    #[test]
+    fn a_missed_stop_lands_on_the_apps_chore_at_the_workers_end() {
+        use crate::manage_chores::{Chore, Kind, publish};
+        let (dir, s) = (scratch("missed"), "land-missed");
+        run(&dir, s, "start t1 --eta 20 --agent w1", T0).unwrap();
+        run(&dir, s, "start t2 --eta 20 --agent w2", T0).unwrap();
+        // The app saw both workers finish, no SubagentStop having come.
+        let chore = |key: &str, since: u64| Chore {
+            key: key.into(),
+            kind: Kind::Land,
+            since,
+            how: Some("stopped".into()),
+        };
+        publish(
+            &dir,
+            s,
+            &[chore("t1", T0 + 12 * MIN), chore("t2", T0 + 14 * MIN)],
+        )
+        .unwrap();
+        // Not due yet: nothing; the manager's own chores leave it be.
+        assert_eq!(deliver(&dir, s, T0 + 13 * MIN), None);
+        assert_eq!(crate::manage_chores::deliver(&dir, s, T0 + 16 * MIN), None);
+        // Due: it lands, stamped at the worker's end, and the manager is
+        // told the same way. Only t1 is due.
+        let told = deliver(&dir, s, T0 + 16 * MIN).unwrap();
+        assert!(told.contains("`t1` is done (12m, est. 20m)"), "{told}");
+        assert_eq!(
+            manage::ms_of(&the_row(&dir, s, "t1"), "ended"),
+            Some(T0 + 12 * MIN)
+        );
+        assert_eq!(stage(&dir, s, "t2"), Some(feed::Stage::Running));
+        let told = deliver(&dir, s, T0 + 18 * MIN).unwrap();
+        assert!(told.contains("`t2` is done (14m"), "{told}");
+        assert_eq!(history(&dir).len(), 2);
+        assert_eq!(deliver(&dir, s, T0 + 19 * MIN), None, "once");
     }
 
     #[test]
