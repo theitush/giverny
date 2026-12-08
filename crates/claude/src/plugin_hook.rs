@@ -55,7 +55,9 @@
 //!   in the background are recorded on its `PostToolUse`, checked on its
 //!   `SubagentStop`), and a worker that ran out of its figure or asked for
 //!   much more time, with what it has done so far, for the manager to
-//!   judge ([`crate::manage_progress`], giverny#473).
+//!   judge ([`crate::manage_progress`], giverny#473), and a `run` command
+//!   starved at its memory cap or gone quiet, with what would fix it
+//!   ([`crate::run_health`], giverny#577).
 //! - **What a subagent leaves running.** A subagent finishing with a
 //!   background shell or monitor of its own still running is asked, once,
 //!   whether it should keep running ([`crate::leftovers::subagent_stop`]);
@@ -381,6 +383,9 @@ pub fn run_with(
                     .map(Path::new),
             },
         ),
+        // A `run` command starved at its memory cap or gone quiet
+        // (giverny#577), shared with the watch.
+        crate::run_health::deliver(dir, session, now).told,
         crate::bg_shells::deliver(dir, session, now, &crate::bg_shells::System),
         spawned(payload, dir, session, in_tab),
         crate::leftovers::deliver(dir, session),

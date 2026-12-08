@@ -142,7 +142,11 @@ under the task and the row is Running with its clock while it runs, and
 opening it shows the command's output.
 
 - `giverny-manage run <task> -- <command>` (in the background for a long one):
-  the row is Running while any `run` of the task is.
+  the row is Running while any `run` of the task is. Claim what it needs
+  first (`giverny-manage claim <task> --ram <n>`): on the default lease a
+  build that needs more is slowed at twice the lease, not killed, and
+  crawls. While it runs, keep a `giverny-manage watch` going too (see **A
+  progress check**): the command's own end wakes you only when it is over.
 - A command started some other way (`nohup … > out.log 2>&1 &`, a script that
   calls `run` itself between steps): tie the row to it with
   `giverny-manage start <task> --cmd $! --log out.log`, which keeps it Running
@@ -219,12 +223,23 @@ When you spawn one:
   re-estimate the row or split the task if that is what it needs. Giverny
   stops and re-estimates nothing.
   - **Keep one `giverny-manage watch` running in the background** (Bash with
-    `run_in_background`) while you have Running rows: it sleeps until the
-    next check falls due or a worker nears the context cap (below), prints
-    it and exits, and its exit wakes you even while you wait idle for your
-    workers. Read its output file — that is the
-    check — act on it, then start a fresh `watch`. One that says nothing is
-    Running needs no restart until a task runs again.
+    `run_in_background`) whenever work is in flight: Running rows, workers,
+    or `run` commands, yours included. It sleeps until a row needs you —
+    a figure runs out, a worker asks for much more time or nears the
+    context cap (below), a `run` command starves at its memory cap or uses
+    no CPU for 15 minutes — prints why and exits, and its exit wakes you
+    even while you wait idle. Hooks reach you only on your own tool calls;
+    without a watch, an idle wait hears nothing. Read its output file —
+    that is the check — act on it, then start a fresh `watch` straight
+    away. One that says nothing is Running needs no restart until work
+    runs again.
+- **A `run` starved at its memory cap.** Its command is slowed, not
+  killed, so it crawls while its clock runs. Giverny names the row, what it
+  measured, and the fix: stop it (`kill <pid>`), `giverny-manage release
+  <task>`, `giverny-manage claim <task> --ram <more>`, and run it again
+  (tell its worker so, if a worker runs it). Or let it crawl: your call.
+  A `run` gone quiet (next to no CPU for 15 minutes) is told the same way:
+  look at its output and decide whether it is stuck.
 - **A worker near the context cap.** Giverny keeps a working worker's
   context under a cap (450k tokens unless set otherwise in Settings →
   Management panel). When a Running worker reaches 85% of it, Giverny tells

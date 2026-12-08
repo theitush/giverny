@@ -104,12 +104,15 @@ usage: giverny manage <command> [args] [--session <id>]
   accuracy [--repo R]         how every estimator's instinct and figures fared
                               against the time really worked, older tasks
                               against recent
-  watch                       wait for this session's next progress check (a
-                              worker's figure runs out, or it asked for much
-                              more time), print it and end; with nothing
-                              Running, end at once. Run it in the background
-                              while tasks run: its end wakes you. One per
-                              session; it only prints
+  watch                       wait until a row of this session needs you (a
+                              figure runs out, a worker asks for much more
+                              time or nears its context cap, a `run` command
+                              starves at its memory cap or uses no CPU for
+                              15m), print why and the command that would fix
+                              it, and end; with nothing Running, end at once.
+                              Run it in the background while tasks or `run`s
+                              go, and again after it ends: its end wakes you.
+                              One per session; it only prints
   path                        print the feed file's path
   clear-done                  clear the Done rows: from this session's feed,
                               and from the management panel of the Giverny tab it runs in
@@ -767,8 +770,21 @@ fn is_wait(why: Option<&str>) -> bool {
 
 /// Close an open waiting span at `now`: its length goes to `wait_s`, which
 /// the history takes off the task's working time. The pane's
-/// clock is not moved: a wait is still wall time.
+/// clock is not moved: a wait is still wall time. A note `run` put up for
+/// the wait ([`mark_waiting`]: "queued for a lease") goes with it, the
+/// row's note before it back, unless someone has noted the row since
+/// (giverny#577: a granted lease read "queued" for two hours).
 fn close_wait(row: &mut Map<String, Value>, now: u64) {
+    let wait_note = row.remove(WAIT_NOTE);
+    let before = row.remove(NOTE_BEFORE_WAIT);
+    if let Some(n) = wait_note
+        && row.get("note") == Some(&n)
+    {
+        match before {
+            Some(b) => row.insert("note".into(), b),
+            None => row.remove("note"),
+        };
+    }
     let Some(since) = ms_of(row, "waiting_since") else {
         return;
     };
@@ -2848,6 +2864,11 @@ pub(crate) fn edit_row(
     write(&file, &doc).is_ok()
 }
 
+/// The note [`mark_waiting`] put on a row, and the one it replaced: both
+/// go when the wait closes ([`close_wait`]).
+const WAIT_NOTE: &str = "wait_note";
+const NOTE_BEFORE_WAIT: &str = "note_before_wait";
+
 /// Open (`Some(note)`) or close (`None`) a waiting span on a Running row,
 /// as `eta --why wait` and the next plain `eta` do: `run` waiting on a slot
 /// or a queued lease is not work. Opens only where no wait or pause is
@@ -2867,7 +2888,10 @@ pub(crate) fn mark_waiting(
                 && !row.contains_key("paused_since")
             {
                 row.insert("waiting_since".into(), json!(stamp(now)));
-                row.insert("note".into(), json!(n));
+                if let Some(before) = row.insert("note".into(), json!(n)) {
+                    row.insert(NOTE_BEFORE_WAIT.into(), before);
+                }
+                row.insert(WAIT_NOTE.into(), json!(n));
                 opened = true;
             }
         }
@@ -3683,6 +3707,36 @@ mod tests {
         let shown = run(&dir, "show", T0 + 61 * MIN).unwrap();
         assert!(shown.contains("auth-fix"), "{shown}");
         assert!(shown.contains("(+5m)"), "{shown}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// giverny#577: the note `run` puts up while its lease is queued goes
+    /// once the lease is granted, the row's note before it back; one the
+    /// manager or worker wrote meanwhile stays.
+    #[test]
+    fn a_granted_lease_no_longer_reads_queued() {
+        let dir = scratch("queued-note");
+        run(&dir, "start b --eta 30", T0).unwrap();
+        let queued = "giverny manage run: queued for a lease";
+        assert!(mark_waiting(&dir, "s1", "b", Some(queued), T0 + MIN));
+        assert_eq!(read_feed(&dir).rows[0].note.as_deref(), Some(queued));
+        // Granted: the wait closes and the note goes with it.
+        mark_waiting(&dir, "s1", "b", None, T0 + 2 * MIN);
+        let r = &read_feed(&dir).rows[0];
+        assert_eq!(r.note, None, "a granted lease reads no queue");
+        assert_eq!(r.waiting_since_ms, None);
+
+        // A note before the wait comes back.
+        run(&dir, "eta b 20 --note building", T0 + 3 * MIN).unwrap();
+        assert!(mark_waiting(&dir, "s1", "b", Some(queued), T0 + 4 * MIN));
+        mark_waiting(&dir, "s1", "b", None, T0 + 5 * MIN);
+        assert_eq!(read_feed(&dir).rows[0].note.as_deref(), Some("building"));
+
+        // A note written during the wait is the newer word: kept.
+        assert!(mark_waiting(&dir, "s1", "b", Some(queued), T0 + 6 * MIN));
+        run(&dir, "eta b 15 --note linking --why wait", T0 + 7 * MIN).unwrap();
+        mark_waiting(&dir, "s1", "b", None, T0 + 8 * MIN);
+        assert_eq!(read_feed(&dir).rows[0].note.as_deref(), Some("linking"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
