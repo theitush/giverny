@@ -2000,9 +2000,12 @@ mod drag_select_tests {
                 ..Default::default()
             };
             let mut rect = Rect::NOTHING;
-            let _ = ctx.run_ui(input, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
                 rect = view.show(ui, &mut shared, &mut session).rect;
             });
+            // No renderer takes the textures, and egui 0.38 asserts each
+            // delta is handed over or cleared.
+            out.textures_delta.clear();
             rect
         };
 
