@@ -1,19 +1,26 @@
 //! A manager's chores, told to the manager rather than drawn for the person
 //! (giverny#310, giverny#284).
 //!
-//! Four of the management panel's states are the dispatcher's to act on,
-//! not the person's: a Running row whose worker has **finished** and that
-//! nobody has landed; the same row **paused**, its worker finished before
+//! Three of the management panel's states are the dispatcher's to act on,
+//! not the person's: a **paused** Running row whose worker finished before
 //! or during the pause (giverny#379); a Next up row that has sat with
 //! **nothing recorded to wait on** (no hold, no queued lease, no task before
 //! it); and a Running row with **no worker** at all, that its manager has
 //! not paused (giverny#334). A paused row whose worker was still working
-//! and has ended its turn since is a fifth (giverny#486): the task is now
+//! and has ended its turn since is a fourth (giverny#486): the task is now
 //! really paused, told at once, with whether every task paused has
 //! stopped. The panel draws each as an ordinary row (the
 //! paused one under Next up, `paused · worker finished`; the last there
 //! too, `no worker yet`); the manager session that owns them hears of each
 //! once, as one line on its next tool call.
+//!
+//! A Running row whose worker finished is no line to the manager any more
+//! (giverny#580): it lands itself at the worker's `SubagentStop` and its
+//! manager is told to check the work ([`crate::manage_land`]). Should that
+//! stop never come (a worker stopped with TaskStop, its session ended), the
+//! app's [`Kind::Land`] chore is the fallback, and the hook lands the row
+//! the same way on it ([`take_land`]). A paused one does not land: its
+//! manager set it aside, and lands or resumes it.
 //!
 //! **Only of drawn rows** (giverny#357). The chores come from the rows the
 //! pane draws, and a session that is no manager draws only rows a real
@@ -39,8 +46,8 @@
 //! a hold that ends — is told again; the same one never is.
 //!
 //! **Thresholds.** A Next up row is the manager's after [`IDLE_PLANNED_MS`]
-//! (the panel's idle mark since giverny#282). A finished worker's row,
-//! paused or not, after [`LAND_GRACE_MS`]. A row with no worker [`feed::HANDOFF_WINDOW_MS`] after
+//! (the panel's idle mark since giverny#282). A paused row's finished
+//! worker after [`LAND_GRACE_MS`]. A row with no worker [`feed::HANDOFF_WINDOW_MS`] after
 //! it was handed out, when a spawn or a pick-up would have come.
 
 use std::path::{Path, PathBuf};
@@ -55,13 +62,13 @@ use crate::manage::{self, Lock};
 /// its manager is told to start or hold it (giverny#282).
 pub const IDLE_PLANNED_MS: u64 = 5 * 60 * 1000;
 
-/// How long after its worker finished an unlanded Running row is its
+/// How long after its worker finished a paused Running row is its
 /// manager's to be told about. The dispatcher hears of the end at once
 /// (Claude Code's task notification reaches its next turn), and reading the
-/// report and running `land` takes it a turn or two, a minute or so; three
-/// minutes is past that without leaving a finished task sitting for long.
-/// It is the span [`feed::HANDOFF_WINDOW_MS`] gives the other end of a
-/// task, between `start` and the worker's spawn.
+/// report and running `land` or `resume` takes it a turn or two, a minute
+/// or so; three minutes is past that without leaving a finished task
+/// sitting for long. It is the span [`feed::HANDOFF_WINDOW_MS`] gives the
+/// other end of a task, between `start` and the worker's spawn.
 pub const LAND_GRACE_MS: u64 = 3 * 60 * 1000;
 
 /// Where the chores live, under the feed directory.
@@ -71,21 +78,25 @@ pub const CHORES_DIR: &str = "chores";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
-    /// Its worker finished: read the report and land it.
+    /// Its worker finished (or its own command ended) and the row has not
+    /// landed: the fallback for a `SubagentStop` that never came — a worker
+    /// stopped with TaskStop, its session ended (giverny#580). Not told:
+    /// the hook lands the row itself, as at the worker's end, and tells
+    /// the manager to check the work ([`take_land`],
+    /// [`crate::manage_land::deliver`]).
     Land,
     /// Its worker finished and its row is paused (giverny#379): land it, or
     /// resume it. A row paused for a Giverny restart whose worker finished
     /// meanwhile sat under Next up as `paused since …`, work done, and
-    /// nothing told its manager: [`Kind::Land`] spoke only of Running rows.
-    /// The same finish as [`Kind::Land`], stamped on the same field, so a
-    /// row told of it Running and then paused is not told again.
+    /// nothing told its manager. (A Running row's finished worker was a
+    /// chore of its own until giverny#580: the row lands itself now.)
     #[serde(rename = "land_paused")]
     LandPaused,
     /// Its row was paused while its worker still worked, and the worker has
     /// ended its turn since (giverny#486): the task is now really paused.
     /// Told at once, not after [`LAND_GRACE_MS`]: the manager waits on
-    /// this to tell the user it has paused. Stamped on [`Kind::Land`]'s
-    /// field, the same finish.
+    /// this to tell the user it has paused. Stamped on
+    /// [`Kind::LandPaused`]'s field, the same finish.
     #[serde(rename = "now_paused")]
     NowPaused,
     /// It waits on nothing recorded: start it, or hold it with a reason.
@@ -107,10 +118,8 @@ impl Kind {
 
     /// Whether a row of the manager session's file in `stage` is still
     /// this chore's: a Next up row still planned; a finished worker's row
-    /// not landed — Running, or still planned in the file for a task the
-    /// dispatcher handed over by message and never `start`ed — paused or not
-    /// (whether it still is, [`stamp`] asks); a row with no worker still
-    /// Running.
+    /// not landed (whether a paused one is still paused, [`stamp`] asks); a
+    /// row with no worker still Running.
     fn stands_in(self, stage: Option<Stage>) -> bool {
         match self {
             Kind::Land | Kind::LandPaused | Kind::NowPaused => {
@@ -137,15 +146,14 @@ pub struct Chore {
     /// The row's key in the manager session's file.
     pub key: String,
     pub kind: Kind,
-    /// Since when, epoch ms: the worker's end ([`Kind::Land`],
-    /// [`Kind::LandPaused`]), the last
+    /// Since when, epoch ms: the worker's end ([`Kind::LandPaused`],
+    /// [`Kind::NowPaused`]), the last
     /// instant the row could have started ([`Kind::Start`]: planned, unheld,
     /// the task before it landed, its lease granted), or when it was handed
     /// out ([`Kind::Worker`]: started, or handed to a worker that never
     /// picked it up).
     pub since: u64,
-    /// How the worker ended (`finished`, `failed`, `killed`, `stopped`):
-    /// [`Kind::Land`] only.
+    /// How the worker ended (`finished`, `failed`, `killed`, `stopped`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub how: Option<String>,
 }
@@ -174,30 +182,11 @@ impl Chore {
         let key = &self.key;
         let ago = feed::fmt_span((now.saturating_sub(self.since) / 1000) as i64);
         match self.kind {
-            // Its own command, with no worker on it, ended (giverny#545).
-            Kind::Land
-                if self
-                    .how
-                    .as_deref()
-                    .is_some_and(|h| h.starts_with("command ")) =>
-            {
-                let how = self.how.as_deref().unwrap_or_default();
-                format!(
-                    "Giverny: `{key}`'s {how} {ago} ago (no worker on it): check its output \
-                     and `giverny-manage land {key}`."
-                )
-            }
-            Kind::Land => {
-                let how = match self.how.as_deref() {
-                    None | Some("finished") => "finished",
-                    Some("killed") => "was killed",
-                    Some(h) => h,
-                };
-                format!(
-                    "Giverny: `{key}`'s worker {how} {ago} ago: check its report and \
-                     `giverny-manage land {key}`."
-                )
-            }
+            // Never told: the hook lands the row ([`take_land`]). Should a
+            // line be asked for, it says what Giverny does.
+            Kind::Land => format!(
+                "Giverny: `{key}`'s worker ended {ago} ago with no landing: Giverny lands it."
+            ),
             // Its worker may have finished before the pause as well as
             // during it: the line says only that both are so.
             Kind::LandPaused => format!(
@@ -317,7 +306,8 @@ pub fn publish_with(
 /// session's file (this writer's), unstamped for that instant, and — for a
 /// Next up row, or a Running one with no worker — still not held (nor, for
 /// the latter, paused), and for a paused row's finished worker still paused
-/// (resumed, it is [`Kind::Land`]'s to tell). Every chore read leaves the
+/// (resumed, `resume` says its worker needs waking, and its next end lands
+/// it). Every chore read leaves the
 /// file but the ones not yet due.
 pub fn deliver(feed_dir: &Path, session: &str, now: u64) -> Option<String> {
     if !safe(session) {
@@ -327,7 +317,11 @@ pub fn deliver(feed_dir: &Path, session: &str, now: u64) -> Option<String> {
     std::fs::metadata(&path).ok()?;
     let _lock = Lock::take(&path).ok()?;
     let (chores, finishing) = read_all(&path);
-    let (due, later): (Vec<Chore>, Vec<Chore>) = chores.into_iter().partition(|c| c.is_due(now));
+    // A finished worker's unlanded row is the hook's to land, not a line
+    // ([`take_land`]): kept for it.
+    let (due, later): (Vec<Chore>, Vec<Chore>) = chores
+        .into_iter()
+        .partition(|c| c.is_due(now) && c.kind != Kind::Land);
     let lines = if due.is_empty() {
         Vec::new()
     } else {
@@ -335,6 +329,31 @@ pub fn deliver(feed_dir: &Path, session: &str, now: u64) -> Option<String> {
     };
     let _ = write(&path, &later, &finishing);
     (!lines.is_empty()).then(|| lines.join("\n\n"))
+}
+
+/// The hook's side of the fallback landing (giverny#580): `session`'s due
+/// [`Kind::Land`] chores, taken from the file, each as its row's key and
+/// the worker's end. A `stat` when there are none.
+pub fn take_land(feed_dir: &Path, session: &str, now: u64) -> Vec<(String, u64)> {
+    if !safe(session) {
+        return Vec::new();
+    }
+    let path = path(feed_dir, session);
+    if std::fs::metadata(&path).is_err() {
+        return Vec::new();
+    }
+    let Ok(_lock) = Lock::take(&path) else {
+        return Vec::new();
+    };
+    let (chores, finishing) = read_all(&path);
+    let (land, rest): (Vec<Chore>, Vec<Chore>) = chores
+        .into_iter()
+        .partition(|c| c.kind == Kind::Land && c.is_due(now));
+    if land.is_empty() {
+        return Vec::new();
+    }
+    let _ = write(&path, &rest, &finishing);
+    land.into_iter().map(|c| (c.key, c.since)).collect()
 }
 
 /// Stamp each of `due` that still stands on its row in `session`'s file, and
@@ -393,7 +412,7 @@ fn stamp(
         }
         if matches!(c.kind, Kind::LandPaused | Kind::NowPaused) && !row.contains_key("paused_since")
         {
-            continue; // resumed: the Running row's land chore says it
+            continue; // resumed: its worker's next end lands it
         }
         row.insert(c.kind.field().into(), json!(c.since));
         lines.push(c.line(now));

@@ -23,7 +23,9 @@
 //! giverny#448). And it is the `SubagentStop` hook, which
 //! holds a subagent's finish once to ask whether a background command of its
 //! own should keep running after it reports ([`crate::leftovers`],
-//! giverny#370), and the `Stop` hook, which holds a session's turn's end
+//! giverny#370), and, let through, lands its task when nothing of it still
+//! runs, or learns a plain subagent's estimate, and queues its spawner's
+//! notice ([`crate::manage_land`], giverny#580), and the `Stop` hook, which holds a session's turn's end
 //! once per background command of its own that its timeout moved there or
 //! that went quiet ([`crate::strays`], giverny#450).
 //!
@@ -43,9 +45,11 @@
 //! - **A manager session's upkeep.** Its leases are renewed
 //!   ([`manage_nudge::beat`]) and, on the dispatcher's own
 //!   calls, its unread `ask`/`reply` messages delivered
-//!   ([`manage_inbox`]), and its rows' chores — a finished worker's task to
-//!   land, a Next up task idle with nothing to wait on — told once each
-//!   ([`manage_chores`]), as is a task paused ten minutes with a `run`
+//!   ([`manage_inbox`]), its tasks that landed themselves, to check
+//!   ([`crate::manage_land`], giverny#580), and its rows' chores — a paused
+//!   task whose worker finished, a Next up task idle with nothing to wait
+//!   on — told once each ([`manage_chores`]), as is a task paused ten
+//!   minutes with a `run`
 //!   command of it still going, with how to stop it
 //!   ([`manage_nudge::paused_runs`], giverny#471), and a Running worker
 //!   whose context nears or passes the working cap, with how to wrap it up
@@ -373,6 +377,8 @@ pub fn run_with(
     let asks: Vec<String> = [
         away,
         manage_inbox::deliver(dir, &ledger, session, now),
+        // Its tasks that landed themselves, to check (giverny#580).
+        crate::manage_land::deliver(dir, session, now),
         resources::news(&ledger, session, now),
         manage_chores::deliver(dir, session, now),
         crate::manage_nudge::paused_runs(dir, session, now),
@@ -476,6 +482,9 @@ fn worker(caller: &Caller, payload: &Value, dir: &Path, now: u64, in_tab: bool) 
             let _lock = Lock::take(&file).ok()?;
             let mut d: Value = serde_json::from_slice(&std::fs::read(&file).ok()?).ok()?;
             let stamped = stamp_agent(&mut d, &caller.agent_id, desc);
+            // Working again: the rows it had ended on are its once more,
+            // not waiting to land (giverny#580).
+            let woke = crate::manage_land::woke(&mut d, &caller.agent_id);
             let ask = check(
                 &mut d,
                 &caller.agent_id,
@@ -486,7 +495,7 @@ fn worker(caller: &Caller, payload: &Value, dir: &Path, now: u64, in_tab: bool) 
             // Run out of its figure: its manager hears of it too
             // (giverny#473).
             let late = crate::manage_nudge::overdue(&mut d, &caller.agent_id, desc, now);
-            if stamped || ask.is_some() || late {
+            if stamped || woke || ask.is_some() || late {
                 manage::write(&file, &d).ok()?;
             }
             if late {
@@ -867,6 +876,9 @@ pub fn main() -> i32 {
             now,
             &crate::bg_shells::System,
         );
+        // Its task lands when nothing of it still runs, and its spawner
+        // is told (giverny#580).
+        crate::manage_land::worker_stopped(&feeds, &stop, now);
         return 0;
     }
     if let Some(prompt) = crate::manage_trigger::prompt_of(&input) {
@@ -900,6 +912,10 @@ pub fn main() -> i32 {
         let strays = session.as_deref().and_then(|s| {
             crate::strays::between(&feeds, s, manage::now_ms(), &crate::strays::System)
         });
+        // Its tasks and subagents that landed themselves (giverny#580).
+        let landed = session
+            .as_deref()
+            .and_then(|s| crate::manage_land::deliver(&feeds, s, manage::now_ms()));
         // What the sampler found outside its cap (giverny#271).
         mark_hooked(&feeds, session.as_deref());
         let escaped = session
@@ -928,6 +944,7 @@ pub fn main() -> i32 {
             away.as_deref(),
             manage,
             name.as_deref(),
+            landed.as_deref(),
             left.as_deref(),
             strays.as_deref(),
             escaped.as_deref(),

@@ -53,11 +53,11 @@ usage: giverny manage <command> [args] [--session <id>]
                               --cmd: no worker, the row runs as that command
                               (one you started yourself, e.g. `nohup … &`
                               then `--cmd $!`): Running while it runs, its
-                              page the --log FILE's tail; when it ends you
-                              are told to land it. A `run` command of the
-                              task keeps its row Running the same way, with
-                              no --cmd: spawn no worker just to follow a
-                              command;
+                              page the --log FILE's tail; when it ends the
+                              row lands and you are told. A `run` command of
+                              the task keeps its row Running the same way,
+                              with no --cmd: spawn no worker just to follow
+                              a command;
                               --agent hands it to a worker that already holds
                               another task, refused for one carrying more
                               context than the reuse limit (200k unless set in
@@ -82,12 +82,20 @@ usage: giverny manage <command> [args] [--session <id>]
                               shell id instead: its new estimate, this much
                               left from now
   land  <task> [--outcome Done|Blocked|...] [--review TEXT] [--note N]
-                              the task landed now (Done). Refused, for every
-                              outcome and with no override, while anything of
-                              it still runs: its worker mid-turn or asleep on
-                              its own shells, a `run` command of it, a
-                              background shell of its worker; each is listed
-                              with how to stop it, and nothing changes
+                              Giverny lands a task Done by itself when its
+                              worker ends and nothing of it still runs (a
+                              row with no worker: when its --cmd or `run`
+                              command ends), and tells you; `land` is for
+                              what you find on reading the work. On a
+                              landed task it changes the outcome (Blocked,
+                              Review with --review) and note; its times
+                              stand. On a Running one it lands it now;
+                              refused, for every outcome and with no
+                              override, while anything of it still runs:
+                              its worker mid-turn or asleep on its own
+                              shells, a `run` command of it, a background
+                              shell of its worker; each is listed with how
+                              to stop it, and nothing changes
   pause <task> [--note N]     stop the task's clock; `resume <task>` restarts it.
                               It stops nothing else: the task's `run`
                               commands and its worker's background shells
@@ -108,16 +116,16 @@ usage: giverny manage <command> [args] [--session <id>]
                               against the time really worked, older tasks
                               against recent
   watch                       wait until a row of this session needs you (a
-                              figure runs out, a worker asks for much more
-                              time or nears its context cap, a `run` command
-                              starves at its memory cap or uses no CPU for
-                              15m, a background command row runs past its
-                              estimate, starves or goes quiet), print why and
-                              the command that would fix it, and end; with
-                              nothing Running, end at once. Run it in the
-                              background while tasks, `run`s or background
-                              commands go, and again after it ends: its end
-                              wakes you.
+                              task landed itself, a figure runs out, a worker
+                              asks for much more time or nears its context
+                              cap, a `run` command starves at its memory cap
+                              or uses no CPU for 15m, a background command
+                              row runs past its estimate, starves or goes
+                              quiet), print why and the command that would
+                              fix it, and end; with nothing Running, end at
+                              once. Run it in the background while tasks,
+                              `run`s or background commands go, and again
+                              after it ends: its end wakes you.
                               One per session; it only prints
   path                        print the feed file's path
   clear-done                  clear the Done rows: from this session's feed,
@@ -145,6 +153,8 @@ usage: giverny manage <command> [args] [--session <id>]
   reply <msg-id> \"<text>\"     answer an ask (or a reply); it reaches the asker
                               the same way
   run   <task> [--ram 3G ...] -- <cmd…>
+                              (on a task that landed itself, it reopens it
+                              first: Running again until the command ends)
                               run a worker's heavy command under the task's
                               lease: capped by a systemd scope where there is
                               one (else plain, advisory), its slots locked for
@@ -299,6 +309,11 @@ pub struct Flags {
     /// this command prints for its guess, kept on the row as `guess_level`
     /// so a later figure of the session knows its giver has seen that line.
     pub guess_level: Option<String>,
+    /// Set by Giverny's own landing ([`crate::manage_land`], giverny#580),
+    /// not parsed: `land` on its worker's end. It lands only a Running row
+    /// that is not paused, and only when nothing of the task but its
+    /// worker, which has just ended its turn, still runs.
+    pub auto_land: bool,
     /// Set by [`tell_record`], not parsed: the factor a worker's `eta` reply
     /// tells it (giverny#470), stamped on the row as `track_x` after the
     /// figure is kept, so the figure it settles on next is known to have
@@ -674,7 +689,7 @@ fn reopen(row: &mut Map<String, Value>, key: &str, agent: &str, f: &Flags, now: 
         row.insert("paused_since".into(), json!(stamp(ended)));
     }
     close_pause(row, now);
-    for k in ["ended", "landing", "review"] {
+    for k in ["ended", "landing", "review", "worker_ended", "auto_landed"] {
         row.remove(k);
     }
     row.insert("stage".into(), json!("running"));
@@ -1098,6 +1113,18 @@ fn stamp_spawns(doc: &mut Value, spawns: &[Spawn]) -> Vec<String> {
     stamped
 }
 
+/// `doc` with each Running row that has no worker given the one spawned
+/// for it, when Claude Code's spawn records name one ([`stamp_spawns`]):
+/// a copy, for a look at whether a row is a worker's (giverny#580).
+pub(crate) fn with_spawns(doc: &Value, cfg: Option<&Path>) -> Value {
+    let mut d = doc.clone();
+    if has_unworkered(&d) {
+        let sessions = continuation::ids(&d);
+        stamp_spawns(&mut d, &spawns(cfg, &sessions));
+    }
+    d
+}
+
 /// Whether any Running row has a worker: only then can one have been
 /// resumed by a fresh worker ([`relink_resumed`]).
 fn has_worked(doc: &Value) -> bool {
@@ -1485,6 +1512,8 @@ pub fn apply(
                     "unheld",
                     "cmd",
                     "log",
+                    "worker_ended",
+                    "auto_landed",
                 ] {
                     row.remove(k);
                 }
@@ -1678,6 +1707,20 @@ pub fn apply(
         Cmd::Land(_) => {
             let i = at.ok_or_else(missing)?;
             let row = rows[i].as_object_mut().ok_or("row is not an object")?;
+            // Giverny lands only a task under way, on its worker's end
+            // (giverny#580): never one its manager paused (a killed row
+            // is paused too, giverny#489), nor one landed already.
+            if f.auto_land
+                && (stage != Some(feed::Stage::Running) || row.contains_key("paused_since"))
+            {
+                return Err(format!(
+                    "`{key}` is not Running, so Giverny does not land it"
+                ));
+            }
+            // A landed row's outcome changes; its times stand (giverny#580).
+            if stage == Some(feed::Stage::Done) {
+                return Ok(reland(row, &key, f));
+            }
             close_pause(row, now);
             close_wait(row, now);
             if !row.contains_key("started") {
@@ -1685,26 +1728,16 @@ pub fn apply(
                 // it gets no delta rather than a made-up one.
                 row.remove("eta_s");
             }
-            let outcome = f
-                .outcome
-                .clone()
-                .unwrap_or_else(|| if f.review.is_some() { "Review" } else { "Done" }.to_string());
-            let who = f
-                .review
-                .as_deref()
-                .and_then(|r| r.split(" — ").next())
-                .map(str::trim)
-                .filter(|w| !w.is_empty() && f.outcome.is_none());
-            let mut landing = match who {
-                Some(w) => format!("{outcome} — {w}"),
-                None => outcome,
-            };
-            if let Some(n) = f.note.as_deref().filter(|n| !n.trim().is_empty()) {
-                landing = format!("{landing} — {n}");
-            }
+            let landing = landing_of(f);
             row.insert("stage".into(), json!("done"));
             row.insert("ended".into(), json!(stamp(now)));
             row.insert("landing".into(), json!(landing));
+            row.remove("worker_ended");
+            // Landed by Giverny on its work's end: a `run` or `start --cmd`
+            // of it reopens it ([`reopen_auto`]).
+            if f.auto_land {
+                row.insert("auto_landed".into(), json!(true));
+            }
             // `run_in` gives the lease back to the ledger.
             row.remove("lease");
             set_str(row, "review", &f.review);
@@ -1784,6 +1817,110 @@ pub fn apply(
         | Cmd::Reply(..) => unreachable!(),
     }
 }
+
+/// The landing `land` gives: `--outcome`, else `Review — <who>` with a
+/// `--review`, else `Done`; with ` — <note>` after it.
+fn landing_of(f: &Flags) -> String {
+    let outcome = f
+        .outcome
+        .clone()
+        .unwrap_or_else(|| if f.review.is_some() { "Review" } else { "Done" }.to_string());
+    let who = f
+        .review
+        .as_deref()
+        .and_then(|r| r.split(" — ").next())
+        .map(str::trim)
+        .filter(|w| !w.is_empty() && f.outcome.is_none());
+    let landing = match who {
+        Some(w) => format!("{outcome} — {w}"),
+        None => outcome,
+    };
+    match f.note.as_deref().filter(|n| !n.trim().is_empty()) {
+        Some(n) => format!("{landing} — {n}"),
+        None => landing,
+    }
+}
+
+/// `land` on a row landed already (giverny#580: Giverny lands a task on
+/// its worker's end, and its manager, having read the work, says it is
+/// not done): the outcome, review and note change, its times stand.
+fn reland(row: &mut Map<String, Value>, key: &str, f: &Flags) -> String {
+    let landing = landing_of(f);
+    row.insert("landing".into(), json!(landing));
+    // Landed by hand now: a `run` of it no longer reopens it.
+    row.remove("auto_landed");
+    match &f.review {
+        Some(r) => {
+            row.insert("review".into(), json!(r));
+        }
+        None => {
+            row.remove("review");
+        }
+    }
+    set_str(row, "note", &f.note);
+    format!("{key} had landed already: its outcome is now {landing}; its times stand")
+}
+
+/// A `run` or `start --cmd` of `task`, whose row landed itself
+/// (giverny#580: its worker ended, or its command), when more work goes on
+/// under it: the row is Running again, as `start --agent` revives a landed
+/// row, the time it sat landed left out of its working time; the landing's
+/// history line is told again as `Reopened`, which teaches no estimate
+/// (its next landing counts the whole); its notice, not yet read, goes.
+/// A row its worker held lands again when the command ends (its worker had
+/// ended). A row landed by hand, or with an outcome, is left alone. Says
+/// what it did, or `None`.
+pub(crate) fn reopen_auto(dir: &Path, session: &str, task: &str, now: u64) -> Option<String> {
+    let file = file_for(dir, session);
+    std::fs::metadata(&file).ok()?;
+    let (landed, gap, worker) = {
+        let _lock = Lock::take(&file).ok()?;
+        let mut doc = read_doc(dir, session)?;
+        let rows = rows_mut(&mut doc).ok()?;
+        let i = find(rows, task)?;
+        let row = rows[i].as_object_mut()?;
+        if stage_of(row) != Some(feed::Stage::Done)
+            || row.get("auto_landed").and_then(Value::as_bool) != Some(true)
+        {
+            return None;
+        }
+        let landed = record_of(row, session, &sleeps::load(dir));
+        let ended = ms_of(row, "ended").unwrap_or(now);
+        if !row.contains_key("paused_since") {
+            row.insert("paused_since".into(), json!(stamp(ended)));
+        }
+        close_pause(row, now);
+        for k in ["ended", "landing", "review", "auto_landed"] {
+            row.remove(k);
+        }
+        row.insert("stage".into(), json!("running"));
+        let worker = row.contains_key("agent_id");
+        if worker {
+            row.insert("worker_ended".into(), json!(stamp(ended)));
+        }
+        write(&file, &doc).ok()?;
+        (landed, now.saturating_sub(ended), worker)
+    };
+    if let (Some(h), Some(mut rec)) = (manage_history::path(dir), landed) {
+        rec.outcome = Some(REOPENED.to_string());
+        if let Err(e) = manage_history::append(&h, &rec) {
+            eprintln!("giverny manage: {}: {e}", h.display());
+        }
+    }
+    crate::manage_land::retract(dir, session, task);
+    if worker {
+        crate::manage_land::mark_pending(dir, session);
+    }
+    Some(format!(
+        "{task} had landed itself; reopened, Running again: the {} since it landed is left \
+         out of its time, and it lands again when this ends",
+        feed::fmt_span((gap / 1000) as i64)
+    ))
+}
+
+/// The outcome a reopened landing's history line is told again with: no
+/// finished task, so it teaches no estimate.
+pub const REOPENED: &str = "Reopened";
 
 /// What a Next up row waits on, as `show` says it: the dispatcher's hold,
 /// the task it is planned after (until that lands), a queued lease.
@@ -2133,6 +2270,17 @@ pub fn run_in_code(
     {
         eprintln!("giverny manage: {e}");
     }
+    // More work under a task that landed itself — a `run` of it, a `start
+    // --cmd` — puts it back in Running (giverny#580): a manager runs
+    // several commands under one task.
+    let reopened = match cmd {
+        Cmd::Run(task) => reopen_auto(dir, session, task, now),
+        Cmd::Start(task) if flags.cmd_pid.is_some() => reopen_auto(dir, session, task, now),
+        _ => None,
+    };
+    if let (Cmd::Run(task), Some(r)) = (cmd, &reopened) {
+        eprintln!("giverny manage run {task}: {r}");
+    }
     match cmd {
         Cmd::Claim(task) => return claim(dir, &ledger, session, task, flags, now, cap),
         Cmd::Run(task) => {
@@ -2191,7 +2339,25 @@ pub fn run_in_code(
     // `drop` refuse it, whatever the outcome, with no override, and change
     // nothing (giverny#478). Giverny gates its own command; it stops
     // nothing.
-    if let Cmd::Land(task) | Cmd::Drop(task) = cmd {
+    // Giverny's own landing, on the worker's end (giverny#580): the
+    // worker has ended its turn, so only what else of the task runs keeps
+    // it from landing, and nothing is said: it lands once that ends.
+    if let Cmd::Land(task) = cmd
+        && flags.auto_land
+    {
+        let doc = read_doc(dir, session).ok_or_else(|| format!("no feed for `{task}`"))?;
+        if !still_runs_but_worker(dir, session, task, &doc, now).is_empty() {
+            return Err(format!("`{task}` still runs"));
+        }
+    }
+    // A landed row's outcome changes with nothing stopped: its times stand
+    // (giverny#580).
+    let relanding =
+        matches!(cmd, Cmd::Land(task) if row_stage(dir, session, task) == Some(feed::Stage::Done));
+    if let Cmd::Land(task) | Cmd::Drop(task) = cmd
+        && !flags.auto_land
+        && !relanding
+    {
         let verb = if matches!(cmd, Cmd::Land(_)) {
             "land"
         } else {
@@ -2236,6 +2402,14 @@ pub fn run_in_code(
     if let Cmd::Resume(task) = cmd {
         let live = crate::bg_shells::task_shells(dir, session, task, &crate::bg_shells::System);
         msg.push_str(&crate::bg_shells::still_running(task, &live, now));
+    }
+    if let (Cmd::Start(_), Some(r)) = (cmd, &reopened) {
+        msg = format!("{r}\n{msg}");
+    }
+    // A row tied to a command of its own lands when that ends: Giverny
+    // looks for its end on the manager's calls and its watch (giverny#580).
+    if let (Cmd::Start(_), Some(_)) = (cmd, flags.cmd_pid) {
+        crate::manage_land::mark_pending(dir, session);
     }
     // A task that lands — by `land`, or handed off by a `start --agent` — or
     // is dropped gives its lease back, after the feed's lock is let go (the
@@ -2538,7 +2712,7 @@ fn died_with_session(doc: &Value, task: &str, state: WorkerState) -> Option<u64>
 /// The worker of the Running row `task` when that task is its current one:
 /// no Running row of the same worker started [`feed::LATER_TASK_MS`] or
 /// more after it.
-fn current_worker(doc: &Value, task: &str) -> Option<String> {
+pub(crate) fn current_worker(doc: &Value, task: &str) -> Option<String> {
     let rows = doc.get("rows").and_then(Value::as_array)?;
     let row = rows.get(find(rows, task)?)?.as_object()?;
     if stage_of(row) != Some(feed::Stage::Running) {
@@ -2585,6 +2759,42 @@ fn task_still_runs(
         doc.as_ref().map(|d| (d, flags.claude_dir.as_deref())),
         now,
     )
+}
+
+/// `session`'s feed as it is, when it is this writer's (no lock: only
+/// read).
+pub(crate) fn read_doc(dir: &Path, session: &str) -> Option<Value> {
+    std::fs::read(file_for(dir, session))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .filter(|d| writer_of(d) == Some(WRITER))
+}
+
+/// The stage of row `task` in `session`'s feed, if it has one.
+fn row_stage(dir: &Path, session: &str, task: &str) -> Option<feed::Stage> {
+    let doc = read_doc(dir, session)?;
+    let rows = doc.get("rows").and_then(Value::as_array)?;
+    rows.get(find(rows, task)?)?.as_object().and_then(stage_of)
+}
+
+/// What still runs for `task` but its worker (giverny#580): its `run`
+/// commands, its worker's background shells, and the command `start
+/// --cmd` tied its row to, from `doc`, `session`'s feed.
+pub(crate) fn still_runs_but_worker(
+    dir: &Path,
+    session: &str,
+    task: &str,
+    doc: &Value,
+    now: u64,
+) -> StillRuns {
+    let ledger = resources::ledger_path(dir);
+    let mut s = still_runs(dir, &ledger, session, task, None, now);
+    s.cmd = doc
+        .get("rows")
+        .and_then(Value::as_array)
+        .and_then(|rows| crate::manage_cmd::of_row(rows.get(find(rows, task)?)?))
+        .filter(crate::manage_cmd::RowCmd::alive);
+    s
 }
 
 /// Each live run as a line: `` `sleep 300`, 8m in, pid 4242: `kill 4242`
@@ -3131,6 +3341,14 @@ fn run_feed(
             }
             if let Some(h) = &history {
                 learn(&doc, &before, session, h, &sleeps);
+                // A landed row's new outcome reaches its history line: the
+                // same landing again, which the history reads in its place
+                // (giverny#580). A Blocked task teaches no estimate.
+                if let Cmd::Land(key) = cmd
+                    && before.contains(key)
+                {
+                    relearn(&doc, key, session, h, &sleeps);
+                }
             }
             let mut msg = match said {
                 Some(said) => format!("{msg}{said}"),
@@ -3442,6 +3660,22 @@ fn learn(doc: &Value, before: &[String], session: &str, history: &Path, sleeps: 
         {
             eprintln!("giverny manage: {}: {e}", history.display());
         }
+    }
+}
+
+/// The history line of landed row `key` again, as it stands now: its
+/// outcome changed after it landed ([`reland`]). Same key, session, start
+/// and end, so [`manage_history::load`] reads it in the first's place.
+fn relearn(doc: &Value, key: &str, session: &str, history: &Path, sleeps: &[sleeps::Span]) {
+    let row = doc
+        .get("rows")
+        .and_then(Value::as_array)
+        .and_then(|rows| rows.get(find(rows, key)?))
+        .and_then(Value::as_object);
+    if let Some(rec) = row.and_then(|r| record_of(r, session, sleeps))
+        && let Err(e) = manage_history::append(history, &rec)
+    {
+        eprintln!("giverny manage: {}: {e}", history.display());
     }
 }
 

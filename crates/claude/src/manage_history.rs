@@ -259,15 +259,38 @@ pub fn append(file: &Path, rec: &Record) -> std::io::Result<()> {
         .write_all(&line)
 }
 
-/// Every record that parses, oldest first.
+/// Every record that parses, oldest first. A line for the same landing as
+/// one before it (key, session, start and end all agree) is that landing
+/// told again with what changed since — its outcome, set after Giverny
+/// landed the task itself (giverny#580) — and is read in the first's
+/// place: the file stays append-only.
 pub fn load(file: &Path) -> Vec<Record> {
     let Ok(text) = std::fs::read_to_string(file) else {
         return Vec::new();
     };
-    text.lines()
+    let mut out: Vec<Record> = Vec::new();
+    let mut at = std::collections::HashMap::new();
+    for rec in text
+        .lines()
         .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
+        .filter_map(|l| serde_json::from_str::<Record>(l).ok())
+    {
+        let id = (
+            rec.key.clone(),
+            rec.session.clone(),
+            rec.started.clone(),
+            rec.ended.clone(),
+        );
+        match at.get(&id) {
+            // A line with no end of its own is no landing to tell again.
+            Some(&i) if rec.ended.is_some() => out[i] = rec,
+            _ => {
+                at.insert(id, out.len());
+                out.push(rec);
+            }
+        }
+    }
+    out
 }
 
 /// Another history's lines merged into `ours` (giverny#549): the whole

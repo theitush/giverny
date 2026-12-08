@@ -522,6 +522,9 @@ pub fn run_with(
     let recorded = manage::edit_row(dir, session, task, |row| {
         record_usage(row, &m, &cap, &flags.command, manage::now_ms())
     });
+    // Its row lands when this was what it waited on: no worker, or its
+    // worker ended, and nothing else of it runs (giverny#580).
+    crate::manage_land::after_run(dir, session, task, manage::now_ms());
     say(task, &summary(&m, &cap));
     let more = Mem((cap.ram_mb * 2).max(1024));
     if m.oom_kills > 0 && m.held_mb.is_some() {

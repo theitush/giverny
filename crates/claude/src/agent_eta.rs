@@ -7,8 +7,11 @@
 //! workers, an Explore search, a one-off helper) still sits on the management
 //! panel, and its estimate lives here: one file per Claude session,
 //! `<feed dir>/agent-etas/<session>.json`, keyed by the agent id Claude Code
-//! gave the worker. No task key, no landing, no history: an estimate, when it
-//! was given, and the first one given.
+//! gave the worker. No task key, no landing: an estimate, when it was given,
+//! and the first one given. At the worker's end the two go into the history
+//! against its working time, and its spawner is told
+//! ([`crate::manage_land::plain_stopped`], giverny#580), which stamps the
+//! entry `done`.
 //!
 //! **Who gives it.** Whoever spawns a worker estimates it: the plugin's hook
 //! ([`crate::plugin_hook`]) asks the dispatcher right after its `Agent` call

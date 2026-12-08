@@ -2312,7 +2312,9 @@ pub fn due_chores(
 
 /// What the rows ask of their manager rather than of the person
 /// (giverny#310): a Running row whose worker has finished, unlanded
-/// ([`Unworked::Finished`]), drawn under Next up when its manager paused it
+/// ([`Unworked::Finished`]) — since giverny#580 not a line to the manager
+/// but the fallback the hook lands it on, should its `SubagentStop` never
+/// have come — drawn under Next up when its manager paused it
 /// (giverny#379); a Next up row waiting on nothing recorded
 /// ([`Wait::idle_since`]); and a Running row with no worker at all, drawn
 /// under Next up ([`Unworked::NoWorker`], giverny#334) unless its manager
@@ -2348,6 +2350,11 @@ pub fn chores(
                 // Killed with its session: its worker never finished, and
                 // the manager heard it on its comeback (giverny#489).
                 Stage::Running if killed(row) => None,
+                // Its worker finished, or its own command ended, and the
+                // row has not landed: it lands itself at the worker's
+                // `SubagentStop` (giverny#580); should that never come
+                // (TaskStop, the session's end), this chore is the
+                // fallback, and the hook lands it the same way.
                 Stage::Running => match unworked(row, now_ms) {
                     Some(Unworked::Finished { how, ended_ms }) => ended_ms.map(|since| Chore {
                         key,
@@ -4826,7 +4833,9 @@ mod tests {
         assert_eq!(kind_word(&t.lines[0]), "Cmd");
         assert!(t.lines[0].click.cmd_running);
         assert_eq!(todo(&running, T0), vec![]);
-        // Ended: still Running, read finished, its manager told to land it.
+        // Ended: still Running until the hook lands it (giverny#580), read
+        // finished; three minutes on, the fallback chore the hook lands it
+        // on, should nothing have landed it.
         let ended = with_cmds(row(4_194_400), &[], T0);
         let t = table(&ended, T0 + 60_000);
         assert_eq!(t.lines[0].stage, Stage::Running);
@@ -4924,6 +4933,8 @@ mod tests {
             ticks: None,
             log: None,
             looked_ms: None,
+            said: Vec::new(),
+            health: None,
         };
         let feed_of = |c: &Call| Feed {
             session: Some("s".into()),
@@ -5152,6 +5163,8 @@ mod tests {
                     ticks: None,
                     log: None,
                     looked_ms: None,
+                    said: Vec::new(),
+                    health: None,
                 },
                 T0,
             )
@@ -5287,6 +5300,8 @@ mod tests {
                 ticks: None,
                 log: None,
                 looked_ms: None,
+                said: Vec::new(),
+                health: None,
             },
             T0,
         )
@@ -5583,8 +5598,9 @@ mod tests {
     }
 
     /// giverny#571: a task's worker that ended its turn while a `run` its
-    /// call started runs on is waiting, no land chore, until it ends; a
-    /// Next up row still says `NextUp`.
+    /// call started runs on is waiting until it ends; a Next up row still
+    /// says `NextUp`. Then the land chore, the hook's fallback
+    /// (giverny#580).
     #[test]
     fn a_task_worker_waits_on_a_run_it_started() {
         let rows = family(&[("w3", "completed", 0, None)]);
@@ -5630,7 +5646,9 @@ mod tests {
         assert!(land(&f).is_empty(), "waiting: nothing to land");
         f.rows[1].cmd_running = false;
         f.rows[1].running_cmd = None;
-        assert_eq!(land(&f), ["t3"], "its command ended: its manager lands it");
+        // Its command ended: the fallback chore the hook lands it on
+        // (giverny#580), should its worker's stop not have.
+        assert_eq!(land(&f), ["t3"], "its command ended: the hook lands it");
     }
 
     #[test]
