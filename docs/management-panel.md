@@ -394,7 +394,7 @@ That line is the row's `review` field, shown as written. The manager writes it w
 
 ## The manager plugin
 
-With `claude.management_panel` on, Giverny carries a Claude Code plugin, `giverny`, whose one skill is `manage`. Invoke it as `/giverny:manage`. It is a generic dispatcher. It plans the tasks with estimates (`giverny-manage plan`), spawns one subagent per task with the task's name in the spawn description, stamps `start` and `land`, and has each worker re-estimate its own row. It does not rely on an issue tracker. It sits beside a project's own `/manage` skill, if the project has one, because plugin skills are namespaced.
+With `claude.management_panel` on, Giverny carries a Claude Code plugin, `giverny`, whose one skill is `manage`. Invoke it as `/giverny:manage`. It is a generic dispatcher. It plans the tasks with estimates (`giverny-manage plan`), lanes and briefs, claims and stamps `start`, spawns one subagent per task with the task's name in the spawn description, and checks each task's work when told it is done, relabelling it with `land --outcome`/`--review` when it is not. Since giverny#580 it says only what the session must judge: landing, the reuse suggestion, the overdue, starved and quiet checks and the watch reminder are the hooks', which tell the session when they happen and name the command. It does not rely on an issue tracker. It sits beside a project's own `/manage` skill, if the project has one, because plugin skills are namespaced.
 
 **How it is installed** (verified against Claude Code 2.1.283):
 

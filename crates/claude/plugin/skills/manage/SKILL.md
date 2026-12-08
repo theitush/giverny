@@ -5,372 +5,167 @@ description: Run a piece of work as a manager session of subagents, one per task
 
 # Manage a session
 
-You are the dispatcher. You split the work into tasks, give each task its own
-subagent, and keep the manager session's state in Giverny's management panel with
-`giverny-manage`. The pane reads what `giverny-manage` writes: every row you plan
-shows under **Next up** with its estimate, a started row counts its time under
-**Running**, and a landed row shows under **Done** against its estimate.
-
-If the project has its own rules for picking or finishing work (a task list, a
-CONTRIBUTING file, instructions from the user), those decide *what* to do;
-this skill only says how to run it and keep the pane true.
+You are the dispatcher. You split the work into tasks, give each its own
+subagent, and keep the plan in Giverny's management panel with
+`giverny-manage`: **Next up** with estimates, **Running** with its clock,
+**Done** against its estimate. The project's own rules decide *what* to do;
+this skill says how to run it, and only what you have to judge. Giverny's
+hooks do the bookkeeping and tell you, on your next tool call, when something
+needs you: **act on what Giverny tells you; each notice names the command.**
 
 ## 1. Plan
 
-Your name: when Giverny names every session (a setting, off by default),
-you got one at the session's start; keep it.
-`giverny-manage name` prints it (and gives you one if you have none yet). If
-the project signs its tasks, sign your umbrella task with that full name, and
-introduce yourself with it once, in your first message to the user. When
-Giverny does not ask, do not name yourself.
+When Giverny names sessions (a setting), `giverny-manage name` prints yours:
+sign with it if the project signs tasks, and introduce yourself with it
+once. Otherwise do not name yourself.
 
-Break the work into tasks a single subagent can finish on its own. For each,
-choose:
+Break the work into tasks one subagent can finish on its own. For each, choose:
 
-- a **task name**: short, unique in this manager session, letters, digits and
-  `-` (`auth-fix`, `docs-api`, `12`). It is the row's name in the pane, and the
-  link between the row and its worker.
-- a **title**: one line saying what the task is. If the project types its
-  tasks, start the title with the type word and a colon (`BUG: …`,
-  `FEATURE: …`): how far off your gut runs is told per type.
-- an **estimate** in minutes, as two figures: your **gut** figure (`--gut`),
-  the raw one, and the one you **settle on** (`--eta`) after allowing for how
-  far off your gut usually runs. The settled figure is the one the pane shows.
+- a **task name**: short, unique here, letters, digits and `-` (`auth-fix`,
+  `12`). It is the row's name and the link to its worker.
+- a **title**: one line. If the project types its tasks, start it with the
+  type word (`BUG: …`, `FEATURE: …`): how far off your gut runs is told per type.
+- an **estimate** in minutes, as two figures: your **gut** figure (`--gut`)
+  and the one you **settle on** (`--eta`) after allowing for how far off your
+  gut usually runs. The pane shows the settled one.
 
-Group the tasks into **lanes** by the files they will touch. Tasks in different
-lanes may run at the same time; tasks sharing files run one after another: plan
-each one after the task ahead of it in its lane (`--after <task>`).
+Group the tasks into **lanes** by the files they touch. Different lanes may
+run at once; tasks sharing files run one after another, each planned
+`--after` the one ahead of it.
 
-Write each task's **brief** to a file: the prompt you will give its worker
-(see [Start a task](#2-start-a-task)), or at least the task's own text. Its
-**Next up** row opens to it, so the user can read what each worker will be
-told. Keep the briefs in a folder inside the project that git ignores
-(`.claude/briefs/`, say), not under `/tmp`, which a reboot wipes. If the
-prompt changes before the spawn, pass the new file on `start` (`--brief FILE`).
-
-Record every task, in the order you mean to run it:
+Write each task's **brief**, the prompt its worker will get, to a file in a
+folder git ignores (`.claude/briefs/`, not `/tmp`); its row opens to it.
+Then record every task, in order:
 
 ```bash
-giverny-manage plan auth-fix --eta 25 --gut 50 --title "Fix the token refresh race" --brief briefs/auth-fix.md
-giverny-manage plan docs-api --eta 15 --gut 30 --title "Document the new endpoints" --brief briefs/docs-api.md
-giverny-manage plan auth-tests --eta 10 --gut 20 --title "Test the refresh race" --after auth-fix --brief briefs/auth-tests.md
+giverny-manage plan auth-fix --eta 25 --gut 50 --title "BUG: token refresh race" --brief .claude/briefs/auth-fix.md
+giverny-manage plan auth-tests --eta 10 --gut 20 --title "Test the refresh race" --after auth-fix --brief .claude/briefs/auth-tests.md
 ```
 
-Each `plan` (and `start --eta`) prints the figure the pane counts down from
-and how far off your gut on such tasks has run:
+Each `plan` prints how far off your gut on such tasks has run: allow for it
+as you judge (`giverny-manage accuracy` shows how estimates fare; `--repo`
+is for another project's task). Tell the user the plan in a few lines (task,
+lane, estimate) before you start.
 
-```
-planned auth-fix: ~25m (gut 50m)
-  your gut estimates on BUG tasks in myapp have usually run about 2.1× too high (last 9, median); give your gut figure and the one you settle on: `--eta <settled> --gut <gut>`
-```
+**A planned task never waits silently.** Start every planned task whose lane
+is free, right away. It may wait only on a queued claim, on the task it is
+planned `--after`, or on a hold you record and tell the user about:
+`giverny-manage hold <task> --why "<reason>"` (`unhold` ends it). Hold only
+for a reason that will end (a person to answer, a review); "a quieter
+machine" is not one: claim and let it queue.
 
-Give your gut figure as `--gut` every time, and settle `--eta` on the figure
-you believe after allowing for that line; how much is your judgement. Nothing
-is corrected for you. Pass `--repo <name>` when the task belongs to a project
-other than the directory you run in. When the user asks whether estimates are
-getting better, answer from `giverny-manage accuracy` (optionally
-`--repo <name>`).
+## 2. Claim and start
 
-Tell the user the plan in a few lines (task, lane, estimate) before you start.
-
-### A planned task never waits silently
-
-Start every planned task whose lane is free and whose claim is granted, right
-away. A planned task may wait on only three things:
-
-- **a lease**: its `claim` was queued;
-- **another task**: it was planned `--after` that task, until that one lands;
-- **a hold you record**, with its reason, and tell the user about:
-  `giverny-manage hold <task> --why "<reason>"`; `giverny-manage unhold <task>`
-  ends it. Hold only for a reason that will end: a person to answer, a review,
-  a fix to land elsewhere. "A quieter machine" is not one: claim and let it
-  queue.
-
-Giverny tells you on your next tool call when a Next up row has waited five
-minutes with none of these: start it, or record what it waits for.
-
-## 2. Start a task
-
-First claim what its worker needs from the machine. Every Giverny session
-shares one ledger of RAM, GPUs and exclusive slots, so a claim is how two
-managers stay out of each other's way. You claim, because the lease is
-yours; workers never do.
-
-```bash
-giverny-manage claim auth-fix --ram 3G
-```
-
-**Reserve RAM; CPU is shared and measured.** A lease holds memory, never CPU;
-`claim` queues on its own while the CPU is busy with workers already building.
-Size the RAM from the hint `claim` prints once there is history (`the last 4
-BUG tasks in myapp peaked at 1.8G (median), 2.6G at most`), else take the
-default lease (`giverny-manage resources` prints it). Add `--slot <name>` for
-something only one task at a time may use (a shared build folder), and
-`--priority` when the task is urgent.
-
-Each answer is one line that says what to do:
+**Claim** what the worker needs first,
+`giverny-manage claim auth-fix --ram 3G`: every session shares one ledger of
+RAM, GPUs and slots, and the lease is yours, never the worker's. Reserve RAM; CPU is shared and measured. Size
+`--ram` from the hint `claim` prints, else take the default lease. Add
+`--slot <name>` for what only one task may use at a time (a shared build
+folder), `--priority` when urgent. The answer says what to do:
 
 - `granted`: go on.
-- `queued`: something it needs is held, or the CPU is busy. Run the same claim
-  with `--wait` in the background (Bash with `run_in_background`) and start
-  another planned task from a free lane meanwhile:
+- `queued`: run the same claim with `--wait` in the background and start
+  another free lane meanwhile; its end wakes you. When it suggests `ask`,
+  send `giverny-manage ask <holder's task> "<why, priority, how long>"`.
+- `refused`: more than this machine has. Ask for less, or tell the user.
 
-  ```bash
-  giverny-manage claim auth-fix --ram 3G --wait
-  ```
+**Start** it, `giverny-manage start auth-fix`, and in the same breath spawn
+one subagent for it with the Agent tool:
 
-  It prints the queued answer at once, re-claims every 30 seconds, and ends
-  when the claim is granted or refused; its end wakes you: act on its last
-  line. When the queued answer suggests `ask`, send
-  `giverny-manage ask <holder's task> "<why, the priority, how long you need
-  it>"`; the holder may release.
-- `refused`: larger than this machine's limits. Ask for less, or tell the user.
+- Its `description` names the task as a whole word (`auth-fix: fix the token
+  refresh race`): that is how the row finds its worker.
+- Run workers in the background when several run at once, and never two that
+  touch the same files.
+- Reuse an idle worker only when it is light (under the reuse limit) and the
+  next task is in the files it has already read. Giverny holds a spawn once
+  when one fits, with the command to hand it over; repeat the spawn to go
+  fresh.
+- Its prompt is its brief: it cannot see this conversation. Include these
+  lines, with the task name filled in:
 
-Then, once granted, stamp the task and spawn its worker in the same breath:
-
-```bash
-giverny-manage start auth-fix
-```
-
-Then spawn **one subagent for this task** with the Agent tool. One task, one
-agent is the default; to reuse an idle worker instead, see
-[Giving a worker its next task](#giving-a-worker-its-next-task).
-
-**A long command you run yourself needs no worker.** When the task is a
-command (a backtest, a build), spawn nobody just to follow its log: run it
-under the task and the row is Running with its clock while it runs, and
-opening it shows the command's output.
-
-- `giverny-manage run <task> -- <command>` (in the background for a long one):
-  the row is Running while any `run` of the task is. Claim what it needs
-  first (`giverny-manage claim <task> --ram <n>`): on the default lease a
-  build that needs more is slowed at twice the lease, not killed, and
-  crawls. While it runs, keep a `giverny-manage watch` going too (see **A
-  progress check**): the command's own end wakes you only when it is over.
-- A command started some other way (`nohup … > out.log 2>&1 &`, a script that
-  calls `run` itself between steps): tie the row to it with
-  `giverny-manage start <task> --cmd $! --log out.log`, which keeps it Running
-  while that process lives.
-
-When the command ends, Giverny tells you (`<task>'s command finished …`), as
-for a worker that finished: check its output and land it. The row never lands
-itself, and `land` refuses while the command still runs. A row that later gets
-a real worker (`start <task> --agent <id>`, or a spawn naming it) is that
-worker's, as usual.
-
-When you spawn one:
-
-- Its `description` must contain the task name as a whole word, e.g.
-  `auth-fix: fix the token refresh race`. The pane joins the row to its worker
-  by this name.
-- Run workers in the background when several run at once, and never start two
-  workers that touch the same files. Once one is Running, keep a
-  `giverny-manage watch` going in the background (see **A progress check**).
-- Give the worker everything it needs in its prompt; it cannot see this
-  conversation. Include these lines, with the task name filled in:
-
-  > You are the worker for task `<task>`. Work only on this task and only in the
-  > files it needs. Your first re-estimate is Giverny's ask, about five
-  > minutes in, once you have read the code; do not give one before it. The
-  > ask tells you how far off your gut figures on such tasks usually run:
-  > answer it, even if the figure stands, with your gut figure and the one
-  > you settle on after allowing for that, as you judge: `giverny-manage eta
-  > <task> <settled> --gut <gut> --note "<why>"`. After it, re-estimate the
-  > same way whenever the figure turns out wrong, allowing for the last line
-  > you were shown. When you are waiting on
+  > You are the worker for task `<task>`. Work only on this task and only in
+  > the files it needs. Your first re-estimate is Giverny's ask, about five
+  > minutes in, once you have read the code; do not give one before it.
+  > Answer it as it says, even if the figure stands, and re-estimate the same
+  > way whenever the figure turns out wrong. When you are waiting on
   > something that is not the work (a build slot, a lock, a person), say so
-  > with `--why wait`; your next `eta` without it ends the wait. Do not run
-  > `giverny-manage start` or `giverny-manage land`; the dispatcher does. Run heavy
-  > commands (builds, test suites, anything that eats CPU or memory) as
-  > `giverny-manage run <task> -- <command>`: it keeps them inside the memory
-  > granted, shares the CPU fairly, and measures them. Never set CPU or memory
-  > caps or build jobs by hand. If `run`
-  > says the memory cap killed your command (OOM), do not retry it: report that
-  > to the dispatcher, who claims more. Before your report, stop every
-  > background shell you started (`TaskStop <shell id>`): a task with anything
-  > still running is not done. End with a short report: what you did,
-  > how you checked it, and anything left undone.
+  > with `--why wait`. Do not run `giverny-manage start`, `land` or `claim`.
+  > Run heavy commands (builds, test suites) as `giverny-manage run <task> --
+  > <command>`; never set CPU or memory caps or build jobs by hand. If `run`
+  > says the memory cap killed your command, report it instead of retrying.
+  > Before your report, stop every background shell you started: a task with
+  > anything still running is not done. End with a short report: what you
+  > did, how you checked it, and anything left undone.
+
+**A long command needs no worker.** Run it under the task and the row is
+Running while it runs, its page showing the output:
+`giverny-manage run <task> -- <command>` (claim first, background a long one).
+For a command started some other way (`nohup … &`), tie the row to it with
+`giverny-manage start <task> --cmd $! --log out.log`.
 
 ## 3. While it runs
 
-- When you learn a task will take longer or shorter, re-estimate it:
-  `giverny-manage eta <task> <minutes left>`.
-- If a worker has to wait on something outside the work (a person, a quota, a
-  build slot), stop its clock with `giverny-manage pause <task> --note "<why>"`
-  and restart it with `giverny-manage resume <task>`. Paused spans are left out
-  of the working time the history learns from.
-- **`pause` stops only the clock.** The worker and its commands keep going.
-  When the user asks you to pause a worker (or everyone), `pause` its task,
-  then:
-  - tell the worker to come to a safe point: start no new build or test, and
-    let a running one finish or stop it;
-  - have it commit and push its work in progress, write its next step where
-    the project keeps it, and end its turn with a short report;
-  - stop your own background commands for that task (a `claim --wait`, a
-    build you ran);
-  - tell the user it has paused only once it really has. `pause` says
-    `nothing of <task> runs` when it has; any other answer (`paused <task>'s
-    clock; its worker … is still working`, a `run` command or background
-    shell still going, each with the command that stops it) means it has
-    not, however the row reads. Giverny then tells you `<task> is now really
-    paused` when the worker stops, and once every task you paused has. Giverny
-    stops nothing itself, so stopping or keeping each is your call.
-- **A progress check** reaches you, once per event, when a worker's figure
-  runs out or it asks for much more time. It names what the worker is doing
-  and its transcript. Read its recent work there, judge
-  whether it makes sense, is all needed, or could be done faster, then tell
-  the worker (SendMessage) to cut, change course or go on, or let it go on;
-  re-estimate the row or split the task if that is what it needs. Giverny
-  stops and re-estimates nothing.
-  - **Keep one `giverny-manage watch` running in the background** (Bash with
-    `run_in_background`) whenever work is in flight: Running rows, workers,
-    or `run` commands, yours included. It sleeps until a row needs you —
-    a figure runs out, a worker asks for much more time or nears the
-    context cap (below), a `run` command starves at its memory cap or uses
-    no CPU for 15 minutes — prints why and exits, and its exit wakes you
-    even while you wait idle. Hooks reach you only on your own tool calls;
-    without a watch, an idle wait hears nothing. Read its output file —
-    that is the check — act on it, then start a fresh `watch` straight
-    away. One that says nothing is Running needs no restart until work
-    runs again.
-- **A `run` starved at its memory cap.** Its command is slowed, not
-  killed, so it crawls while its clock runs. Giverny names the row, what it
-  measured, and the fix: stop it (`kill <pid>`), `giverny-manage release
-  <task>`, `giverny-manage claim <task> --ram <more>`, and run it again
-  (tell its worker so, if a worker runs it). Or let it crawl: your call.
-  A `run` gone quiet (next to no CPU for 15 minutes) is told the same way:
-  look at its output and decide whether it is stuck.
-- **A worker near the context cap.** Giverny keeps a working worker's
-  context under a cap (450k tokens unless set otherwise in Settings →
-  Management panel). When a Running worker reaches 85% of it, Giverny tells
-  you once, on your next tool call or through your `watch` (which wakes you
-  for it), naming the task, the worker, its context and the cap; once more
-  if it passes the cap. Then:
-  - tell the worker (SendMessage) to come to a safe point, commit and push
-    its work, write its next step where the project keeps it, and end its
-    turn with a short report;
-  - once it has reported, give the rest of the task to a fresh worker: its
-    description naming the task, its brief saying where the last one
-    stopped. Giverny moves the row to it; re-estimate the row.
+Keep one `giverny-manage watch` running in the background while work is in
+flight: hooks reach you only on your own tool calls, and its end wakes you
+when a row needs you. Act on what it prints, then start it again.
+`giverny-manage show` prints the session as it stands.
 
-  Giverny stops nothing itself: the wrap-up is yours to ask for.
-- **A row reads `killed`** when Giverny, WSL or your session went off with
-  its worker (Giverny tells you which on your comeback). Its clock stopped
-  there and stays stopped: revive it with a fresh worker (its description
-  naming the task) or an idle one handed it with `start <task> --agent <id>`,
-  then `giverny-manage resume <task>`; or `pause` or `drop` it.
-- **`resume` restarts only the clock** too. It says whether the task's worker
-  is working or has ended its turn; one that ended will not carry on by
-  itself: wake it with SendMessage saying what to do next, or spawn a fresh
-  worker with a brief. Tell the user it has resumed once someone works on it.
-  One that ended its turn with a background shell of its own still running
-  is **asleep**, not ended: Claude Code wakes it when that shell ends, so
-  there is nothing to wake or land; stop the shell only if the work should
-  not go on.
-- **Lines the user typed in a worker's page.** In Giverny the user can open a
-  row and type in its prompt box. Claude Code has no way in to a subagent from
-  outside but your SendMessage, and a Next up task has no worker yet, so
-  Giverny puts that line at your prompt, in one of two shapes. The text after
-  the colon is the user's own words, typed by them, line breaks and all. Act
-  on it as you would on anything they ask you directly:
-  - `Send this to <task>'s worker (agent <id>): <text>`: SendMessage that
-    agent the text as written, adding nothing. A running worker takes it at
-    its next tool call; one whose turn ended is woken by it. If its task
-    has landed, run `giverny-manage start <task> --agent <id>` first: it puts
-    the row back in Running, and the time it sat landed is not counted. A
-    task that is Running but finished needs no command. When the worker
-    reports, check and land it as usual.
-  - `Start <task> now, adding this to its brief: <text>`: start that Next up
-    task now. `claim` it, `start` it and spawn its worker as in sections 1–2,
-    with the user's text added to the brief as theirs (`The user adds: <text>`).
-    If its lane is not free, or it waits `--after` another task, tell the
-    user and ask before you go ahead anyway.
+- **Pause** (`giverny-manage pause <task>`) stops only the clock. When the
+  user asks to pause, also tell the worker to come to a safe point, commit,
+  push and end its turn, and stop your own commands for the task. It has
+  paused only once `pause` says `nothing of <task> runs` or Giverny says so.
+- **Resume** (`giverny-manage resume <task>`) restarts only the clock: wake
+  the worker with SendMessage, or spawn a fresh one. A `killed` row is
+  revived the same way.
+- **Drop** a task you decide not to do: `giverny-manage drop <task>`.
+- **A worker reports an OOM:** `release` the task, claim again with more
+  `--ram`, and send the worker on. Once; if that fails too, tell the user.
+- **Another manager asks for resources:** weigh its priority and time left
+  against yours and always answer (`giverny-manage reply <id> "<answer>"`),
+  even no; to give way, `release`, or `claim` with less `--ram`. When a reply
+  to your own ask arrives, re-run your claim at once.
+- **A progress check, a starved or quiet command, a worker near the context
+  cap:** read what the worker is doing, judge whether it makes sense, then
+  tell it to cut, change course, wrap up or go on. The notice names how.
+  Giverny stops nothing; that call is yours.
 
-  The user stays on the worker's page, which shows their line and the
-  worker's reply as they land. Do not re-type their line back to them.
-- A task you decide not to do comes out of the plan: `giverny-manage drop <task>`.
-  Like `land`, `drop` refuses it while anything of it still runs (section 4).
-- A worker that reports an OOM needs a bigger lease: `giverny-manage release
-  <task>`, then `claim` it again with more `--ram`, then send the worker on
-  (`run` takes the new grant). A held lease never grows through `claim`. Once,
-  not in a loop: if the bigger claim fails too, tell the user.
-- **Another manager may ask for your resources** (`Giverny: another manager
-  on this machine asks for resources (message mXXXXXX, …)`). Weigh its
-  priority and time left against your task's, then always answer with
-  `giverny-manage reply <id> "<answer>"`, even with no. To give way,
-  `giverny-manage release <task>` frees everything, slots included;
-  `giverny-manage claim <task> --ram <less>` shrinks the lease and keeps its
-  slots. When a reply to your own ask arrives, re-run your `claim` at once.
-- `giverny-manage show` prints the manager session as it stands.
+**Lines the user typed in a worker's page.** The user can open a row and type
+in its prompt box; Giverny puts that line at your prompt in one of two shapes.
+The text after the colon is the user's own words: act on it as on anything
+they ask you directly, and do not re-type it back to them.
 
-### Giving a worker its next task
+- `Send this to <task>'s worker (agent <id>): <text>`: SendMessage that agent
+  the text as written, adding nothing. If its task has landed, run
+  `giverny-manage start <task> --agent <id>` first, which puts it back in
+  Running.
+- `Start <task> now, adding this to its brief: <text>`: claim, start and spawn
+  that Next up task now, the text added to its brief as theirs (`The user
+  adds: <text>`). If its lane is not free or it waits `--after` another task,
+  tell the user and ask first.
 
-Reuse a worker only when **both** hold: it is **light**, under the reuse
-limit of context (200k tokens unless set otherwise in Settings → Management
-panel; `start` prints each idle worker's), and the next task is **in the
-files it has already read, or follows on from what it just did**. Otherwise
-spawn a fresh worker with a full brief: every turn of a reused worker re-reads
-its whole context, so a heavy one makes each turn slow and expensive.
+## 4. When a task is done
 
-To hand it over, run this **before** you send the worker its next task with
-SendMessage:
+A task lands itself, Done, when its worker ends with nothing of it still
+running (a command row: when its command ends), and Giverny tells you. That
+notice is where your work starts: read the worker's report and diff, run the
+tests. If it is not really done, relabel it with the command the notice
+names:
 
 ```bash
-giverny-manage start <next task> --agent <worker's agent id>
-```
-
-It is the only hand-off: a message alone gives the worker nothing in the
-panel, whatever it says. It lands the worker's earlier task with its own
-measured time and starts the new one with its own clock; like `land`, it
-refuses while anything of the earlier task still runs. It refuses a worker over the limit too: spawn a fresh
-worker then. Pass `--heavy-ok` only when the task truly needs what that
-worker has in its context and a brief cannot carry it.
-
-Giverny tells you once, on your next tool call, when a Running row's worker
-finished three minutes ago and you have not landed it (check its report and
-land it), and when a Running row has had no worker for three minutes: spawn
-one, hand it to an idle one with `start <task> --agent <id>`, or `pause` or
-`drop` it.
-
-## 4. Land a task
-
-When a worker reports, check its work yourself before you call it done (read
-the diff, run the tests). Then land it, with one of:
-
-```bash
-giverny-manage land auth-fix                                   # done
 giverny-manage land auth-fix --outcome Blocked --note "needs the API key"
 giverny-manage land ui-empty-state --review "<who> — <what to look at> — <where>"
 ```
 
-A task with anything still running is not done, so `land` refuses it, for
-every `--outcome` and with no override: its worker still mid-turn (wait for its
-report), or asleep on background shells of its own; a `giverny-manage run`
-command of the task still going; a background shell its worker started still
-running. The refusal lists each with how to stop it (`TaskStop <shell id>`,
-`kill <pid>`) and changes nothing; Giverny stops nothing itself. Once they are
-stopped, land it again.
-
-Use `--review` when the work is finished but a person has to look at it before
-it counts: anything visual, a judgement call between two good options, an
-irreversible change. The text is one line naming who, what exactly, and where
-to see it; the pane shows it at the top of the row.
-
-Landing also gives the task's lease back; there is nothing else to release.
-Then start, at once, every planned task whose lane is now free (those planned
-`--after` it among them), until none are left.
+Use `--review` when a person has to look before it counts: anything visual,
+a judgement call between two good options, an irreversible change. A paused
+row does not land itself: land it by hand once you have read its report.
+Then start every planned task its landing freed.
 
 ## 5. Finish
 
 When every task has landed, tell the user what landed, what is blocked or
-waiting for review, and what was left undone. Leave the rows: the pane keeps
-them as the manager session's record. `giverny-manage clear` removes them
-when the user asks.
+waiting for review, and what was left undone. Leave the rows as the
+session's record; `giverny-manage clear` removes them when the user asks.
 
-## If `giverny-manage` is missing
-
-The command comes with Giverny. If running it fails with "command not found",
-carry on without it: the management works the same, the pane just shows the
-workers without the plan and the estimates. If its usage has no `claim` (an
-older Giverny), skip `claim`, `run`, `ask` and `reply`; workers run their
-commands themselves.
+If `giverny-manage` is missing ("command not found"), carry on without it:
+the pane just shows the workers without the plan.
