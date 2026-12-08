@@ -31,7 +31,9 @@
 //!
 //! It is registered only while the manage skill is in
 //! (`management_panel.manage_skill`): with the skill off there is nothing to
-//! point at ([`crate::plugin`]).
+//! point at ([`crate::plugin`]). The same hook carries the reuse hint
+//! ([`crate::reuse_hint`], giverny#580); both notices ride one reply
+//! ([`pre_context`]).
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -60,6 +62,9 @@ pub struct Spawn {
     /// `subagent_type`; `None` when the call names none.
     pub kind: Option<String>,
     pub prompt: String,
+    /// The call's `description`, which in a manager session names the
+    /// task's row ([`crate::reuse_hint`]).
+    pub description: Option<String>,
     pub background: bool,
     /// `isolation` (`"worktree"`), when given.
     pub isolation: Option<String>,
@@ -72,6 +77,7 @@ pub fn spawn_of(input: &str) -> Option<Spawn> {
     struct In {
         subagent_type: Option<String>,
         prompt: Option<String>,
+        description: Option<String>,
         run_in_background: Option<bool>,
         isolation: Option<String>,
     }
@@ -101,6 +107,7 @@ pub fn spawn_of(input: &str) -> Option<Spawn> {
         transcript: nonempty(p.transcript_path).map(PathBuf::from),
         kind: nonempty(i.subagent_type),
         prompt: i.prompt.unwrap_or_default(),
+        description: nonempty(i.description),
         background: i.run_in_background == Some(true),
         isolation: nonempty(i.isolation),
     })
@@ -108,7 +115,7 @@ pub fn spawn_of(input: &str) -> Option<Spawn> {
 
 /// Whether the spawn starts a worker — a general-purpose or fork agent, or
 /// one with no type — rather than a read-only or specialised helper.
-fn is_worker(spawn: &Spawn) -> bool {
+pub fn is_worker(spawn: &Spawn) -> bool {
     matches!(
         spawn.kind.as_deref(),
         None | Some("general-purpose" | "fork")
@@ -255,11 +262,11 @@ fn marker(feeds: &Path, session: &str) -> Option<PathBuf> {
     safe.then(|| feeds.join(DIR).join(format!("{session}.json")))
 }
 
-/// The hook's answer to a session's `Agent` call: the nudge as a
-/// `PreToolUse` reply, or nothing (see the module doc for when). Each
-/// worker it counts is recorded in the session's marker, and the nudge
-/// once given is never given again.
-pub fn nudge(spawn: &Spawn, feeds: &Path) -> Option<String> {
+/// The hook's answer to a session's `Agent` call: the nudge's text
+/// ([`CONTEXT`]) for the `PreToolUse` reply ([`pre_context`]), or nothing
+/// (see the module doc for when). Each worker it counts is recorded in the
+/// session's marker, and the nudge once given is never given again.
+pub fn nudge(spawn: &Spawn, feeds: &Path) -> Option<&'static str> {
     if !is_worker(spawn) {
         return None;
     }
@@ -287,7 +294,7 @@ pub fn nudge(spawn: &Spawn, feeds: &Path) -> Option<String> {
         tracing::debug!("manage hint marker for {} not written: {e}", spawn.session);
         return None; // unrecorded, it could be told again: say nothing
     }
-    tell.then(reply)
+    tell.then_some(CONTEXT)
 }
 
 fn write(file: &Path, doc: &Value) -> std::io::Result<()> {
@@ -299,13 +306,13 @@ fn write(file: &Path, doc: &Value) -> std::io::Result<()> {
     std::fs::rename(&tmp, file)
 }
 
-/// The `PreToolUse` reply carrying [`CONTEXT`]: context only, no
-/// permission decision, so the call runs as it would have.
-fn reply() -> String {
+/// A `PreToolUse` reply adding `text` to the call's context: no permission
+/// decision, so the call runs as it would have.
+pub fn pre_context(text: &str) -> String {
     json!({
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
-            "additionalContext": CONTEXT
+            "additionalContext": text
         }
     })
     .to_string()

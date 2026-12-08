@@ -947,6 +947,19 @@ pub fn read_completions(parent_transcript: &Path) -> HashMap<String, Completion>
     tail.latest
 }
 
+/// [`read_completions`] over only the last `max` bytes of a parent
+/// transcript: a long session's runs to a hundred megabytes, and a hook
+/// asking about its recent workers needs only their recent landings. A
+/// landing further back than that is not found.
+pub fn read_completions_tail(parent_transcript: &Path, max: u64) -> HashMap<String, Completion> {
+    let len = std::fs::metadata(parent_transcript).map_or(0, |m| m.len());
+    let mut tail = NotificationTail::new(parent_transcript);
+    // The cut first line parses as nothing.
+    tail.offset = len.saturating_sub(max);
+    tail.poll();
+    tail.latest
+}
+
 /// A worker is done when its latest notification is at least as new as its
 /// latest turn. A turn after a notification means it was messaged again and
 /// is working. `SLACK_MS` absorbs the few milliseconds by which the final

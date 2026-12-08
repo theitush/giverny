@@ -7,10 +7,11 @@
 //! [`crate::bash_guard`], giverny#271), and its `PreToolUse` hook on a
 //! subagent's report (`SubagentHandback`), which holds a task worker's report
 //! back once while background shells of its own still run ([`handback`],
-//! giverny#478), and, with the manage skill in, its `PreToolUse`
-//! Agent hook, which nudges a session that is no manager toward the skill
-//! when a subagent it starts looks like task work ([`crate::manage_hint`],
-//! giverny#358), and the plugin's
+//! giverny#478), and, with the manage skill in, its `PreToolUse` Agent
+//! hook, which tells a session spawning a worker of an idle one of its own
+//! it could reuse ([`crate::reuse_hint`], giverny#580) and nudges a session
+//! that is no manager toward the skill when a subagent it starts looks like
+//! task work ([`crate::manage_hint`], giverny#358), and the plugin's
 //! `UserPromptSubmit` hook, which sends a prompt that asks to manage to the
 //! `giverny:manage` skill ([`crate::manage_trigger`]), and the `SessionStart`
 //! hook that, with names on, gives a tab's session its name
@@ -947,12 +948,25 @@ pub fn main() -> i32 {
         }
         return 0;
     }
-    // A session's own `Agent` call: maybe the nudge toward the manage
-    // skill (giverny#358). A subagent's spawn goes on to the Bash check,
-    // which has nothing to say about it.
+    // A session's own `Agent` call (a hook there only with the manage
+    // skill in): maybe the nudge toward the skill (giverny#358), and an
+    // idle worker of its own to reuse instead (giverny#580). A subagent's spawn goes on to the
+    // Bash check, which has nothing to say about it.
     if let Some(spawn) = crate::manage_hint::spawn_of(&input) {
-        if let Some(out) = crate::manage_hint::nudge(&spawn, &crate::feed::feed_dir()) {
-            println!("{out}");
+        let feeds = crate::feed::feed_dir();
+        let nudge = crate::manage_hint::nudge(&spawn, &feeds);
+        let reuse = crate::reuse_hint::hint(
+            &spawn,
+            &crate::reuse_hint::Env {
+                feeds: &feeds,
+                config: None,
+                probe: &crate::bg_shells::System,
+                now: manage::now_ms(),
+            },
+        );
+        let all: Vec<&str> = [nudge, reuse.as_deref()].into_iter().flatten().collect();
+        if !all.is_empty() {
+            println!("{}", crate::manage_hint::pre_context(&all.join("\n\n")));
         }
         return 0;
     }

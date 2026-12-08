@@ -38,6 +38,7 @@ pub mod profiles;
 pub mod reach_guard;
 pub mod registry;
 pub mod resources;
+pub mod reuse_hint;
 pub mod run_health;
 pub mod run_live;
 pub mod run_log;

@@ -659,6 +659,16 @@ pub fn turn_ended(dir: &Path, session: &str, agent: Option<&str>) {
     });
 }
 
+/// Whether subagent `agent` of `session` has a background call still
+/// recorded: one [`sweep`] has not found ended (giverny#580).
+pub fn agent_running(dir: &Path, session: &str, agent: &str) -> bool {
+    id_ok(session)
+        && read_doc(&path(dir, session))
+            .calls
+            .iter()
+            .any(|c| c.background && c.agent.as_deref() == Some(agent))
+}
+
 /// Background calls whose shell has ended come off, their time kept (to
 /// their output's last write); foreground ones past their timeout too.
 /// Cheap: a `stat` when the session has no calls.
