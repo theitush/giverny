@@ -645,6 +645,11 @@ fn lease_for(
             | resources::Outcome::GrantedSmaller { lease: l, .. }
             | resources::Outcome::Backfilled { lease: l, .. } => {
                 say(task, &format!("held no lease, so claimed one: {line}"));
+                if flags.ram_mb.is_none()
+                    && let Some(w) = default_lease_word(task, &flags.command, l.ram_mb)
+                {
+                    say(task, &w);
+                }
                 Some((l, true))
             }
             resources::Outcome::Held(l) => Some((l, false)),
@@ -683,6 +688,46 @@ fn lease_for(
         }
         std::thread::sleep(QUEUED_POLL);
     }
+}
+
+/// Programs whose command is a build: one that may need more than the
+/// default lease.
+const BUILDERS: &[&str] = &[
+    "cargo",
+    "cargo-shared",
+    "cargo-zigbuild",
+    "build-win",
+    "rustc",
+    "make",
+    "ninja",
+    "cmake",
+    "gradle",
+    "mvn",
+];
+
+/// Whether `cmd` looks like a build: any of its words a [`BUILDERS`]
+/// program, by its file name.
+pub fn looks_like_build(cmd: &[String]) -> bool {
+    cmd.iter().flat_map(|a| a.split_whitespace()).any(|w| {
+        let name = w.rsplit(['/', '\\']).next().unwrap_or(w);
+        BUILDERS.contains(&name)
+    })
+}
+
+/// A word when `run` claimed the default lease (no `--ram`) for what looks
+/// like a build (giverny#577): above twice it the build is slowed, not
+/// killed, and can crawl for hours unseen.
+pub fn default_lease_word(task: &str, cmd: &[String], ram_mb: u64) -> Option<String> {
+    if ram_mb == 0 || !looks_like_build(cmd) {
+        return None;
+    }
+    Some(format!(
+        "a build on the default lease ({}): above {} it is slowed, not killed, and can crawl \
+         for hours. If it needs more, stop it and claim first: `giverny-manage claim {task} \
+         --ram <more>`, then `run` again. Giverny tells the manager if it starves.",
+        Mem(ram_mb),
+        Mem(resources::lease_bound_mb(ram_mb)),
+    ))
 }
 
 /// `cargo:/x/target` → `cargo_3a_2fx_2ftarget.lock`: every character a
@@ -1783,6 +1828,31 @@ pub fn close_oom_on_grant(row: &mut Map<String, Value>, lease: &Value) {
 mod tests {
     use super::*;
     use crate::manage::{Cmd, parse_args};
+
+    /// giverny#577: a build on the default lease gets a word; anything
+    /// else, or a lease of no RAM, does not.
+    #[test]
+    fn a_build_on_the_default_lease_is_told_it_may_crawl() {
+        let v = |s: &str| -> Vec<String> { s.split_whitespace().map(String::from).collect() };
+        assert!(looks_like_build(&v("cargo build --release")));
+        assert!(looks_like_build(&v(
+            "/home/ita/giverny/.claude/bin/cargo-shared clippy -p x"
+        )));
+        assert!(looks_like_build(&[
+            "sh".into(),
+            "-c".into(),
+            "build-win --install".into()
+        ]));
+        assert!(!looks_like_build(&v("python3 backtest.py --cargo")));
+        let w = default_lease_word("bb", &v("cargo build"), 1024).unwrap();
+        assert!(
+            w.contains("default lease (1G): above 2G it is slowed"),
+            "{w}"
+        );
+        assert!(w.contains("`giverny-manage claim bb --ram <more>`"), "{w}");
+        assert_eq!(default_lease_word("bb", &v("python3 x.py"), 1024), None);
+        assert_eq!(default_lease_word("bb", &v("cargo build"), 0), None);
+    }
 
     #[test]
     fn the_command_is_everything_after_the_double_dash() {

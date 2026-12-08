@@ -229,6 +229,13 @@ pub trait Look {
     fn cap(&self, _now: u64) -> Option<String> {
         None
     }
+
+    /// The session's `run` commands at `now` (giverny#577): one starved at
+    /// its memory cap or gone quiet, told once ([`crate::run_health`]), and
+    /// whether any still runs. Nothing unless a look says otherwise.
+    fn runs(&self, _now: u64) -> crate::run_health::Looked {
+        crate::run_health::Looked::default()
+    }
 }
 
 /// The real look: the row's clocks, the worker's transcript under the
@@ -277,6 +284,10 @@ impl Look for System<'_> {
 
     fn cap(&self, now: u64) -> Option<String> {
         crate::manage_cap::deliver(self.feed_dir, self.session, self.transcript, now)
+    }
+
+    fn runs(&self, now: u64) -> crate::run_health::Looked {
+        crate::run_health::deliver(self.feed_dir, self.session, now)
     }
 }
 
@@ -519,25 +530,29 @@ pub enum Watch {
 }
 
 /// One look of `giverny manage watch` at `now`: the same checks the hook
-/// makes — the progress check ([`check`]) and the working cap
-/// ([`Look::cap`], giverny#536) — so what is told here is not told again on
-/// the hook, nor what was told there here.
+/// makes — the progress check ([`check`]), the working cap
+/// ([`Look::cap`], giverny#536) and the session's `run` commands, starved
+/// at their cap or gone quiet ([`Look::runs`], giverny#577) — so what is
+/// told here is not told again on the hook, nor what was told there here.
 pub fn watch_step(feed_dir: &Path, session: &str, now: u64, look: &dyn Look) -> Watch {
     let (told, doc) = check(feed_dir, session, None, now, look);
     let cap = look.cap(now);
-    if told.is_some() || cap.is_some() {
-        let both: Vec<String> = told.into_iter().chain(cap).collect();
-        return Watch::Told(both.join("\n\n"));
+    let runs = look.runs(now);
+    if told.is_some() || cap.is_some() || runs.told.is_some() {
+        let all: Vec<String> = told.into_iter().chain(cap).chain(runs.told).collect();
+        return Watch::Told(all.join("\n\n"));
     }
-    let running = doc
-        .as_ref()
-        .and_then(|d| d.get("rows"))
-        .and_then(Value::as_array)
-        .is_some_and(|rows| {
-            rows.iter()
-                .filter_map(Value::as_object)
-                .any(|r| manage::stage_of(r) == Some(feed::Stage::Running))
-        });
+    // A `run` with no Running row is watched too: its command can starve.
+    let running = runs.running
+        || doc
+            .as_ref()
+            .and_then(|d| d.get("rows"))
+            .and_then(Value::as_array)
+            .is_some_and(|rows| {
+                rows.iter()
+                    .filter_map(Value::as_object)
+                    .any(|r| manage::stage_of(r) == Some(feed::Stage::Running))
+            });
     if !running {
         return Watch::Idle;
     }
@@ -599,10 +614,12 @@ fn feed_stamp(feed_dir: &Path, session: &str, file: &Path) -> (Option<u128>, boo
 /// session's rows — a figure running out, a pending check's quiet ending,
 /// a new ask — or a Running worker nears or passes the working cap
 /// (giverny#536, looked at every [`crate::manage_cap::LOOK_EVERY_MS`]),
-/// print it and end, so the manager's background command ends and Claude
-/// Code wakes the manager even mid-idle. It only prints: it stops, pauses
-/// and re-estimates nothing. With nothing Running it ends at once; a second
-/// watch on the session ends at once too.
+/// or one of its `run` commands is starved at its memory cap or has gone
+/// quiet (giverny#577, looked at as often), print it and end, so the
+/// manager's background command ends and Claude Code wakes the manager even
+/// mid-idle. It only prints: it stops, pauses and re-estimates nothing.
+/// With nothing Running (no Running row, no `run` going) it ends at once; a
+/// second watch on the session ends at once too.
 pub fn watch(feed_dir: &Path, session: &str, look: &dyn Look) -> String {
     if !safe(session) {
         return format!("giverny manage watch: not a session id: {session:?}");
@@ -778,5 +795,80 @@ mod tests {
         assert!(!passes(14 * 60, 60 * 60), "14m of 1h is under a quarter");
         assert!(passes(15 * 60, 60 * 60));
         assert!(!passes(-20 * 60, 30 * 60), "sooner is no ask");
+    }
+
+    const T0: u64 = 1_790_000_000_000;
+
+    /// A look with nothing of a worker to read, and the session's runs as
+    /// given.
+    struct Fake(crate::run_health::Looked);
+
+    impl Look for Fake {
+        fn work(&self, _: &Map<String, Value>, _: &str, _: u64) -> Work {
+            Work::default()
+        }
+        fn runs(&self, _: u64) -> crate::run_health::Looked {
+            self.0.clone()
+        }
+    }
+
+    fn feeds(name: &str, rows: Value) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("giverny-577-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let mut doc = manage::new_doc("s1");
+        doc["rows"] = rows;
+        manage::write(&feed::feed_path(&d, "s1"), &doc).unwrap();
+        d
+    }
+
+    /// giverny#577: a row already past its figure when the watch starts
+    /// ends it at once, naming the row; once told, a fresh watch waits.
+    #[test]
+    fn a_row_past_its_eta_ends_the_watch_at_once() {
+        let started = manage::stamp(T0);
+        let d = feeds(
+            "overdue",
+            json!([{"key": "bb", "stage": "running", "started": started, "eta_s": 600,
+                    "note": "building"}]),
+        );
+        let quiet = Fake(Default::default());
+        let t = std::time::Instant::now();
+        // The real clock is far past T0 + 10m: overdue on the first look.
+        let told = watch(&d, "s1", &quiet);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "at once");
+        assert!(told.contains("progress check on `bb`"), "{told}");
+        assert!(told.contains("overdue by"), "{told}");
+        assert!(told.contains("Its note: \"building\""), "{told}");
+        // Told: the next look of a fresh watch waits for the next event.
+        let now = manage::now_ms();
+        assert!(matches!(watch_step(&d, "s1", now, &quiet), Watch::Until(_)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// giverny#577: a starved `run` ends the watch with its line; a session
+    /// whose only work is a `run` with no Running row is watched, not idle.
+    #[test]
+    fn a_starved_run_ends_the_watch_and_a_bare_run_keeps_it() {
+        let d = feeds("starved", json!([{"key": "bb", "stage": "planned"}]));
+        let starving = Fake(crate::run_health::Looked {
+            told: Some("Giverny: `bb`'s command is starved at its memory cap".into()),
+            running: true,
+        });
+        let Watch::Told(t) = watch_step(&d, "s1", T0, &starving) else {
+            panic!("a starved run ends the watch");
+        };
+        assert!(t.contains("`bb`'s command is starved"), "{t}");
+        let healthy = Fake(crate::run_health::Looked {
+            told: None,
+            running: true,
+        });
+        assert!(matches!(
+            watch_step(&d, "s1", T0, &healthy),
+            Watch::Until(_)
+        ));
+        let nothing = Fake(Default::default());
+        assert_eq!(watch_step(&d, "s1", T0, &nothing), Watch::Idle);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

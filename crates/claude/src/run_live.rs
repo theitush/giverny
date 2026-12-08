@@ -301,6 +301,44 @@ pub fn session_runs(runs_dir: &Path, session: &str) -> Vec<(String, LiveRun)> {
     out
 }
 
+/// One of a session's `run` commands in a scope of its own, as the run
+/// health look reads it ([`crate::run_health`], giverny#577).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeRun {
+    pub task: String,
+    /// The `run` process: `kill <pid>` stops its scope (giverny#426).
+    pub pid: u32,
+    pub cgroup: PathBuf,
+    pub started_ms: Option<u64>,
+    pub cmd: Option<String>,
+    /// Its `MemoryHigh`, MiB: twice its lease (giverny#456).
+    pub bound_mb: Option<u64>,
+}
+
+/// `session`'s `run` commands still going under `runs_dir` with a scope of
+/// their own (one run plain has no cgroup to read), oldest first.
+pub fn session_scopes(runs_dir: &Path, session: &str) -> Vec<ScopeRun> {
+    let mut out: Vec<ScopeRun> = read_dir(runs_dir)
+        .into_iter()
+        .filter(|(_, l)| l.session == session && live(l))
+        .filter_map(|(_, l)| {
+            let cgroup = std::fs::read_to_string(&l.stats)
+                .ok()
+                .and_then(|t| cgroup_of(&t))?;
+            Some(ScopeRun {
+                task: l.task,
+                pid: l.pid,
+                cgroup,
+                started_ms: l.started_ms,
+                cmd: l.cmd,
+                bound_mb: l.bound_mb,
+            })
+        })
+        .collect();
+    out.sort_by_key(|r| (r.started_ms, r.pid));
+    out
+}
+
 /// The `cgroup <dir>` line the shim wrote into a stats file.
 pub fn cgroup_of(stats_text: &str) -> Option<PathBuf> {
     stats_text
