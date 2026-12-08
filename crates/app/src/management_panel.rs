@@ -183,9 +183,9 @@ struct View {
     flash_due: bool,
     /// The newly done rows breathing now, if any.
     flash: Option<Flash>,
-    /// The rows whose agents' own agents are folded away under them
-    /// (giverny#464), by [`fold_ident`]: kept for as long as the tab is.
-    folded: HashSet<String>,
+    /// The folds the user chose (giverny#464, giverny#579), by
+    /// [`fold_ident`]: kept for as long as the tab is.
+    folds: Folds,
     /// The session this view first saw, and when: a session's hook mark
     /// is looked for only after [`HOOKLESS_GRACE`].
     since: Option<(String, Instant)>,
@@ -1636,15 +1636,23 @@ pub enum Kind {
     Task,
 }
 
-/// A row whose agent spawned agents of its own (giverny#464): the toggle
-/// on its row folds them away under it or shows them again.
+/// The folds the user chose, by [`fold_ident`] (giverny#579): `true` he
+/// folded it, `false` he opened it. A row he never toggled takes its
+/// default ([`nest`]): its Cmd rows folded, its agents open.
+pub type Folds = HashMap<String, bool>;
+
+/// A row whose agent spawned agents or started commands of its own
+/// (giverny#464, giverny#571): the toggle on its row folds them away under
+/// it or shows them again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fold {
     /// What the pane keeps the fold by ([`fold_ident`]).
     pub ident: String,
-    /// They are folded away.
+    /// It is folded: by the user, or by default for its Cmd rows
+    /// (giverny#579). A failed Cmd row shows under it all the same.
     pub folded: bool,
-    /// How many rows hang under it, every level down.
+    /// How many rows hang under it, every level down; while folded, how
+    /// many of those it hides.
     pub under: usize,
     /// How many of those still run.
     pub running: usize,
@@ -1653,16 +1661,29 @@ pub struct Fold {
 }
 
 impl Fold {
+    /// A click on the toggle: the user's choice, kept in `folds`, is the
+    /// other way from how the row is drawn now, default or not.
+    pub fn toggle(&self, folds: &mut Folds) {
+        folds.insert(self.ident.clone(), !self.folded);
+    }
+
     /// The toggle drawn at the head of the title: `▸` while folded,
     /// `▾` while open.
     pub fn glyph(&self) -> char {
         if self.folded { '▸' } else { '▾' }
     }
 
+    /// It hides something, and all it hides are commands: the `▸` says
+    /// enough, with no note (giverny#579).
+    fn only_cmds(&self) -> bool {
+        self.cmds == self.under
+    }
+
     /// What a folded row says of what it hides: `+6`, `+6, 2 running`.
-    /// Nothing while open.
+    /// Nothing while open, nor while it hides only commands
+    /// (giverny#579): its hover says what they are.
     pub fn note(&self) -> String {
-        if !self.folded {
+        if !self.folded || self.only_cmds() {
             return String::new();
         }
         match self.running {
@@ -1673,7 +1694,7 @@ impl Fold {
 
     /// [`Fold::note`] for a narrow row: just `+6`.
     pub fn short_note(&self) -> String {
-        if self.folded {
+        if self.folded && !self.only_cmds() {
             format!("+{}", self.under)
         } else {
             String::new()
@@ -1743,7 +1764,7 @@ pub fn build_at(
         DoneRows::All,
         CmdRows::All,
         Drawn::Every,
-        &HashSet::new(),
+        &Folds::new(),
     )
 }
 
@@ -1755,7 +1776,8 @@ pub fn build_at(
 /// row that is not drawn.
 ///
 /// An agent another drawn agent spawned hangs under that agent's row
-/// ([`nest`], giverny#464), unless that row is in `folded`.
+/// ([`nest`], giverny#464), and a command an agent started under its
+/// agent's (giverny#571), folded as `folds` and the defaults say.
 #[allow(clippy::too_many_arguments)]
 pub fn build_with(
     feed: Option<&Feed>,
@@ -1766,7 +1788,7 @@ pub fn build_with(
     done: DoneRows,
     cmds: CmdRows,
     drawn: Drawn,
-    folded: &HashSet<String>,
+    folds: &Folds,
 ) -> Table {
     with_rows(feed, live, logs, now_ms, |feed, rows| {
         // A worker waits on the commands its calls started too
@@ -1791,7 +1813,7 @@ pub fn build_with(
         // (giverny#442); Running and Done as they were.
         kept.sort_by_key(|(_, o)| *o);
         let (rows, waits): (Vec<_>, Vec<_>) = kept.into_iter().map(|(rw, _)| rw).unzip();
-        let nested = nest(&rows, done, cmds, folded);
+        let nested = nest(&rows, done, cmds, folds);
         let mut slots: Vec<Option<_>> = rows.into_iter().zip(waits).map(Some).collect();
         let (mut rows, waits): (Vec<_>, Vec<_>) =
             nested.iter().filter_map(|n| slots[n.at].take()).unzip();
@@ -1936,8 +1958,16 @@ fn parent_rows(rows: &[PaneRow<'_, SubagentRow>]) -> Vec<Option<usize>> {
 /// Place the rows as the pane draws them (giverny#464): each agent another
 /// drawn agent spawned right under its spawner's row, a level deeper, in
 /// the order the rows came; its spawner's Running or Done row carries it
-/// wherever that row is. A row in `folded` hides everything under it and
-/// says how much ([`Fold`]).
+/// wherever that row is. A command an agent started hangs under it the
+/// same way (giverny#571).
+///
+/// A row with something under it has a [`Fold`], which says how much it
+/// hides. One the user folded (`folds`) hides everything under it; one he
+/// opened hides nothing; one he never toggled hides its own Cmd rows and
+/// shows its agents (giverny#579). No fold ever hides a failed Cmd row
+/// ([`cmd_failed`]): it shows under the folded row, a level down, even if
+/// the agent that started it is folded away. A row with nothing under it
+/// but failures has no fold: there is nothing it could hide.
 ///
 /// `done` keeps the newest Done rows of their own (`Last(n)` counts only
 /// those) and what hangs under them. What hung under a Done row that is
@@ -1953,7 +1983,7 @@ fn nest(
     rows: &[PaneRow<'_, SubagentRow>],
     done: DoneRows,
     cmds: CmdRows,
-    folded: &HashSet<String>,
+    folds: &Folds,
 ) -> Vec<Nested> {
     let n = rows.len();
     let mut up = parent_rows(rows);
@@ -2007,65 +2037,107 @@ fn nest(
             kids[p].push(i);
         }
     }
-    // Everything under a row, every level down, how much of it runs, and
-    // how much of it is commands.
-    fn under(
-        i: usize,
-        kids: &[Vec<usize>],
-        rows: &[PaneRow<'_, SubagentRow>],
-    ) -> (usize, usize, usize) {
-        kids[i].iter().fold((0, 0, 0), |(all, run, cmds), &k| {
-            let (a, r, c) = under(k, kids, rows);
-            let me = usize::from(rows[k].stage == Stage::Running);
-            let cmd = usize::from(row_kind(&rows[k]) == Kind::Cmd);
-            (all + 1 + a, run + me + r, cmds + cmd + c)
-        })
+    let failed: Vec<bool> = rows
+        .iter()
+        .map(|r| row_kind(r) == Kind::Cmd && cmd_failed(r))
+        .collect();
+    // Everything under a row, every level down: each with the row it
+    // hangs under.
+    fn under(i: usize, kids: &[Vec<usize>], out: &mut Vec<(usize, usize)>) {
+        for &k in &kids[i] {
+            out.push((k, i));
+            under(k, kids, out);
+        }
     }
-    #[allow(clippy::too_many_arguments)]
+    struct Ctx<'r, 'a> {
+        rows: &'r [PaneRow<'a, SubagentRow>],
+        kids: Vec<Vec<usize>>,
+        failed: Vec<bool>,
+        folds: &'r Folds,
+    }
     fn place(
+        c: &Ctx<'_, '_>,
         i: usize,
         depth: usize,
         parent: Option<String>,
-        kids: &[Vec<usize>],
-        rows: &[PaneRow<'_, SubagentRow>],
-        folded: &HashSet<String>,
         out: &mut Vec<Nested>,
     ) {
-        let fold = (!kids[i].is_empty()).then(|| {
-            let (under, running, cmds) = under(i, kids, rows);
-            let ident = fold_ident(&rows[i]);
-            Fold {
-                folded: folded.contains(&ident),
-                ident,
-                under,
-                running,
-                cmds,
-            }
+        let rows = c.rows;
+        let mut all = Vec::new();
+        under(i, &c.kids, &mut all);
+        let kids = &c.kids[i];
+        let quiet = |k: usize| row_kind(&rows[k]) == Kind::Cmd && !c.failed[k];
+        // Nothing to fold when all under it are failures.
+        let foldable = all.iter().any(|&(k, _)| !c.failed[k]);
+        let ident = fold_ident(&rows[i]);
+        let folded = foldable
+            && c.folds
+                .get(&ident)
+                .copied()
+                .unwrap_or_else(|| kids.iter().any(|&k| quiet(k)));
+        // What it hides: under the user's fold every kid, under the
+        // default only its Cmd rows; never a failure.
+        let chosen = c.folds.contains_key(&ident);
+        let hides = |k: usize| folded && !c.failed[k] && (chosen || quiet(k));
+        let mut hidden = Vec::new();
+        for &k in kids.iter().filter(|&&k| hides(k)) {
+            hidden.push(k);
+            let mut below = Vec::new();
+            under(k, &c.kids, &mut below);
+            hidden.extend(below.into_iter().map(|(b, _)| b).filter(|&b| !c.failed[b]));
+        }
+        let counted: Vec<usize> = if folded {
+            hidden
+        } else {
+            all.iter().map(|&(k, _)| k).collect()
+        };
+        let fold = foldable.then(|| Fold {
+            ident,
+            folded,
+            under: counted.len(),
+            running: counted
+                .iter()
+                .filter(|&&k| rows[k].stage == Stage::Running)
+                .count(),
+            cmds: counted
+                .iter()
+                .filter(|&&k| row_kind(&rows[k]) == Kind::Cmd)
+                .count(),
         });
-        let open = fold.as_ref().is_none_or(|f| !f.folded);
         out.push(Nested {
             at: i,
             depth,
             fold,
             parent,
         });
-        if open {
-            for &k in &kids[i] {
-                place(
-                    k,
-                    depth + 1,
-                    Some(row_name(&rows[i])),
-                    kids,
-                    rows,
-                    folded,
-                    out,
-                );
+        for &k in kids {
+            if !hides(k) {
+                place(c, k, depth + 1, Some(row_name(&rows[i])), out);
+                continue;
+            }
+            // A kid folded away: the failures under it still show, under
+            // this row, each naming the row it hangs under.
+            let mut below = Vec::new();
+            under(k, &c.kids, &mut below);
+            for (f, p) in below.into_iter().filter(|&(f, _)| c.failed[f]) {
+                out.push(Nested {
+                    at: f,
+                    depth: depth + 1,
+                    fold: None,
+                    parent: Some(row_name(&rows[p])),
+                });
             }
         }
     }
+    let c = Ctx {
+        rows,
+        kids,
+        failed,
+        folds,
+    };
     let mut out = Vec::with_capacity(n);
     for i in (0..n).filter(|&i| !dropped[i] && up[i].is_none()) {
-        place(i, 0, None, &kids, rows, folded, &mut out);
+        place(&c, i, 0, None, &mut out);
     }
     out
 }
@@ -3763,7 +3835,7 @@ pub fn show(
         panel.done(),
         panel.cmds(),
         drawn,
-        &view.folded,
+        &view.folds,
     );
     table.footer = with_hookless(table.footer.take(), view.hookless);
     if table.is_empty() {
@@ -3859,10 +3931,8 @@ pub fn show(
                     );
                     clicked = drew.clicked;
                     view.hover = drew.hover;
-                    if let Some(ident) = drew.fold {
-                        if !view.folded.remove(&ident) {
-                            view.folded.insert(ident);
-                        }
+                    if let Some(f) = drew.fold {
+                        f.toggle(&mut view.folds);
                         ui.ctx().request_repaint();
                     }
                     view.clicks = table.lines.iter().map(|l| l.click.clone()).collect();
@@ -4148,9 +4218,9 @@ impl Cols {
 
     /// A click in `line`'s cell `col` is on its fold toggle — the glyph or
     /// the space after it: the fold it toggles ([`Fold::ident`]).
-    fn fold_hit(&self, line: &Line, col: usize) -> Option<String> {
+    fn fold_hit(&self, line: &Line, col: usize) -> Option<Fold> {
         let x = self.fold_x(line)?;
-        (col == x || col == x + 1).then(|| line.fold.as_ref().map(|f| f.ident.clone()))?
+        (col == x || col == x + 1).then(|| line.fold.clone())?
     }
 
     /// A row's cells as drawn: each one's text and the column it starts at.
@@ -4580,9 +4650,11 @@ fn draw_table(
         }
     }
     // A click on a row's fold toggle, or the space after it, folds or
-    // unfolds what hangs under it (giverny#464) and opens nothing.
+    // unfolds what hangs under it (giverny#464) and opens nothing; so does
+    // a click anywhere on a folded row, which unfolds it first: a second
+    // click opens it (giverny#579).
     let clicked_line = input.clicked.and_then(|i| table.lines.get(i));
-    let fold = clicked_line.and_then(|l| layout.fold_hit(l, input.click_col?));
+    let fold = clicked_line.and_then(|l| fold_click(l, &layout, input.click_col));
     let clicked = clicked_line
         .filter(|_| fold.is_none())
         .map(|l| l.click.clone());
@@ -4597,6 +4669,14 @@ fn draw_table(
     }
 }
 
+/// The fold a click on `line` at column `col` toggles, if any: its toggle's
+/// own cells (giverny#464), or anywhere on it while it is folded
+/// (giverny#579).
+fn fold_click(line: &Line, layout: &Cols, col: Option<usize>) -> Option<Fold> {
+    let folded = line.fold.as_ref().filter(|f| f.folded).cloned();
+    folded.or_else(|| layout.fold_hit(line, col?))
+}
+
 /// What [`draw_table`] saw this frame.
 #[derive(Default)]
 struct Drew {
@@ -4606,8 +4686,8 @@ struct Drew {
     rects: Vec<egui::Rect>,
     /// The pointer over the rows: `Some(None)` on the pane but on no row.
     hover: Option<Option<RowClick>>,
-    /// A click on a row's fold toggle: that row's [`Fold::ident`].
-    fold: Option<String>,
+    /// A click on a row's fold toggle: that row's fold, as drawn.
+    fold: Option<Fold>,
 }
 
 #[cfg(test)]
@@ -4719,7 +4799,7 @@ mod tests {
                 DoneRows::All,
                 CmdRows::All,
                 Drawn::Manager,
-                &HashSet::new(),
+                &Folds::new(),
             )
         };
         let todo = |f: &Feed, now: u64| {
@@ -4788,7 +4868,7 @@ mod tests {
                 DoneRows::All,
                 CmdRows::All,
                 Drawn::Agents,
-                &HashSet::new(),
+                &Folds::new(),
             )
         };
         let raw = row(std::process::id());
@@ -4860,7 +4940,7 @@ mod tests {
                 DoneRows::All,
                 CmdRows::All,
                 Drawn::Agents,
-                &HashSet::new(),
+                &Folds::new(),
             )
         };
         let raw = feed_of(&call(Some(std::process::id()), true));
@@ -4951,6 +5031,34 @@ mod tests {
             .iter()
             .map(|l| cols.segments(l)[1].1.trim_end().to_string())
             .collect()
+    }
+
+    /// Every fold opened, by the agents' ids and the feed's keys: the pane
+    /// as it was before Cmd rows started folded (giverny#579).
+    fn all_open(feed: Option<&Feed>, live: &[SubagentRow]) -> Folds {
+        let keys = feed
+            .into_iter()
+            .flat_map(|f| f.rows.iter().map(|r| format!("k:{}", r.key)));
+        live.iter()
+            .map(|r| format!("a:{}", r.id))
+            .chain(keys)
+            .map(|i| (i, false))
+            .collect()
+    }
+
+    /// [`build`] with every fold opened ([`all_open`]).
+    fn build_open(feed: Option<&Feed>, live: &[SubagentRow], now_ms: u64) -> Table {
+        build_with(
+            feed,
+            live,
+            now_ms,
+            &Clock::plain(),
+            &Logs::new(),
+            DoneRows::All,
+            CmdRows::All,
+            Drawn::Every,
+            &all_open(feed, live),
+        )
     }
 
     #[test]
@@ -5053,7 +5161,7 @@ mod tests {
             f
         };
         let f = with(true);
-        let t = build(Some(&f), &rows, T0);
+        let t = build_open(Some(&f), &rows, T0);
         let got: Vec<(&str, usize, Stage, &str)> = t
             .lines
             .iter()
@@ -5106,7 +5214,7 @@ mod tests {
         // Its command ended: w1 is Done as Claude Code says, the command's
         // row still under it, finished, for its manager to land.
         let f = with(false);
-        let t = build(Some(&f), &rows, T0);
+        let t = build_open(Some(&f), &rows, T0);
         let w1 = t.lines.iter().position(|l| l.title == "Work w1").unwrap();
         assert_eq!(t.lines[w1].stage, Stage::Done);
         assert_eq!(t.lines[w1].now, "done");
@@ -5195,7 +5303,7 @@ mod tests {
                 DoneRows::All,
                 cmds,
                 Drawn::Every,
-                &HashSet::new(),
+                &all_open(Some(&f), &rows),
             )
         };
         let shown = |t: &Table| -> Vec<(String, usize)> {
@@ -5220,7 +5328,7 @@ mod tests {
         let all = table(CmdRows::All);
         assert_eq!(
             all,
-            build_at(Some(&f), &rows, T0, &Clock::plain(), &Logs::new()),
+            build_open(Some(&f), &rows, T0),
             "`all` is the pane from before the setting"
         );
         for c in cmds {
@@ -5246,13 +5354,11 @@ mod tests {
             assert_eq!(has(&running, c), kept, "{c} in {:?}", shown(&running));
         }
         assert_eq!(line(&running, "fetch again").depth, 1, "nested as before");
+        // Only its failure left under it: nothing to fold, no toggle
+        // (giverny#579).
         let w1 = line(&running, "Work w1");
-        assert_eq!(w1.fold.as_ref().map(|f| f.under), Some(1));
-        assert!(
-            w1.tip().contains("1 command of its own under it"),
-            "{}",
-            w1.tip()
-        );
+        assert_eq!(w1.fold, None);
+        assert!(!w1.tip().contains("of its own"), "{}", w1.tip());
         assert_eq!(line(&running, "Wait a while").depth, 1);
 
         // `hide`: no Cmd row but the failures.
@@ -5284,9 +5390,196 @@ mod tests {
             DoneRows::Last(1),
             CmdRows::Hide,
             Drawn::Every,
-            &HashSet::new(),
+            &Folds::new(),
         );
         assert!(has(&last, "big build"), "{:?}", shown(&last));
+    }
+
+    /// giverny#579: a subagent's Cmd rows start folded under it, with no
+    /// note (the `▸` says enough), while the agents it spawned start open;
+    /// a failed Cmd row shows under the folded row. A click anywhere on a
+    /// folded row unfolds it, and only then does a click open it; the
+    /// toggle folds it back, this time everything but the failure, with
+    /// the note. The choice holds over the next poll. A row with nothing
+    /// under it but failures, or whose Cmd rows `hide` dropped, has no
+    /// toggle.
+    #[test]
+    fn a_subagents_cmd_rows_start_folded_and_a_click_unfolds_them() {
+        let rows = family(&[
+            ("w1", "running", 0, None),
+            ("c1", "running", 20, Some("w1")),
+            ("w2", "running", 30, None),
+            ("w3", "running", 40, None),
+        ]);
+        let run = |agent: &str| {
+            format!(
+                r#""run":{{"cmd":"make","session":"s","agent":"{agent}","started":{}}}"#,
+                T0 - 300_000
+            )
+        };
+        let mut f = feed(&format!(
+            r#"{{"version":1,"session":"s","rows":[
+              {{"key":"fetch","stage":"running","title":"measure fetch","started":{s},
+                {w1},"usage":{{"runs":1}}}},
+              {{"key":"lint","stage":"done","title":"lint","started":{s},"ended":{e},
+                {w1},"usage":{{"runs":1,"last_exit":0}}}},
+              {{"key":"refetch","stage":"running","title":"fetch again","started":{s},
+                {w1},"usage":{{"runs":1,"last_exit":2}}}},
+              {{"key":"probe","stage":"running","title":"probe","started":{s},
+                {c1},"usage":{{"runs":1}}}},
+              {{"key":"pack","stage":"done","title":"pack","started":{s},"ended":{e},
+                {w2},"usage":{{"runs":1,"last_exit":0}}}},
+              {{"key":"bad","stage":"running","title":"bad run","started":{s},
+                {w3},"usage":{{"runs":1,"last_exit":1}}}}]}}"#,
+            s = T0 - 300_000,
+            e = T0 - 100_000,
+            w1 = run("w1"),
+            c1 = run("c1"),
+            w2 = run("w2"),
+            w3 = run("w3"),
+        ));
+        for r in &mut f.rows {
+            let runs = matches!(r.key.as_str(), "fetch" | "probe");
+            r.cmd_running = runs;
+            r.running_cmd = runs.then(|| "make".into());
+            r.cmd_ended_ms = (!runs).then_some(T0 - 100_000);
+        }
+        let table = |f: &Feed, folds: &Folds, cmds: CmdRows| {
+            build_with(
+                Some(f),
+                &rows,
+                T0,
+                &Clock::plain(),
+                &Logs::new(),
+                DoneRows::All,
+                cmds,
+                Drawn::Every,
+                folds,
+            )
+        };
+        let shown = |t: &Table| -> Vec<(String, usize)> {
+            t.lines.iter().map(|l| (l.title.clone(), l.depth)).collect()
+        };
+        let line = |t: &'_ Table, title: &str| -> Line {
+            t.lines.iter().find(|l| l.title == title).cloned().unwrap()
+        };
+        let has = |t: &Table, title: &str| t.lines.iter().any(|l| l.title == title);
+        let fold = |t: &Table, title: &str| line(t, title).fold.expect("a toggle");
+
+        // Untouched: w1 folds its Cmd rows but the failure; c1, the agent
+        // it spawned, stays open under it, its own Cmd row folded.
+        let mut folds = Folds::new();
+        let t = table(&f, &folds, CmdRows::All);
+        assert_eq!(
+            shown(&t)[..3],
+            [
+                ("Work w1".into(), 0),
+                ("fetch again".into(), 1),
+                ("Work c1".into(), 1),
+            ],
+            "{:?}",
+            shown(&t)
+        );
+        for hidden in ["measure fetch", "lint", "probe", "pack"] {
+            assert!(!has(&t, hidden), "{hidden} in {:?}", shown(&t));
+        }
+        let w1 = fold(&t, "Work w1");
+        assert_eq!((w1.folded, w1.under, w1.running, w1.cmds), (true, 2, 1, 2));
+        assert_eq!((w1.note(), w1.short_note()), (String::new(), String::new()));
+        assert!(
+            line(&t, "Work w1")
+                .tip()
+                .contains("2 commands of its own folded under it, 1 running — ▸ shows them"),
+            "{}",
+            line(&t, "Work w1").tip()
+        );
+        assert!(fold(&t, "Work c1").folded);
+        assert!(fold(&t, "Work w2").folded);
+        // Just the `▸`: no `+2` beside the title.
+        let drawn = drawn_titles(&t);
+        assert!(drawn[0].ends_with("▸ Work w1"), "{:?}", drawn[0]);
+        assert!(drawn[1].ends_with("   └ fetch again"), "{:?}", drawn[1]);
+        assert!(drawn[2].ends_with("   ▸ Work c1"), "{:?}", drawn[2]);
+        // w3 has only its failure under it: nothing to fold, no toggle.
+        assert_eq!(line(&t, "Work w3").fold, None);
+        assert_eq!(line(&t, "bad run").depth, 1);
+
+        // A click anywhere on the folded row unfolds it and opens nothing.
+        let cols = Cols::new(&t, 160);
+        let row = line(&t, "Work w1");
+        let far = cols.segments(&row)[2].0;
+        let hit = fold_click(&row, &cols, Some(far)).expect("a click unfolds it");
+        hit.toggle(&mut folds);
+        let t = table(&f, &folds, CmdRows::All);
+        let w1 = fold(&t, "Work w1");
+        assert_eq!((w1.folded, w1.under, w1.running), (false, 5, 4));
+        for c in ["measure fetch", "lint", "fetch again", "Work c1"] {
+            assert_eq!(line(&t, c).depth, 1, "{c} in {:?}", shown(&t));
+        }
+        assert!(fold(&t, "Work c1").folded, "c1's own fold is its own");
+        // Open, a click on it opens it; only its toggle folds it.
+        let row = line(&t, "Work w1");
+        assert_eq!(fold_click(&row, &cols, Some(far)), None);
+        let at = cols.fold_x(&row).expect("a toggle");
+        let hit = fold_click(&row, &cols, Some(at)).expect("the toggle folds it");
+
+        // The next poll, its command since ended: still open.
+        let mut later = f.clone();
+        for r in later.rows.iter_mut().filter(|r| r.key == "fetch") {
+            r.cmd_running = false;
+            r.running_cmd = None;
+        }
+        assert!(!fold(&table(&later, &folds, CmdRows::All), "Work w1").folded);
+
+        // Folded back by the user: everything goes but the failure, and
+        // with an agent among it the note is back.
+        hit.toggle(&mut folds);
+        let t = table(&f, &folds, CmdRows::All);
+        assert_eq!(
+            shown(&t)[..2],
+            [("Work w1".into(), 0), ("fetch again".into(), 1)],
+            "{:?}",
+            shown(&t)
+        );
+        let w1 = fold(&t, "Work w1");
+        assert_eq!((w1.folded, w1.under, w1.running, w1.cmds), (true, 4, 3, 3));
+        assert_eq!(w1.note(), "+4, 3 running");
+        assert_eq!(w1.short_note(), "+4");
+        // The next poll: still folded, by the user's fold.
+        let next = table(&later, &folds, CmdRows::All);
+        assert_eq!(shown(&next)[..2], shown(&t)[..2]);
+        assert!(fold(&next, "Work w1").folded);
+
+        // `hide`: w2's only command is dropped, and with it its toggle.
+        let t = table(&f, &Folds::new(), CmdRows::Hide);
+        assert_eq!(line(&t, "Work w2").fold, None);
+        assert_eq!(line(&t, "Work c1").fold, None);
+        assert!(has(&t, "fetch again") && has(&t, "bad run"));
+        // w1 keeps a toggle for c1, its agent, which starts open.
+        assert!(!fold(&t, "Work w1").folded);
+    }
+
+    /// The fold note (giverny#464, giverny#579): what it hides and how
+    /// much of it runs, unless all it hides are commands.
+    #[test]
+    fn a_fold_note_says_what_it_hides_unless_only_commands() {
+        let f = |under, running, cmds, folded| Fold {
+            ident: "a:w".into(),
+            folded,
+            under,
+            running,
+            cmds,
+        };
+        let notes = |f: Fold| (f.note(), f.short_note());
+        let none = (String::new(), String::new());
+        assert_eq!(
+            notes(f(6, 2, 0, true)),
+            ("+6, 2 running".into(), "+6".into())
+        );
+        assert_eq!(notes(f(3, 0, 1, true)), ("+3".into(), "+3".into()));
+        assert_eq!(notes(f(3, 1, 3, true)), none);
+        assert_eq!(notes(f(1, 0, 1, true)), none);
+        assert_eq!(notes(f(6, 2, 0, false)), none);
     }
 
     /// giverny#571: a task's worker that ended its turn while a `run` its
@@ -5309,7 +5602,7 @@ mod tests {
         ));
         f.rows[1].cmd_running = true;
         f.rows[1].running_cmd = Some("python3 fetch.py".into());
-        let t = build(Some(&f), &rows, T0);
+        let t = build_open(Some(&f), &rows, T0);
         let t3 = &t.lines[0];
         assert_eq!(
             (t3.title.as_str(), t3.stage),

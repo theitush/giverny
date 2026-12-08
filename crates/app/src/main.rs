@@ -6861,15 +6861,23 @@ impl App {
                 }
                 // `hover <row>`: the pointer onto that management-panel row (its
                 // feed key, agent id or name) and left there; `press <row>`
-                // clicks it there; `unhover` moves it onto the terminal.
+                // clicks it there; `unhover` moves it onto the terminal. A
+                // number after the row puts it at that cell, not the sixth
+                // (`press w1 11`: its fold toggle, giverny#579).
                 "hover" | "press" | "unhover" => {
+                    let (arg, col) = match arg.rsplit_once(' ') {
+                        Some((a, c)) if c.parse::<usize>().is_ok() => {
+                            (a, c.parse::<usize>().unwrap_or(6))
+                        }
+                        _ => (arg, 6),
+                    };
                     let tab = self.ws.active;
                     let pos = if cmd == "unhover" {
                         self.session_rect.map(|r| r.center())
                     } else {
                         tab.and_then(|t| {
                             let row = self.agent_views.row_named(t, arg)?;
-                            self.agent_views.cell_point(t, row, 6)
+                            self.agent_views.cell_point(t, row, col)
                         })
                     };
                     match pos {
