@@ -108,6 +108,9 @@ const STAGE_W: usize = 8;
 const EL_W: usize = 8;
 const ETA_W: usize = 10;
 const NOW_W: usize = 28;
+/// The narrowest NOW gets when the pane is short of room (giverny#574):
+/// the state word that leads it, cut, `running…`, `waiting…`, `landing`.
+const NOW_MIN: usize = 8;
 const TOK_W: usize = 6;
 const GAP: usize = 2;
 const MIN_TITLE: usize = 12;
@@ -3933,6 +3936,9 @@ struct Cols {
     x_el_end: usize,
     x_eta_end: usize,
     x_now: usize,
+    /// NOW's width: [`NOW_W`], less what the pane is short of, down to
+    /// [`NOW_MIN`] (giverny#574).
+    noww: usize,
     x_tok_end: usize,
     /// The use column, the last: a [`usage_cell`] wide while any row is Running
     /// or Done, not there at all while every row is Next up. It ends on
@@ -3974,25 +3980,27 @@ impl Cols {
         } else {
             0
         };
-        // The fixed columns right of TASK, each with the gap before it.
-        let fixed_right: usize = [
-            (on.elapsed, EL_W),
-            (on.eta, ETA_W),
-            (on.now, NOW_W),
-            (on.tokens, TOK_W),
-            (usew > 0, usew),
-        ]
-        .iter()
-        .filter(|(shown, _)| *shown)
-        .map(|(_, w)| w + GAP)
-        .sum();
+        // The columns right of TASK, each with the gap before it, NOW
+        // `noww` wide.
+        let fixed_right = |noww: usize| -> usize {
+            [
+                (on.elapsed, EL_W),
+                (on.eta, ETA_W),
+                (on.now, noww),
+                (on.tokens, TOK_W),
+                (usew > 0, usew),
+            ]
+            .iter()
+            .filter(|(shown, _)| *shown)
+            .map(|(_, w)| w + GAP)
+            .sum()
+        };
         let stage_cols = if on.stage { STAGE_W + GAP } else { 0 };
         // TASK is the id and the title; with the title off, just the id.
         // However narrow the pane, it holds the id and, on every row, its
         // nesting, a few cells of title and a folded row's short note
-        // (`+3`), so nothing spills into ELAPSED (giverny#464): the table
-        // runs off the right instead.
-        let taskw = if on.title {
+        // (`+3`), so nothing spills into ELAPSED (giverny#464).
+        let least_task = if on.title {
             let id_room = if idw > 0 { idw + 1 } else { 0 };
             let least = table
                 .lines
@@ -4008,10 +4016,20 @@ impl Cols {
                 })
                 .max()
                 .unwrap_or(0);
-            cols.saturating_sub(stage_cols + fixed_right)
-                .max(id_room + MIN_TITLE.max(least))
+            id_room + MIN_TITLE.max(least)
         } else {
             idw
+        };
+        // Room the pane is short of comes out of NOW first, whose text is
+        // cut with `…` anyway (its hover has it all), down to [`NOW_MIN`]
+        // (giverny#574); only past that does the table run off the right.
+        let short = (stage_cols + least_task + fixed_right(NOW_W)).saturating_sub(cols);
+        let noww = NOW_W.saturating_sub(short).max(NOW_MIN);
+        let taskw = if on.title {
+            cols.saturating_sub(stage_cols + fixed_right(noww))
+                .max(least_task)
+        } else {
+            least_task
         };
         // Lay the shown columns out left to right; `place` gives a
         // column's start and moves past it.
@@ -4030,7 +4048,7 @@ impl Cols {
         let x_task = place(taskw > 0, taskw);
         let x_el_end = place(on.elapsed, EL_W) + EL_W;
         let x_eta_end = place(on.eta, ETA_W) + ETA_W;
-        let x_now = place(on.now, NOW_W);
+        let x_now = place(on.now, noww);
         let x_tok_end = place(on.tokens, TOK_W) + TOK_W;
         // The use column ends on the table's last column even when TASK
         // does not stretch to fill (the title off), never closer than a
@@ -4044,6 +4062,7 @@ impl Cols {
             x_el_end,
             x_eta_end,
             x_now,
+            noww,
             x_tok_end,
             usew,
             x_use,
@@ -4108,9 +4127,9 @@ impl Cols {
         // A row with no tokens (Next up) lends NOW the TOKENS column:
         // `queued for 3G behind demo#12` is longer than NOW.
         let now_w = if line.tokens.is_empty() && on.tokens {
-            NOW_W + GAP + TOK_W
+            self.noww + GAP + TOK_W
         } else {
-            NOW_W
+            self.noww
         };
         vec![
             cell(on.stage, 0, kind_word(line).to_string()),
@@ -5238,4 +5257,99 @@ mod tests {
     // ------------------------------------------------------ held clocks ----
 
     // --------------------------------------------------- selectable text ----
+
+    // ---------------------------------------------------- narrow panes ----
+
+    /// A worker, an agent it spawned and a Done row, every one with `id`
+    /// and a use cell, `gpu` or not: the poly tab's rows (`old-inputs`,
+    /// GPU runs) or the giverny tab's (`opus`, none).
+    fn use_rows(id: &str, gpu: bool) -> Table {
+        let rows = family(&[
+            ("w1", "running", 0, None),
+            ("c1", "running", 10, Some("w1")),
+            ("w2", "completed", 20, None),
+        ]);
+        let mut t = build(None, &rows, T0);
+        let live = RunLive {
+            cpu_pct: 8,
+            mem_mb: 4300,
+            gpu_mb: Some(1200),
+        };
+        for l in &mut t.lines {
+            l.id = id.into();
+            l.now = "running · cargo test -p giverny --release".into();
+            l.usage = match l.stage {
+                Stage::Done => usage_cell(None, Some(2100), false, gpu),
+                _ => usage_cell(Some(live), None, false, gpu),
+            };
+        }
+        t
+    }
+
+    /// The table's columns don't overlap, and the use cell is whole and
+    /// ends on its last column.
+    fn assert_fits(t: &Table, cols: usize) -> Cols {
+        let c = Cols::new(t, cols);
+        for l in &t.lines {
+            let s = c.segments(l);
+            let end = |(at, t): &(usize, String)| at + t.chars().count();
+            assert_eq!(s[LEASE_SEG].1, l.usage, "the use cell is whole at {cols}");
+            assert_eq!(
+                end(&s[LEASE_SEG]),
+                cols,
+                "it ends on the last column at {cols}"
+            );
+            // TASK never spills into ELAPSED (giverny#464), nor any cell
+            // into the next.
+            assert!(c.x_task + c.taskw + GAP <= c.x_el_end - EL_W, "{cols}");
+            let cells: Vec<_> = s.iter().filter(|(_, t)| !t.is_empty()).collect();
+            for p in cells.windows(2) {
+                assert!(end(p[0]) + GAP <= p[1].0, "{cols}: {s:?}");
+            }
+        }
+        c
+    }
+
+    /// giverny#574: with long ids and GPU rows, a pane of about 115
+    /// columns keeps the use column on screen: NOW gives up the room,
+    /// down to its floor, and TASK keeps its #464 floor.
+    #[test]
+    fn the_use_column_never_runs_off_the_right() {
+        let t = use_rows("old-inputs", true);
+        let wide = assert_fits(&t, 140);
+        assert_eq!(wide.noww, NOW_W, "room to spare: NOW is whole");
+        // TASK at its floor, NOW down by what is short.
+        let mut last = NOW_W;
+        for cols in (109..140).rev() {
+            let c = assert_fits(&t, cols);
+            assert!(c.noww <= last && c.noww >= NOW_MIN, "{cols}");
+            last = c.noww;
+            if c.noww < NOW_W {
+                assert_eq!(c.title_w(), Cols::new(&t, 60).title_w(), "{cols}");
+            }
+        }
+        // NOW's text is cut to its width.
+        let c = Cols::new(&t, 115);
+        assert_eq!(c.noww, 14);
+        let now = &c.segments(&t.lines[0])[NOW_SEG].1;
+        assert_eq!(now, "running · car…");
+        // Past NOW's floor the table runs off the right, as before.
+        let c = Cols::new(&t, 100);
+        assert_eq!(c.noww, NOW_MIN);
+        assert!(c.x_use + c.usew > 100);
+        assert_eq!(c.segments(&t.lines[0])[NOW_SEG].1, "running…");
+    }
+
+    /// The giverny tab's rows: short ids, no GPU. NOW stays whole at the
+    /// same pane, and gives way only narrower.
+    #[test]
+    fn short_ids_and_no_gpu_keep_now_whole() {
+        let t = use_rows("opus", false);
+        for cols in 110..=160 {
+            assert_eq!(assert_fits(&t, cols).noww, NOW_W, "{cols}");
+        }
+        for cols in 90..110 {
+            assert!(assert_fits(&t, cols).noww < NOW_W, "{cols}");
+        }
+    }
 }
