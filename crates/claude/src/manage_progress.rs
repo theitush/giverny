@@ -236,6 +236,14 @@ pub trait Look {
     fn runs(&self, _now: u64) -> crate::run_health::Looked {
         crate::run_health::Looked::default()
     }
+
+    /// The session's command rows at `now` (giverny#580): past their
+    /// estimate, starved or gone quiet, told once ([`crate::call_checks`]),
+    /// whether any still runs in the background, and when the next
+    /// estimate runs out. Nothing unless a look says otherwise.
+    fn calls(&self, _now: u64) -> crate::call_checks::Looked {
+        crate::call_checks::Looked::default()
+    }
 }
 
 /// The real look: the row's clocks, the worker's transcript under the
@@ -288,6 +296,10 @@ impl Look for System<'_> {
 
     fn runs(&self, now: u64) -> crate::run_health::Looked {
         crate::run_health::deliver(self.feed_dir, self.session, now)
+    }
+
+    fn calls(&self, now: u64) -> crate::call_checks::Looked {
+        crate::call_checks::watch_look(self.feed_dir, self.session, now)
     }
 }
 
@@ -531,19 +543,29 @@ pub enum Watch {
 
 /// One look of `giverny manage watch` at `now`: the same checks the hook
 /// makes — the progress check ([`check`]), the working cap
-/// ([`Look::cap`], giverny#536) and the session's `run` commands, starved
-/// at their cap or gone quiet ([`Look::runs`], giverny#577) — so what is
-/// told here is not told again on the hook, nor what was told there here.
+/// ([`Look::cap`], giverny#536), the session's `run` commands, starved
+/// at their cap or gone quiet ([`Look::runs`], giverny#577), and its
+/// command rows, past their estimate, starved or quiet ([`Look::calls`],
+/// giverny#580) — so what is told here is not told again on the hook, nor
+/// what was told there here.
 pub fn watch_step(feed_dir: &Path, session: &str, now: u64, look: &dyn Look) -> Watch {
     let (told, doc) = check(feed_dir, session, None, now, look);
     let cap = look.cap(now);
     let runs = look.runs(now);
-    if told.is_some() || cap.is_some() || runs.told.is_some() {
-        let all: Vec<String> = told.into_iter().chain(cap).chain(runs.told).collect();
+    let calls = look.calls(now);
+    if told.is_some() || cap.is_some() || runs.told.is_some() || calls.told.is_some() {
+        let all: Vec<String> = told
+            .into_iter()
+            .chain(cap)
+            .chain(runs.told)
+            .chain(calls.told)
+            .collect();
         return Watch::Told(all.join("\n\n"));
     }
-    // A `run` with no Running row is watched too: its command can starve.
+    // A `run` with no Running row is watched too: its command can starve;
+    // and a background command row, in any session (giverny#580).
     let running = runs.running
+        || calls.running
         || doc
             .as_ref()
             .and_then(|d| d.get("rows"))
@@ -557,7 +579,11 @@ pub fn watch_step(feed_dir: &Path, session: &str, now: u64, look: &dyn Look) -> 
         return Watch::Idle;
     }
     // Never sooner than a moment on: what is due now was just looked at.
-    Watch::Until(doc.as_ref().and_then(next_due).map(|t| t.max(now + 1000)))
+    let due = [doc.as_ref().and_then(next_due), calls.due]
+        .into_iter()
+        .flatten()
+        .min();
+    Watch::Until(due.map(|t| t.max(now + 1000)))
 }
 
 /// How often the watch looks at the feed between due times.
@@ -604,6 +630,30 @@ impl WatchLock {
     }
 }
 
+/// Whether the session's watch runs: its lock is held (giverny#580, for
+/// [`crate::call_checks`]'s hint). Probed with a shared lock, taken and
+/// dropped at once. Where there is no `flock`, taken to run: no hint.
+pub fn watch_running(feed_dir: &Path, session: &str) -> bool {
+    if !safe(session) {
+        return true;
+    }
+    let Ok(file) = std::fs::File::open(watch_lock_path(feed_dir, session)) else {
+        return false; // never one
+    };
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a valid open descriptor; LOCK_NB never blocks; the lock
+        // goes with the file at the end of this scope.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) != 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        drop(file);
+        true
+    }
+}
+
 /// What tells the watch the feed changed: the feed's mtime and whether a
 /// check is pending.
 fn feed_stamp(feed_dir: &Path, session: &str, file: &Path) -> (Option<u128>, bool) {
@@ -615,11 +665,13 @@ fn feed_stamp(feed_dir: &Path, session: &str, file: &Path) -> (Option<u128>, boo
 /// a new ask — or a Running worker nears or passes the working cap
 /// (giverny#536, looked at every [`crate::manage_cap::LOOK_EVERY_MS`]),
 /// or one of its `run` commands is starved at its memory cap or has gone
-/// quiet (giverny#577, looked at as often), print it and end, so the
-/// manager's background command ends and Claude Code wakes the manager even
-/// mid-idle. It only prints: it stops, pauses and re-estimates nothing.
-/// With nothing Running (no Running row, no `run` going) it ends at once; a
-/// second watch on the session ends at once too.
+/// quiet (giverny#577, looked at as often), or one of its background
+/// command rows runs past its estimate, starves or goes quiet (giverny#580,
+/// as often), print it and end, so the session's background command ends
+/// and Claude Code wakes it even mid-idle. It only prints: it stops, pauses
+/// and re-estimates nothing. With nothing Running (no Running row, no `run`
+/// going, no background command row) it ends at once; a second watch on the
+/// session ends at once too.
 pub fn watch(feed_dir: &Path, session: &str, look: &dyn Look) -> String {
     if !safe(session) {
         return format!("giverny manage watch: not a session id: {session:?}");
@@ -639,8 +691,9 @@ pub fn watch(feed_dir: &Path, session: &str, look: &dyn Look) -> String {
         let until = match watch_step(feed_dir, session, now, look) {
             Watch::Told(t) => return t,
             Watch::Idle => {
-                return "giverny manage watch: no task is Running in this session, so there is \
-                        nothing to watch; it ends. Start one again once a task runs."
+                return "giverny manage watch: no task is Running and no background command \
+                        runs in this session, so there is nothing to watch; it ends. Start one \
+                        again once one runs."
                     .to_string();
             }
             // A worker's context grows with no change to the feed: the cap
@@ -869,6 +922,70 @@ mod tests {
         ));
         let nothing = Fake(Default::default());
         assert_eq!(watch_step(&d, "s1", T0, &nothing), Watch::Idle);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// giverny#580: a session whose only work is a background command row
+    /// is watched; the watch waits for its estimate to run out, then ends
+    /// telling it, once.
+    #[test]
+    fn a_command_row_past_its_eta_ends_the_watch() {
+        use crate::call_checks::{self, Probe, Sample, To};
+        struct Proc;
+        impl Probe for Proc {
+            fn sample(&self, pids: &[(u32, Option<u64>)]) -> Vec<Option<Sample>> {
+                vec![None; pids.len()]
+            }
+            fn watched(&self, _: &Path, _: &str) -> bool {
+                true
+            }
+        }
+        struct Calls<'a>(&'a Path);
+        impl Look for Calls<'_> {
+            fn work(&self, _: &Map<String, Value>, _: &str, _: u64) -> Work {
+                Work::default()
+            }
+            fn calls(&self, now: u64) -> call_checks::Looked {
+                call_checks::check(self.0, "s1", To::Main, false, now, &Proc)
+            }
+        }
+        let d = std::env::temp_dir().join(format!("giverny-580-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let look = Calls(&d);
+        assert_eq!(
+            watch_step(&d, "s1", T0, &look),
+            Watch::Idle,
+            "no feed, no call"
+        );
+        let p = crate::calls::Pre {
+            session: "s1".into(),
+            id: "toolu_9".into(),
+            cmd: "cargo build # eta 10m".into(),
+            background: true,
+            timeout_ms: crate::calls::DEFAULT_TIMEOUT_MS,
+            ..Default::default()
+        };
+        crate::calls::pre(&d, &p, T0, false);
+        crate::calls::edit(&d, "s1", |doc| {
+            doc.calls[0].bg_id = Some("bk7".into());
+            doc.calls[0].pid = Some(4242);
+            true
+        });
+        assert_eq!(
+            watch_step(&d, "s1", T0 + 60_000, &look),
+            Watch::Until(Some(T0 + 600_001)),
+            "watched until its estimate runs out"
+        );
+        let Watch::Told(t) = watch_step(&d, "s1", T0 + 600_001, &look) else {
+            panic!("told");
+        };
+        assert!(t.contains("`cargo build` (shell bk7)"), "{t}");
+        assert!(t.contains("its 10m estimate has just run out"), "{t}");
+        assert!(matches!(
+            watch_step(&d, "s1", T0 + 601_000, &look),
+            Watch::Until(None)
+        ));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

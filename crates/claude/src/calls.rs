@@ -135,20 +135,35 @@ pub struct Call {
     /// was not found: searched again only after [`LOOK_EVERY_MS`].
     #[serde(default)]
     pub looked_ms: Option<u64>,
+    /// What its checks found, and whom it was told to (giverny#580,
+    /// [`crate::call_checks`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said: Vec<crate::call_checks::Said>,
+    /// Its checks' current window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<crate::call_checks::Health>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct Doc {
+pub(crate) struct Doc {
     #[serde(default)]
-    calls: Vec<Call>,
+    pub(crate) calls: Vec<Call>,
     /// Commands held back once ([`hash`]).
     #[serde(default)]
-    held: Vec<String>,
+    pub(crate) held: Vec<String>,
     /// Who last called `giverny manage run` of each task (giverny#571):
     /// what `run` stamps on its row, so the pane hangs the command under
     /// the subagent that started it.
     #[serde(default)]
     runs: Vec<RunBy>,
+    /// The session was told to keep a watch going (giverny#580,
+    /// [`crate::call_checks::WATCH_HINT`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) watch_hint: bool,
+    /// When its calls' processes were last looked at
+    /// ([`crate::call_checks`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) looked_ms: Option<u64>,
 }
 
 /// A `giverny manage run <task>` call, as the hook saw it go out
@@ -274,7 +289,7 @@ fn times_path(dir: &Path) -> PathBuf {
     dir.join(DIR).join(TIMES)
 }
 
-fn read_doc(file: &Path) -> Doc {
+pub(crate) fn read_doc(file: &Path) -> Doc {
     std::fs::read(file)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -293,7 +308,7 @@ fn keep_doc(file: &Path, doc: &Doc) {
 
 /// Change the session's calls under its lock; `f` says whether it changed
 /// anything.
-fn edit(dir: &Path, session: &str, f: impl FnOnce(&mut Doc) -> bool) {
+pub(crate) fn edit(dir: &Path, session: &str, f: impl FnOnce(&mut Doc) -> bool) {
     let file = path(dir, session);
     let _ = std::fs::create_dir_all(dir.join(DIR));
     let Ok(_lock) = Lock::take(&file) else {
@@ -339,7 +354,7 @@ fn marker_at(cmd: &str) -> Option<(usize, u64)> {
 
 /// The command as its times are kept: without its estimate comment, its
 /// ends trimmed.
-fn bare(cmd: &str) -> &str {
+pub(crate) fn bare(cmd: &str) -> &str {
     match marker_at(cmd) {
         Some((i, _)) => cmd[..i].trim(),
         None => cmd.trim(),
@@ -486,10 +501,61 @@ pub fn pre(dir: &Path, p: &Pre, now: u64, ask: bool) -> Verdict {
             ticks: None,
             log: None,
             looked_ms: None,
+            said: Vec::new(),
+            health: None,
         });
         true
     });
     verdict
+}
+
+/// What a call is named by in its notices and in `giverny-manage eta`
+/// (giverny#580): its background shell's id, what Claude Code told its
+/// caller; else the last four of its id, as its row's key ends.
+pub fn handle(c: &Call) -> String {
+    c.bg_id.clone().unwrap_or_else(|| short_id(&c.id))
+}
+
+fn short_id(id: &str) -> String {
+    let n = id.chars().count();
+    id.chars().skip(n.saturating_sub(4)).collect()
+}
+
+/// `giverny-manage eta <id> <left>` on one of the session's calls
+/// (giverny#580): `id` its shell's id, its tool-use id or its row's key
+/// (`$ cargo·ab12`, or its last four); `left_s` the time left from `now`.
+/// Its figure becomes the time run so far plus that, its own from then on.
+/// `None` when no call of the session's goes by that name: `eta` goes on
+/// to the manager's task rows.
+pub fn reestimate(dir: &Path, session: &str, id: &str, left_s: u64, now: u64) -> Option<String> {
+    if !id_ok(session) || !path(dir, session).exists() {
+        return None;
+    }
+    let id = id.trim();
+    let mut said = None;
+    edit(dir, session, |doc| {
+        let Some(c) = doc.calls.iter_mut().find(|c| {
+            c.bg_id.as_deref() == Some(id)
+                || c.id == id
+                || (id.chars().count() == 4 && short_id(&c.id) == id)
+                || row(c, c.started_ms + SHOW_AFTER_MS).is_some_and(|r| r.key == id)
+        }) else {
+            return false;
+        };
+        let ran = now.saturating_sub(c.started_ms) / 1000;
+        let eta = ran + left_s;
+        c.eta_s = Some(eta);
+        c.eta_given = true;
+        said = Some(format!(
+            "{}: re-estimated, ~{} left ({} in all, {} run so far)",
+            handle(c),
+            crate::feed::fmt_span(left_s as i64),
+            crate::feed::fmt_span(eta as i64),
+            crate::feed::fmt_span(ran as i64),
+        ));
+        true
+    });
+    said
 }
 
 /// Note who calls each `giverny manage run <task>` in `p` ([`RunBy`],

@@ -77,7 +77,10 @@ usage: giverny manage <command> [args] [--session <id>]
                               re-estimate: taken as given and scored;
                               --gut <dur> is the raw figure behind any
                               figure given (default: the figure); --agent
-                              moves the row to that worker, as on `start`
+                              moves the row to that worker, as on `start`.
+                              <task> may be a background command row's
+                              shell id instead: its new estimate, this much
+                              left from now
   land  <task> [--outcome Done|Blocked|...] [--review TEXT] [--note N]
                               the task landed now (Done). Refused, for every
                               outcome and with no override, while anything of
@@ -108,10 +111,13 @@ usage: giverny manage <command> [args] [--session <id>]
                               figure runs out, a worker asks for much more
                               time or nears its context cap, a `run` command
                               starves at its memory cap or uses no CPU for
-                              15m), print why and the command that would fix
-                              it, and end; with nothing Running, end at once.
-                              Run it in the background while tasks or `run`s
-                              go, and again after it ends: its end wakes you.
+                              15m, a background command row runs past its
+                              estimate, starves or goes quiet), print why and
+                              the command that would fix it, and end; with
+                              nothing Running, end at once. Run it in the
+                              background while tasks, `run`s or background
+                              commands go, and again after it ends: its end
+                              wakes you.
                               One per session; it only prints
   path                        print the feed file's path
   clear-done                  clear the Done rows: from this session's feed,
@@ -2104,6 +2110,13 @@ pub fn run_in_code(
     // The watch waits on the clock: the command line's own (`main`).
     if *cmd == Cmd::Watch {
         return Err("`watch` runs only as its own command: `giverny manage watch`".into());
+    }
+    // A command row's new estimate, by its shell's id (giverny#580): the
+    // session's own bookkeeping, no task's row.
+    if let Cmd::Eta(id, left) = cmd
+        && let Some(msg) = crate::calls::reestimate(dir, session, id, *left, now)
+    {
+        return Ok((msg, 0));
     }
     adopt_continued(dir, session, flags.claude_dir.as_deref());
     let ledger = resources::ledger_path(dir);
