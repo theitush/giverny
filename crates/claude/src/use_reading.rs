@@ -454,6 +454,14 @@ pub struct Sampler {
     /// `(pid, start)`, read once each.
     #[cfg(target_os = "linux")]
     tabs_seen: wsl_stream::Seen,
+    /// The shown processes' proportional sets, read now and then
+    /// ([`crate::session_use::PssCache`], giverny#572).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pss: crate::session_use::PssCache,
+    /// The `run` records, read once each ([`crate::run_live::Watch`],
+    /// giverny#572).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    runs: crate::run_live::Watch,
     /// The Windows app's: its Linux Giverny in each distribution with a tab
     /// in it, and what each last sent ([`wsl_stream`], giverny#546).
     #[cfg(windows)]
@@ -521,9 +529,9 @@ impl Sampler {
             .map(|n| n.get() as u32)
             .unwrap_or(1);
         let now = std::time::Instant::now();
-        let plain = crate::run_live::running_plain(runs_dir);
+        let (scoped, plain) = self.runs.running(runs_dir);
         let runs: Vec<(String, String, HashSet<u32>)> =
-            crate::run_live::running(runs_dir)
+            scoped
                 .into_iter()
                 .map(|(session, task, cg)| (session, task, crate::run_live::cgroup_pids(&cg)))
                 // A plain run's command: the `run` process and all below it.
@@ -531,10 +539,11 @@ impl Sampler {
                     (session.clone(), task.clone(), subtree(&procs, *pid))
                 }))
                 .collect();
-        // Memory is read for what is shown: the app's tree and the runs.
+        // Memory is read for what is shown: the app's tree and the runs,
+        // each process's proportional set when first seen and now and then.
         let mut shown = subtree(&procs, app);
         shown.extend(runs.iter().flat_map(|r| r.2.iter().copied()));
-        su::with_real_memory(&mut procs, &shown);
+        self.pss.apply(&mut procs, &shown, now, su::read_pss);
         let spent = pid_ticks(&procs, self.prev.as_ref().map(|p| &p.0));
         let over_ms = self
             .prev

@@ -163,12 +163,8 @@ fn parse_live(bytes: &[u8]) -> Option<LiveFile> {
 }
 
 fn read_dir(dir: &Path) -> Vec<(PathBuf, LiveFile)> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    rd.flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "live"))
+    live_paths(dir)
+        .into_iter()
         .filter_map(|p| {
             let l = parse_live(&std::fs::read(&p).ok()?)?;
             Some((p, l))
@@ -347,6 +343,80 @@ pub fn running_since(runs_dir: &Path) -> Vec<(String, String, PathBuf, Option<u6
         .collect()
 }
 
+/// [`running`] and [`running_plain`] for a sampler that asks every
+/// second (giverny#572): one listing of `runs_dir` a pass, each `.live`
+/// file read once (it is written once, by [`register_bound`], and removed
+/// at the end), and each command's cgroup, once its stats file names one
+/// (the shim writes it as the scope starts, and it stays). Where the
+/// records are on a Windows drive (the Windows app's, read from WSL) each
+/// read is a round trip to Windows.
+#[derive(Debug, Default)]
+pub struct Watch {
+    /// By `.live` path: the record, and its command's cgroup once found.
+    seen: HashMap<PathBuf, (LiveFile, Option<PathBuf>)>,
+}
+
+impl Watch {
+    /// The running commands with a scope of their own, as [`running`]
+    /// lists them, and those run plain, as [`running_plain`] does.
+    pub fn running(&mut self, runs_dir: &Path) -> RunningNow {
+        self.running_with(
+            live_paths(runs_dir),
+            |p| parse_live(&std::fs::read(p).ok()?),
+            |stats| std::fs::read_to_string(stats).ok(),
+            live,
+        )
+    }
+
+    fn running_with(
+        &mut self,
+        paths: Vec<PathBuf>,
+        read_live: impl Fn(&Path) -> Option<LiveFile>,
+        read_stats: impl Fn(&Path) -> Option<String>,
+        is_live: impl Fn(&LiveFile) -> bool,
+    ) -> RunningNow {
+        let listed: HashSet<&PathBuf> = paths.iter().collect();
+        self.seen.retain(|p, _| listed.contains(p));
+        let mut scoped = Vec::new();
+        let mut plain = Vec::new();
+        for path in &paths {
+            if !self.seen.contains_key(path) {
+                let Some(l) = read_live(path) else { continue };
+                self.seen.insert(path.clone(), (l, None));
+            }
+            let Some((l, cg)) = self.seen.get_mut(path) else {
+                continue;
+            };
+            if !is_live(l) {
+                continue;
+            }
+            if cg.is_none() {
+                *cg = read_stats(&l.stats).and_then(|t| cgroup_of(&t));
+            }
+            match cg {
+                Some(cg) => scoped.push((l.session.clone(), l.task.clone(), cg.clone())),
+                None => plain.push((l.session.clone(), l.task.clone(), l.pid)),
+            }
+        }
+        (scoped, plain)
+    }
+}
+
+/// [`Watch::running`]'s answer: `(session, task, cgroup)` for each command
+/// in a scope, `(session, task, run pid)` for each run plain.
+pub type RunningNow = (Vec<(String, String, PathBuf)>, Vec<(String, String, u32)>);
+
+/// The `.live` files under `dir`.
+fn live_paths(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "live"))
+        .collect()
+}
+
 /// Every running command under `runs_dir` with no scope of its own (run
 /// plain): `(session, task, the run process)`, whose command is below it.
 pub fn running_plain(runs_dir: &Path) -> Vec<(String, String, u32)> {
@@ -361,4 +431,128 @@ pub fn running_plain(runs_dir: &Path) -> Vec<(String, String, u32)> {
         })
         .map(|(_, l)| (l.session, l.task, l.pid))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn rec(pid: u32, task: &str) -> LiveFile {
+        LiveFile {
+            task: task.into(),
+            session: "s1".into(),
+            pid,
+            stats: PathBuf::from(format!("/runs/{pid}-0.stats")),
+            started_ms: None,
+            cwd: None,
+            bound_mb: None,
+            cmd: None,
+        }
+    }
+
+    /// Each pass lists the records; a record is read once, a scope's
+    /// stats file until it names the cgroup, and never after; a run whose
+    /// stats name none is plain; a dead run is left out; a record gone from
+    /// the listing is forgotten (giverny#572).
+    #[test]
+    fn a_watch_reads_each_record_once_and_each_cgroup_once_found() {
+        let reads: RefCell<Vec<String>> = RefCell::default();
+        let stats: RefCell<HashMap<PathBuf, String>> = RefCell::default();
+        let dead: RefCell<HashSet<u32>> = RefCell::default();
+        let read_live = |p: &Path| {
+            reads.borrow_mut().push(p.display().to_string());
+            let name = p.file_stem()?.to_str()?;
+            let pid: u32 = name.split('-').next()?.parse().ok()?;
+            Some(rec(pid, &format!("t{pid}")))
+        };
+        let read_stats = |p: &Path| {
+            reads.borrow_mut().push(p.display().to_string());
+            stats.borrow().get(p).cloned()
+        };
+        let is_live = |l: &LiveFile| !dead.borrow().contains(&l.pid);
+        let paths = |pids: &[u32]| -> Vec<PathBuf> {
+            pids.iter()
+                .map(|p| PathBuf::from(format!("/runs/{p}-0.live")))
+                .collect()
+        };
+        let mut w = Watch::default();
+
+        // A scope whose shim has not written its cgroup yet, and a plain run.
+        stats
+            .borrow_mut()
+            .insert("/runs/2-0.stats".into(), "started\n".into());
+        let (scoped, plain) = w.running_with(paths(&[1, 2]), read_live, read_stats, is_live);
+        assert!(scoped.is_empty());
+        assert_eq!(plain.len(), 2);
+        assert_eq!(reads.borrow().len(), 4, "two records, two stats files");
+
+        // The scope's cgroup is written: found, then never read again.
+        stats.borrow_mut().insert(
+            "/runs/1-0.stats".into(),
+            "started\ncgroup /sys/fs/cgroup/a.scope\n".into(),
+        );
+        reads.borrow_mut().clear();
+        let (scoped, plain) = w.running_with(paths(&[1, 2]), read_live, read_stats, is_live);
+        assert_eq!(
+            scoped,
+            vec![(
+                "s1".to_string(),
+                "t1".to_string(),
+                PathBuf::from("/sys/fs/cgroup/a.scope")
+            )]
+        );
+        assert_eq!(plain, vec![("s1".to_string(), "t2".to_string(), 2)]);
+        assert_eq!(
+            *reads.borrow(),
+            vec!["/runs/1-0.stats", "/runs/2-0.stats"],
+            "no record read again; the plain run's stats still asked"
+        );
+        reads.borrow_mut().clear();
+        let (scoped, _) = w.running_with(paths(&[1, 2]), read_live, read_stats, is_live);
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(*reads.borrow(), vec!["/runs/2-0.stats"]);
+
+        // A dead run is left out; a record no longer listed is forgotten,
+        // and one listed again is read again.
+        dead.borrow_mut().insert(2);
+        let (scoped, plain) = w.running_with(paths(&[1, 2]), read_live, read_stats, is_live);
+        assert_eq!((scoped.len(), plain.len()), (1, 0));
+        w.running_with(paths(&[2]), read_live, read_stats, is_live);
+        reads.borrow_mut().clear();
+        w.running_with(paths(&[1]), read_live, read_stats, is_live);
+        assert_eq!(*reads.borrow(), vec!["/runs/1-0.live", "/runs/1-0.stats"]);
+    }
+
+    /// [`Watch::running`] on disk answers as [`running`] and
+    /// [`running_plain`] do.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_watch_on_disk_agrees_with_the_one_off_readers() {
+        let dir = std::env::temp_dir().join(format!("giverny-572-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let me = std::process::id();
+        let write = |n: u32, cg: Option<&str>| {
+            let stats = dir.join(format!("{me}-{n}.stats"));
+            let body = match cg {
+                Some(cg) => format!("started\ncgroup {cg}\n"),
+                None => "started\n".to_string(),
+            };
+            std::fs::write(&stats, body).unwrap();
+            let live = json!({"task": format!("t{n}"), "session": "s", "pid": me,
+                "stats": stats.to_str().unwrap()});
+            std::fs::write(live_path(&stats), live.to_string()).unwrap();
+        };
+        write(0, Some("/sys/fs/cgroup/x.scope"));
+        write(1, None);
+        let mut w = Watch::default();
+        let (mut scoped, plain) = w.running(&dir);
+        let mut want = running(&dir);
+        scoped.sort();
+        want.sort();
+        assert_eq!(scoped, want);
+        assert_eq!(plain, running_plain(&dir));
+        assert_eq!((scoped.len(), plain.len()), (1, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

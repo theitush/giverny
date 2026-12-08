@@ -340,13 +340,92 @@ pub fn parse_pss(smaps_rollup: &str) -> Option<u64> {
 #[cfg(target_os = "linux")]
 pub(crate) fn with_real_memory(procs: &mut [Proc], pids: &HashSet<u32>) {
     for p in procs.iter_mut().filter(|p| pids.contains(&p.pid)) {
-        if let Some(kb) = std::fs::read_to_string(format!("/proc/{}/smaps_rollup", p.pid))
-            .ok()
-            .and_then(|t| parse_pss(&t))
-        {
+        if let Some(kb) = read_pss(p.pid) {
             p.mem_kb = kb;
         }
     }
+}
+
+/// [`with_real_memory`] for a sampler that passes every second, reading
+/// each process's proportional set only now and then (giverny#572).
+///
+/// `smaps_rollup` is the dearest file in `/proc`: the kernel walks the
+/// process's whole address space to answer it, 15–25 ms of system time for
+/// a claude (a `node` with gigabytes mapped) or a big `rustc`. Read for
+/// every process in every tab each second, it was most of what a sampler
+/// cost. The resident set comes free with the stat line, so between reads
+/// a process's proportional set is the last one read moved by as much as
+/// its resident set has since: what a process maps or frees after it
+/// started is nearly all its own (heap, stack), which both sets count
+/// alike. A process is read when first seen, so a new one is exact at once,
+/// and again every [`PssCache::due`] (five to ten seconds, by pid, so a
+/// tab's processes are not all read in one pass), which bounds the drift
+/// of what it shares.
+#[derive(Debug, Default)]
+pub struct PssCache {
+    /// By `(pid, start)`: the proportional set read, the resident set then
+    /// (KiB both), and when it is read again.
+    read: HashMap<(u32, u64), (u64, u64, std::time::Instant)>,
+}
+
+impl PssCache {
+    /// The longest a process's proportional set goes unread.
+    pub const EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// How long after a read `pid` is read again: between half of
+    /// [`PssCache::EVERY`] and all of it, the same for a pid each time, so
+    /// processes first seen together are read apart after.
+    pub fn due(pid: u32) -> std::time::Duration {
+        Self::EVERY / 2 + Self::EVERY / 2 * (pid % 16) / 16
+    }
+
+    /// The proportional set read as `pss` when the resident set was
+    /// `rss_then`, now that it is `rss_now` (KiB).
+    pub fn moved(pss: u64, rss_then: u64, rss_now: u64) -> u64 {
+        (pss + rss_now).saturating_sub(rss_then)
+    }
+
+    /// Give each process in `pids` its proportional set ([`with_real_memory`]):
+    /// read with `read` (`None`: unreadable, it keeps its resident set) when
+    /// first seen or due, otherwise [`PssCache::moved`] from the last read.
+    /// What is no longer in `pids` is forgotten.
+    pub fn apply(
+        &mut self,
+        procs: &mut [Proc],
+        pids: &HashSet<u32>,
+        now: std::time::Instant,
+        read: impl Fn(u32) -> Option<u64>,
+    ) {
+        let wanted: HashSet<(u32, u64)> = procs
+            .iter()
+            .filter(|p| pids.contains(&p.pid))
+            .map(|p| (p.pid, p.start))
+            .collect();
+        self.read.retain(|k, _| wanted.contains(k));
+        for p in procs.iter_mut().filter(|p| pids.contains(&p.pid)) {
+            let rss = p.mem_kb;
+            match self.read.get(&(p.pid, p.start)) {
+                Some(&(pss, rss_then, next)) if now < next => {
+                    p.mem_kb = Self::moved(pss, rss_then, rss);
+                }
+                _ => {
+                    if let Some(pss) = read(p.pid) {
+                        p.mem_kb = pss;
+                        self.read
+                            .insert((p.pid, p.start), (pss, rss, now + Self::due(p.pid)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A process's proportional set, KiB, from its `smaps_rollup`.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_pss(pid: u32) -> Option<u64> {
+    std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+        .ok()
+        .and_then(|t| parse_pss(&t))
 }
 
 /// GPU memory per process, from `nvidia-smi --query-compute-apps`, which the
@@ -420,5 +499,75 @@ mod tests {
         assert_eq!(got.ticks, 150 + 50 + 7 + 3);
         assert_eq!(got.mem_kb, 2048 * 4);
         assert_eq!(parse_stat(1, "garbage", 4), None);
+    }
+
+    /// A process's proportional set is read when first seen and when due,
+    /// moved with its resident set between reads; one unreadable keeps its
+    /// resident set and is asked again; one no longer shown is forgotten
+    /// (giverny#572).
+    #[test]
+    fn proportional_sets_are_read_now_and_then_and_moved_between() {
+        use std::cell::RefCell;
+        use std::time::{Duration, Instant};
+        let proc = |pid, rss| Proc {
+            pid,
+            ppid: 1,
+            ticks: 0,
+            mem_kb: rss,
+            start: 7,
+        };
+        let pss: RefCell<HashMap<u32, u64>> = RefCell::new([(10, 600), (11, 50)].into());
+        let reads: RefCell<Vec<u32>> = RefCell::default();
+        let read = |pid: u32| {
+            reads.borrow_mut().push(pid);
+            pss.borrow().get(&pid).copied()
+        };
+        let shown: HashSet<u32> = [10, 11, 12].into();
+        let mut cache = PssCache::default();
+        let t0 = Instant::now();
+
+        let mut procs = vec![proc(10, 1000), proc(11, 100), proc(12, 80), proc(13, 9)];
+        cache.apply(&mut procs, &shown, t0, read);
+        let mem: Vec<u64> = procs.iter().map(|p| p.mem_kb).collect();
+        assert_eq!(mem, vec![600, 50, 80, 9], "12 unreadable, 13 not shown");
+        assert_eq!(*reads.borrow(), vec![10, 11, 12]);
+
+        // A second on: 10 grew by 200, 11 shrank by 30: moved, not read.
+        reads.borrow_mut().clear();
+        let mut procs = vec![proc(10, 1200), proc(11, 70), proc(12, 80)];
+        cache.apply(&mut procs, &shown, t0 + Duration::from_secs(1), read);
+        let mem: Vec<u64> = procs.iter().map(|p| p.mem_kb).collect();
+        assert_eq!(mem, vec![800, 20, 80]);
+        assert_eq!(*reads.borrow(), vec![12], "only the unreadable one asked");
+
+        // Past EVERY, every one is read again, at what it is now.
+        pss.borrow_mut().insert(10, 650);
+        reads.borrow_mut().clear();
+        let mut procs = vec![proc(10, 1200), proc(11, 70)];
+        cache.apply(&mut procs, &shown, t0 + PssCache::EVERY, read);
+        assert_eq!(procs[0].mem_kb, 650);
+        assert_eq!(*reads.borrow(), vec![10, 11]);
+
+        // A pid back with another start is another process: read.
+        reads.borrow_mut().clear();
+        let mut procs = vec![Proc {
+            start: 8,
+            ..proc(10, 1200)
+        }];
+        cache.apply(&mut procs, &shown, t0 + PssCache::EVERY, read);
+        assert_eq!(*reads.borrow(), vec![10]);
+        assert_eq!(cache.read.len(), 1, "the rest forgotten");
+    }
+
+    #[test]
+    fn proportional_set_reads_are_spread_and_moves_stay_above_zero() {
+        let dues: HashSet<std::time::Duration> = (0..16).map(PssCache::due).collect();
+        assert_eq!(dues.len(), 16, "pids read apart");
+        for pid in 0..64 {
+            let d = PssCache::due(pid);
+            assert!(d >= PssCache::EVERY / 2 && d <= PssCache::EVERY);
+        }
+        assert_eq!(PssCache::moved(500, 1000, 1200), 700);
+        assert_eq!(PssCache::moved(500, 1000, 400), 0);
     }
 }
