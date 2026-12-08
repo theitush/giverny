@@ -42,6 +42,9 @@ pub struct ManagementPanelConfig {
     pub done_rows: String,
     /// How many Done rows `done_rows = "last"` keeps.
     pub done_last: u32,
+    /// Which Cmd rows the pane shows (giverny#578): `"all"`, `"running"`
+    /// (none that has finished) or `"hide"`. A failed one always shows.
+    pub cmd_rows: String,
     /// One switch per pane column.
     pub columns: PaneColumns,
     /// What a task gets when nothing says otherwise.
@@ -67,6 +70,7 @@ impl Default for ManagementPanelConfig {
             ask_names: false,
             done_rows: "all".into(),
             done_last: 5,
+            cmd_rows: "all".into(),
             columns: PaneColumns::default(),
             lease: DefaultLease::default(),
             workers: WorkerContext::default(),
@@ -74,6 +78,16 @@ impl Default for ManagementPanelConfig {
             ask_run_estimates: true,
         }
     }
+}
+
+/// Which Cmd rows the management panel shows (giverny#578). Whatever it
+/// says, a Cmd row whose run failed, was killed or ran out of memory shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CmdRows {
+    All,
+    /// Only those not finished: running, or next up to.
+    Running,
+    Hide,
 }
 
 /// Which Done rows the management panel shows.
@@ -106,6 +120,15 @@ impl ManagementPanelConfig {
             "hide" | "none" => DoneRows::Hide,
             "last" => DoneRows::Last(self.done_last as usize),
             _ => DoneRows::All,
+        }
+    }
+
+    /// `cmd_rows` as a value; an unknown word shows all.
+    pub fn cmds(&self) -> CmdRows {
+        match self.cmd_rows.trim().to_ascii_lowercase().as_str() {
+            "running" => CmdRows::Running,
+            "hide" | "none" => CmdRows::Hide,
+            _ => CmdRows::All,
         }
     }
 }

@@ -770,6 +770,24 @@ pub const SETTINGS: &[SettingDef] = &[
         needs_restart: false,
         kind: Kind::Bool { default: true },
     },
+    SettingDef {
+        key: "management_panel.cmd_rows",
+        label: "Cmd rows",
+        section: Section::ManagementPanel,
+        doc: "Which Cmd rows the pane shows: every one, only those not finished (`running`), or none (`hide`). One that failed always shows.",
+        note: &[
+            "A Cmd row is a command with no worker of its own: a `giverny",
+            "manage run`, a `start --cmd`, a session's long Bash call. A finished",
+            "one is Done, or ended and not landed yet; a Next up one is not.",
+            "One that failed, was killed or ran out of memory shows whatever",
+            "this says. A subagent whose command is hidden keeps its row.",
+        ],
+        needs_restart: false,
+        kind: Kind::Choice {
+            default: "all",
+            options: &["all", "running", "hide"],
+        },
+    },
     // The columns, in the order the management panel draws them: Settings shows
     // their switches in this order, and the pane's test
     // `the_settings_list_the_columns_in_the_panes_order` keeps the two in step.
@@ -1725,6 +1743,40 @@ mod tests {
             toml::from_str(&std::fs::read_to_string(config::config_path(&dir)).unwrap()).unwrap();
         assert_eq!(cfg.window.opacity, 0.92);
         assert_eq!(cfg.theme.name, "monet-dark");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// giverny#578: `cmd_rows` is `all` by default (today's pane), and a
+    /// value set in Settings is in the file a restart loads.
+    #[test]
+    fn cmd_rows_defaults_to_all_and_survives_a_restart() {
+        use config::CmdRows;
+        let d = Config::default();
+        assert_eq!(d.management_panel.cmd_rows, "all");
+        assert_eq!(d.management_panel.cmds(), CmdRows::All);
+        let def = by_key("management_panel.cmd_rows").unwrap();
+        assert_eq!(current(&d, def), Some(Value::Text("all".into())));
+        assert!(is_default(&d, def));
+        let dir = scratch("cmd-rows");
+        std::fs::write(config::config_path(&dir), template()).unwrap();
+        assert_eq!(config::load(&dir).management_panel.cmds(), CmdRows::All);
+        for (word, want) in [
+            ("running", CmdRows::Running),
+            ("hide", CmdRows::Hide),
+            ("all", CmdRows::All),
+        ] {
+            write(&dir, def, &Value::Text(word.into())).unwrap();
+            let cfg = config::load(&dir);
+            assert_eq!(cfg.management_panel.cmd_rows, word);
+            assert_eq!(cfg.management_panel.cmds(), want);
+            assert_eq!(cfg.management_panel.done_rows, "all", "the rest kept");
+        }
+        // A word it does not know shows every row, as `done_rows` does.
+        let mut odd = Config::default();
+        odd.management_panel.cmd_rows = " Running ".into();
+        assert_eq!(odd.management_panel.cmds(), CmdRows::Running);
+        odd.management_panel.cmd_rows = "some".into();
+        assert_eq!(odd.management_panel.cmds(), CmdRows::All);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

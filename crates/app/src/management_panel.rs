@@ -82,7 +82,7 @@ use giverny_claude::session_use;
 use giverny_claude::sleeps;
 use giverny_claude::subagents::{Outcome, SubagentRow, Tracker};
 use giverny_claude::worker_log::WorkerLog;
-use giverny_core::config::{DoneRows, ManagementPanelConfig, PaneColumns};
+use giverny_core::config::{CmdRows, DoneRows, ManagementPanelConfig, PaneColumns};
 use giverny_core::limits::{Limits, Machine, Mem, Resolved};
 use giverny_core::tabs::TabId;
 use giverny_term::widget::RenderShared;
@@ -1741,13 +1741,16 @@ pub fn build_at(
         clock,
         logs,
         DoneRows::All,
+        CmdRows::All,
         Drawn::Every,
         &HashSet::new(),
     )
 }
 
 /// [`build_at`], showing only the Done rows `done` keeps
-/// (`management_panel.done_rows`) and the rows `drawn` keeps (giverny#357).
+/// (`management_panel.done_rows`), the Cmd rows `cmds` keeps
+/// (`management_panel.cmd_rows`, giverny#578) and the rows `drawn` keeps
+/// (giverny#357).
 /// Rows are dropped before they are formatted, so a `"` never stands for a
 /// row that is not drawn.
 ///
@@ -1761,6 +1764,7 @@ pub fn build_with(
     clock: &Clock,
     logs: &Logs,
     done: DoneRows,
+    cmds: CmdRows,
     drawn: Drawn,
     folded: &HashSet<String>,
 ) -> Table {
@@ -1787,7 +1791,7 @@ pub fn build_with(
         // (giverny#442); Running and Done as they were.
         kept.sort_by_key(|(_, o)| *o);
         let (rows, waits): (Vec<_>, Vec<_>) = kept.into_iter().map(|(rw, _)| rw).unzip();
-        let nested = nest(&rows, done, folded);
+        let nested = nest(&rows, done, cmds, folded);
         let mut slots: Vec<Option<_>> = rows.into_iter().zip(waits).map(Some).collect();
         let (mut rows, waits): (Vec<_>, Vec<_>) =
             nested.iter().filter_map(|n| slots[n.at].take()).unzip();
@@ -1940,9 +1944,15 @@ fn parent_rows(rows: &[PaneRow<'_, SubagentRow>]) -> Vec<Option<usize>> {
 /// not kept goes with it, but an agent still running there stands on its
 /// own instead: a running agent is never hidden by the Done setting.
 /// `Hide` hides every Done row, nested or not.
+///
+/// `cmds` drops the Cmd rows it does not keep ([`cmd_kept`], giverny#578)
+/// before anything else, so they count nowhere: not in `Last(n)`, not in
+/// the fold note of the agent they hung under, which is drawn as if it had
+/// never started them.
 fn nest(
     rows: &[PaneRow<'_, SubagentRow>],
     done: DoneRows,
+    cmds: CmdRows,
     folded: &HashSet<String>,
 ) -> Vec<Nested> {
     let n = rows.len();
@@ -1955,7 +1965,9 @@ fn nest(
         }
         d
     };
-    let mut dropped = vec![false; n];
+    // Nothing hangs under a Cmd row (only an agent spawns), so dropping
+    // one leaves no row without its parent.
+    let mut dropped: Vec<bool> = rows.iter().map(|r| !cmd_kept(r, cmds)).collect();
     if done != DoneRows::All {
         let keep = match done {
             DoneRows::Last(k) => k,
@@ -1963,7 +1975,7 @@ fn nest(
         };
         let mut seen = 0;
         for i in 0..n {
-            if rows[i].stage != Stage::Done {
+            if rows[i].stage != Stage::Done || dropped[i] {
                 continue;
             }
             if done == DoneRows::Hide {
@@ -2056,6 +2068,43 @@ fn nest(
         place(i, 0, None, &kids, rows, folded, &mut out);
     }
     out
+}
+
+/// Whether `management_panel.cmd_rows` keeps the row (giverny#578): every
+/// row that is no Cmd row; a Cmd row under `All`; under `Running`, one not
+/// finished ([`cmd_finished`]); and whatever the setting, one that failed
+/// ([`cmd_failed`]): the pane never hides a failure.
+fn cmd_kept(row: &PaneRow<'_, SubagentRow>, cmds: CmdRows) -> bool {
+    if cmds == CmdRows::All || row_kind(row) != Kind::Cmd || cmd_failed(row) {
+        return true;
+    }
+    cmds == CmdRows::Running && !cmd_finished(row)
+}
+
+/// A Cmd row whose command has finished: Done, or Running with its own
+/// command ended and not landed yet (`command finished …`). A Next up one
+/// has not run yet, and is not.
+fn cmd_finished(row: &PaneRow<'_, SubagentRow>) -> bool {
+    match row.stage {
+        Stage::Done => true,
+        Stage::Planned => false,
+        Stage::Running => row
+            .feed
+            .is_some_and(|f| !f.own_command_runs() && f.cmd_ended_ms.is_some()),
+    }
+}
+
+/// A Cmd row whose run went wrong, as the pane already says it did: killed
+/// with its session ([`killed`]), its memory cap's kill still news (the
+/// lease cell in the warning colour), or its last run ended non-zero
+/// ([`CMD_FAILED`], the hover's `exit …`).
+fn cmd_failed(row: &PaneRow<'_, SubagentRow>) -> bool {
+    let Some(f) = row.feed else {
+        return false;
+    };
+    killed(row)
+        || f.usage.as_ref().is_some_and(|u| u.oom_open)
+        || (!f.own_command_runs() && cmd_how(f) == CMD_FAILED)
 }
 
 /// A row with agents under it, in its hover: how many, how many run, and
@@ -3712,6 +3761,7 @@ pub fn show(
         &clock,
         &view.logs,
         panel.done(),
+        panel.cmds(),
         drawn,
         &view.folded,
     );
@@ -4667,6 +4717,7 @@ mod tests {
                 &Clock::plain(),
                 &Logs::new(),
                 DoneRows::All,
+                CmdRows::All,
                 Drawn::Manager,
                 &HashSet::new(),
             )
@@ -4735,6 +4786,7 @@ mod tests {
                 &Clock::plain(),
                 &Logs::new(),
                 DoneRows::All,
+                CmdRows::All,
                 Drawn::Agents,
                 &HashSet::new(),
             )
@@ -4806,6 +4858,7 @@ mod tests {
                 &Clock::plain(),
                 &Logs::new(),
                 DoneRows::All,
+                CmdRows::All,
                 Drawn::Agents,
                 &HashSet::new(),
             )
@@ -5061,6 +5114,179 @@ mod tests {
         assert_eq!((fetch.title.as_str(), fetch.depth), ("measure fetch", 1));
         assert!(fetch.now.starts_with(CMD_FINISHED), "{}", fetch.now);
         assert_eq!(kind_word(fetch), "Cmd");
+    }
+
+    /// giverny#578: `management_panel.cmd_rows`. `all` draws every Cmd
+    /// row, as before; `running` drops the finished ones (Done, or ended and
+    /// not landed); `hide` drops them all. A run that failed, or that its
+    /// memory cap killed, shows whatever it says, nested where it was; a
+    /// subagent whose commands are all hidden is drawn as one that never
+    /// started any: no toggle, no note.
+    #[test]
+    fn cmd_rows_shows_all_running_or_none_and_never_hides_a_failure() {
+        let rows = family(&[("w1", "running", 0, None), ("w2", "running", 10, None)]);
+        let run = |agent: &str| {
+            let agent = match agent {
+                "" => String::new(),
+                a => format!(r#","agent":"{a}""#),
+            };
+            format!(
+                r#""run":{{"cmd":"make","session":"s"{agent},"started":{}}}"#,
+                T0 - 300_000
+            )
+        };
+        let mut f = feed(&format!(
+            r#"{{"version":1,"session":"s","rows":[
+              {{"key":"build","stage":"running","title":"integ build","started":{s},
+                {r0},"usage":{{"runs":1}}}},
+              {{"key":"fetch","stage":"running","title":"measure fetch","started":{s},
+                {r1},"usage":{{"runs":1,"last_exit":0}}}},
+              {{"key":"refetch","stage":"running","title":"fetch again","started":{s},
+                {r1},"usage":{{"runs":1,"last_exit":2}}}},
+              {{"key":"lint","stage":"running","title":"lint","started":{s},
+                {r0},"usage":{{"runs":1,"last_exit":0}}}},
+              {{"key":"bench","stage":"planned","title":"bench","planned":{s},{r0}}},
+              {{"key":"old","stage":"done","title":"old build","started":{s},"ended":{e},
+                {r0},"usage":{{"runs":1,"last_exit":0}}}},
+              {{"key":"big","stage":"done","title":"big build","started":{s},"ended":{e},
+                {r0},"usage":{{"runs":1,"oom_kills":1,"oom_open":true,"last_exit":137}}}}]}}"#,
+            s = T0 - 300_000,
+            e = T0 - 100_000,
+            r0 = run(""),
+            r1 = run("w1"),
+        ));
+        for r in &mut f.rows {
+            let runs = matches!(r.key.as_str(), "build");
+            r.cmd_running = runs;
+            r.running_cmd = runs.then(|| "make".into());
+            r.cmd_ended_ms = (!runs && r.stage != Some(Stage::Planned)).then_some(T0 - 100_000);
+        }
+        // A background Bash call of w2's (giverny#562), still running.
+        let mut call = giverny_claude::calls::row(
+            &giverny_claude::calls::Call {
+                id: "toolu_y".into(),
+                agent: Some("w2".into()),
+                cmd: "sleep 600 # eta 10m".into(),
+                title: Some("Wait a while".into()),
+                cwd: None,
+                started_ms: T0 - 100_000,
+                timeout_ms: 120_000,
+                eta_s: Some(600),
+                eta_given: true,
+                background: true,
+                bg_id: Some("by".into()),
+                pid: None,
+                ticks: None,
+                log: None,
+                looked_ms: None,
+            },
+            T0,
+        )
+        .expect("a background call shows");
+        call.cmd_running = true;
+        f.rows.push(call);
+        let table = |cmds: CmdRows| {
+            build_with(
+                Some(&f),
+                &rows,
+                T0,
+                &Clock::plain(),
+                &Logs::new(),
+                DoneRows::All,
+                cmds,
+                Drawn::Every,
+                &HashSet::new(),
+            )
+        };
+        let shown = |t: &Table| -> Vec<(String, usize)> {
+            t.lines.iter().map(|l| (l.title.clone(), l.depth)).collect()
+        };
+        let has = |t: &Table, title: &str| t.lines.iter().any(|l| l.title == title);
+        let line = |t: &'_ Table, title: &str| -> Line {
+            t.lines.iter().find(|l| l.title == title).cloned().unwrap()
+        };
+        let cmds = [
+            "integ build",
+            "measure fetch",
+            "fetch again",
+            "lint",
+            "bench",
+            "old build",
+            "big build",
+            "Wait a while",
+        ];
+
+        // `all`, the default: today's pane, every Cmd row.
+        let all = table(CmdRows::All);
+        assert_eq!(
+            all,
+            build_at(Some(&f), &rows, T0, &Clock::plain(), &Logs::new()),
+            "`all` is the pane from before the setting"
+        );
+        for c in cmds {
+            assert!(has(&all, c), "{c} in {:?}", shown(&all));
+        }
+        assert_eq!(line(&all, "measure fetch").depth, 1);
+        assert_eq!(line(&all, "Wait a while").depth, 1);
+        assert_eq!(line(&all, "Work w1").fold.map(|f| f.under), Some(2));
+        assert!(line(&all, "Work w2").fold.is_some());
+
+        // `running`: the finished ones go, the failed stay, Next up stays.
+        let running = table(CmdRows::Running);
+        for (c, kept) in [
+            ("integ build", true),
+            ("measure fetch", false),
+            ("fetch again", true),
+            ("lint", false),
+            ("bench", true),
+            ("old build", false),
+            ("big build", true),
+            ("Wait a while", true),
+        ] {
+            assert_eq!(has(&running, c), kept, "{c} in {:?}", shown(&running));
+        }
+        assert_eq!(line(&running, "fetch again").depth, 1, "nested as before");
+        let w1 = line(&running, "Work w1");
+        assert_eq!(w1.fold.as_ref().map(|f| f.under), Some(1));
+        assert!(
+            w1.tip().contains("1 command of its own under it"),
+            "{}",
+            w1.tip()
+        );
+        assert_eq!(line(&running, "Wait a while").depth, 1);
+
+        // `hide`: no Cmd row but the failures.
+        let hide = table(CmdRows::Hide);
+        for c in cmds {
+            let failed = matches!(c, "fetch again" | "big build");
+            assert_eq!(has(&hide, c), failed, "{c} in {:?}", shown(&hide));
+        }
+        assert!(line(&hide, "fetch again").now.starts_with(CMD_FAILED));
+        assert!(line(&hide, "big build").oom);
+        assert_eq!(line(&hide, "fetch again").depth, 1);
+        // w2's only command hidden: w2 is drawn as it would be without it.
+        let w2 = line(&hide, "Work w2");
+        assert_eq!((w2.depth, w2.fold.clone()), (0, None));
+        assert_eq!(w2.stage, Stage::Running);
+        assert!(!w2.tip().contains("of its own"), "{}", w2.tip());
+        // The subagents themselves never go.
+        for t in [&all, &running, &hide] {
+            assert!(has(t, "Work w1") && has(t, "Work w2"));
+        }
+        // `done_rows = "last"` counts no hidden Cmd row: the one Done row
+        // left is kept.
+        let last = build_with(
+            Some(&f),
+            &rows,
+            T0,
+            &Clock::plain(),
+            &Logs::new(),
+            DoneRows::Last(1),
+            CmdRows::Hide,
+            Drawn::Every,
+            &HashSet::new(),
+        );
+        assert!(has(&last, "big build"), "{:?}", shown(&last));
     }
 
     /// giverny#571: a task's worker that ended its turn while a `run` its

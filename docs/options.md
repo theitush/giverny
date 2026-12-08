@@ -44,6 +44,7 @@ Everything in `~/.config/giverny/config.toml`, and everything in the settings sc
 | `management_panel.ask_names` | `false` | Give every Claude session in a Giverny tab a name at its start; the full name shows on its status line. |
 | `management_panel.prompt_box` | `true` | A line typed in a worker page's prompt box goes to the tab's manager, which passes it on. |
 | `management_panel.ask_run_estimates` | `true` | Every run of every session shows on the panel. A Bash call sure to run on (in the background, or with a timeout past two minutes) with no time estimate is held back once and asked for one: `# eta 5m` at the end of the command. |
+| `management_panel.cmd_rows` | `"all"` | Which Cmd rows the pane shows: every one, only those not finished (`running`), or none (`hide`). One that failed always shows. One of: all, running, hide. |
 | `management_panel.columns.stage` | `true` | STAGE: Running, Next up or Done. |
 | `management_panel.columns.id` | `true` | The task's id (a feed row's key, a subagent's name). |
 | `management_panel.columns.title` | `true` | The task's title, or a subagent's description: the column that takes the room left. |

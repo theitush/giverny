@@ -348,7 +348,7 @@ const COLUMNS: &str = "management_panel.columns.";
 const WORKERS: &str = "management_panel.workers.";
 
 /// Settings → Management panel, in the order a person reads it: the pane,
-/// the skill and the names switch, the columns as one row of switches (in the pane's own order,
+/// the skill, the names switch and which Cmd rows show, the columns as one row of switches (in the pane's own order,
 /// which is `SETTINGS`'), then the default lease, the workers' context and
 /// the limits under their headings.
 #[allow(clippy::too_many_arguments)]
@@ -380,6 +380,7 @@ fn management_panel_page(
             "claude.management_panel"
                 | "management_panel.manage_skill"
                 | "management_panel.ask_names"
+                | "management_panel.cmd_rows"
         )
     });
     let columns: Vec<&'static SettingDef> = rows
