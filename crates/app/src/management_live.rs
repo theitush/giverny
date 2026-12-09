@@ -50,6 +50,9 @@ pub struct ManagementLive {
     /// the session is marked a manager (giverny#357): then it gets one, so
     /// its pane shows its Next up before its first spawn.
     waiting: HashMap<TabId, (String, Option<PathBuf>)>,
+    /// Sessions that ended here (`SessionEnd`, a stop): a scan that has not
+    /// caught up yet does not bring them back ([`ManagementLive::session_seen`]).
+    ended: HashSet<String>,
     /// When the claude now running each live session started (its
     /// registry `startedAt`), by session id: what tells a worker that runs
     /// from one killed with an earlier claude of its conversation.
@@ -108,6 +111,7 @@ impl ManagementLive {
             trackers,
             up: HashSet::new(),
             waiting: HashMap::new(),
+            ended: HashSet::new(),
             hosts: HashMap::new(),
             path: Some(path),
             dirty: false,
@@ -126,6 +130,7 @@ impl ManagementLive {
             trackers: HashMap::new(),
             up: HashSet::new(),
             waiting: HashMap::new(),
+            ended: HashSet::new(),
             hosts: HashMap::new(),
             path: None,
             dirty: false,
@@ -167,7 +172,34 @@ impl ManagementLive {
     /// are kept for the next start.
     pub fn session_ended(&mut self, tab: TabId) {
         self.up.remove(&tab);
-        self.waiting.remove(&tab);
+        if let Some((sid, _)) = self.waiting.remove(&tab) {
+            self.ended.insert(sid);
+        }
+        if let Some(sid) = self.trackers.get(&tab).and_then(|t| t.session_id.clone()) {
+            self.ended.insert(sid);
+        }
+    }
+
+    /// The session scan found `session` live in `tab`: its claude is in the
+    /// registry, matched to the tab. For a tab with no table this stands in
+    /// for a `SessionStart` that never reached Giverny — the Windows app
+    /// hears WSL's hooks through a spool, which lost some (giverny#581) — so
+    /// the session waits as after a fresh start, and a run on the panel or
+    /// a manager's mark gives it its table ([`ManagementLive::adopt_managers`]).
+    /// A tab with a table, or waiting on this session, is left as it is; a
+    /// session that ended here is not brought back.
+    pub fn session_seen(&mut self, tab: TabId, session: &str, config_dir: Option<PathBuf>) {
+        if self.trackers.contains_key(&tab)
+            || self.ended.contains(session)
+            || self
+                .waiting
+                .get(&tab)
+                .is_some_and(|(sid, _)| sid == session)
+        {
+            return;
+        }
+        self.up.insert(tab);
+        self.waiting.insert(tab, (session.to_string(), config_dir));
     }
 
     /// `tab` was stopped from the rail (giverny#474): its session is down,
@@ -372,6 +404,9 @@ impl ManagementLive {
     ) {
         self.up.insert(tab);
         self.waiting.remove(&tab);
+        if let Some(sid) = session_id {
+            self.ended.remove(sid);
+        }
         let Some(tracker) = self.trackers.get_mut(&tab) else {
             if let Some(sid) = session_id {
                 if matches!(source, Some("clear" | "startup")) {
@@ -777,6 +812,46 @@ mod tests {
         live.adopt_managers(&feeds);
         let t = live.shown(TAB).expect("a table, shown");
         assert_eq!(t.session_id.as_deref(), Some("s1"));
+        let _ = std::fs::remove_dir_all(&feeds);
+    }
+
+    /// giverny#581: the session's `SessionStart` never reached Giverny, so
+    /// its tab never waited for a table; the scan that finds its claude in
+    /// the tab stands in for it, and its run on the panel gives it one. A
+    /// session that ended is not brought back by a scan behind the hooks.
+    #[test]
+    fn a_scan_stands_in_for_a_lost_session_start() {
+        let feeds = std::env::temp_dir().join(format!("giverny-ml-581-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&feeds);
+        std::fs::create_dir_all(&feeds).unwrap();
+        // The row its `giverny manage run` keeps Running, as written live.
+        std::fs::write(
+            giverny_claude::feed::feed_path(&feeds, "s1"),
+            r#"{"version":1,"session":"s1","writer":"giverny/manage","rows":[
+                {"key":"poly#901","stage":"running","started":"2026-12-09T13:19:00Z",
+                 "eta_s":7200,"lease":{"id":"s1:poly#901","ram_mb":1024,"state":"granted"},
+                 "run":{"cmd":"npm run league:update","session":"s1"}}]}"#,
+        )
+        .unwrap();
+        let mut live = ManagementLive::in_memory();
+        // No hook came: nothing to adopt.
+        live.adopt_managers(&feeds);
+        assert!(live.shown(TAB).is_none());
+        live.session_seen(TAB, "s1", None);
+        live.adopt_managers(&feeds);
+        let t = live.shown(TAB).expect("a table, shown");
+        assert_eq!(t.session_id.as_deref(), Some("s1"));
+
+        // Its end: a later scan still listing it does not bring it back.
+        let other = TabId(8);
+        live.session_seen(other, "s2", None);
+        live.session_ended(other);
+        live.session_seen(other, "s2", None);
+        assert!(!live.waiting.contains_key(&other));
+        assert!(live.shown(other).is_none());
+        // The next claude in the tab is.
+        live.session_seen(other, "s3", None);
+        assert!(live.waiting.contains_key(&other), "a new session is seen");
         let _ = std::fs::remove_dir_all(&feeds);
     }
 

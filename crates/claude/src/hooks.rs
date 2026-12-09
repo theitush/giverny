@@ -448,12 +448,33 @@ fn deliver(msg: &RelayMsg, spool: &Path) {
     if let Some(dir) = spool.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(spool)
-    {
-        let _ = writeln!(f, "{line}");
+    append_line(spool, &line);
+}
+
+/// How often [`append_line`] tries to open the spool.
+const APPEND_TRIES: u32 = 10;
+
+/// Append `line` to the spool in one write, so lines from relays writing at
+/// once never interleave. An open that fails is tried again: a spool on
+/// the Windows drive, opened from WSL while the app moves it aside
+/// ([`SpoolTaker`]), answers "no such file" for that moment, and the line
+/// was lost (giverny#581).
+fn append_line(spool: &Path, line: &str) {
+    let mut bytes = Vec::with_capacity(line.len() + 1);
+    bytes.extend_from_slice(line.as_bytes());
+    bytes.push(b'\n');
+    for attempt in 0..APPEND_TRIES {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(spool)
+        {
+            let _ = f.write_all(&bytes);
+            return;
+        }
     }
 }
 
@@ -487,6 +508,7 @@ pub fn send_clear_done(spool: &Path, session: Option<&str>, at_ms: u64) -> bool 
 }
 
 /// Drain and clear the spool file, returning whatever it held.
+#[cfg(unix)]
 fn drain_spool(spool: &Path) -> Vec<RelayMsg> {
     let mut out = Vec::new();
     if let Ok(content) = std::fs::read_to_string(spool) {
@@ -500,23 +522,173 @@ fn drain_spool(spool: &Path) -> Vec<RelayMsg> {
     out
 }
 
-/// Spool-file transport: the relay appends lines, the app polls and drains.
-/// This is the Windows path (no unix sockets) and the fallback anywhere the
-/// socket cannot be bound. Latency is the poll interval, not instant, but it
-/// needs no IPC primitives at all.
+/// How long a spool moved aside is read on after it last grew: a relay that
+/// opened it before the move may still be writing to it.
+const TAKEN_GRACE: Duration = Duration::from_secs(3);
+
+/// The spool's lines, taken without losing one (giverny#581).
+///
+/// Reading the spool and then removing it lost every line a relay wrote in
+/// between; and a relay inside WSL opening the spool while Windows had its
+/// removal pending was told it did not exist. Measured on the Windows app
+/// with eight relays at ten lines a second, one line in nine never arrived,
+/// among them `SessionStart`s, without which a session's pane never opens.
+///
+/// So the spool is moved aside under a name of its own, never removed in
+/// place: a relay opening it after the move makes a new one, and one that
+/// opened it before writes into the moved file, which is read on from where
+/// it was left until it has been still for [`TAKEN_GRACE`], and only then
+/// removed. Only whole lines are taken; a line still being written waits
+/// for the next look.
+pub struct SpoolTaker {
+    path: PathBuf,
+    taken: Vec<Taken>,
+    seq: u64,
+    grace: Duration,
+}
+
+/// A spool moved aside, read up to `offset`.
+struct Taken {
+    path: PathBuf,
+    offset: u64,
+    len: u64,
+    still_since: std::time::Instant,
+}
+
+impl SpoolTaker {
+    pub fn new(path: &Path) -> SpoolTaker {
+        SpoolTaker::with_grace(path, TAKEN_GRACE)
+    }
+
+    /// A taker for `path`. What an app before this one moved aside and had
+    /// not removed when it closed was read by it (all but a moment's worth),
+    /// so it is not read again: it is removed once still.
+    fn with_grace(path: &Path, grace: Duration) -> SpoolTaker {
+        let mut taker = SpoolTaker {
+            path: path.to_path_buf(),
+            taken: Vec::new(),
+            seq: 0,
+            grace,
+        };
+        let prefix = format!("{}.taking-", taker.name());
+        let left = path
+            .parent()
+            .and_then(|d| std::fs::read_dir(d).ok())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(&prefix))
+            });
+        for e in left {
+            let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+            taker.taken.push(Taken {
+                path: e.path(),
+                offset: len,
+                len,
+                still_since: std::time::Instant::now(),
+            });
+        }
+        taker
+    }
+
+    fn name(&self) -> &str {
+        self.path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("hook-spool.jsonl")
+    }
+
+    /// Where the `seq`th move of this process puts the spool:
+    /// `hook-spool.jsonl.taking-<pid>-<seq>`, beside it.
+    fn aside(&self) -> PathBuf {
+        self.path.with_file_name(format!(
+            "{}.taking-{}-{}",
+            self.name(),
+            std::process::id(),
+            self.seq
+        ))
+    }
+
+    /// Every whole line that reached the spool since the last call.
+    pub fn take(&mut self) -> Vec<String> {
+        let aside = self.aside();
+        if std::fs::rename(&self.path, &aside).is_ok() {
+            self.seq += 1;
+            self.taken.push(Taken {
+                path: aside,
+                offset: 0,
+                len: 0,
+                still_since: std::time::Instant::now(),
+            });
+        }
+        let mut out = Vec::new();
+        let grace = self.grace;
+        self.taken.retain_mut(|t| {
+            t.read_on(&mut out);
+            let done = t.still_since.elapsed() >= grace;
+            !(done && std::fs::remove_file(&t.path).is_ok())
+        });
+        out
+    }
+}
+
+impl Taken {
+    /// Read the whole lines written since the last look into `out`.
+    fn read_on(&mut self, out: &mut Vec<String>) {
+        use std::io::{Seek, SeekFrom};
+        let Ok(mut f) = std::fs::File::open(&self.path) else {
+            return;
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len != self.len {
+            self.len = len;
+            self.still_since = std::time::Instant::now();
+        }
+        if len <= self.offset || f.seek(SeekFrom::Start(self.offset)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        let _ = f.read_to_end(&mut buf);
+        let Some(end) = buf.iter().rposition(|&b| b == b'\n') else {
+            return;
+        };
+        out.extend(
+            String::from_utf8_lossy(&buf[..end])
+                .lines()
+                .map(str::to_string),
+        );
+        self.offset += end as u64 + 1;
+    }
+}
+
+/// The messages among `lines`.
+fn parse_lines(lines: Vec<String>) -> Vec<RelayMsg> {
+    lines
+        .iter()
+        .filter_map(|l| serde_json::from_str::<RelayMsg>(l).ok())
+        .collect()
+}
+
+/// Spool-file transport: the relay appends lines, the app polls and takes
+/// them ([`SpoolTaker`]). This is the Windows path (no unix sockets).
+/// Latency is the poll interval, not instant, but it needs no IPC
+/// primitives at all.
 pub fn spawn_spool_watcher(
     spool: &Path,
     wake: impl Fn() + Send + 'static,
 ) -> anyhow::Result<(crossbeam_channel::Receiver<RelayMsg>, Vec<RelayMsg>)> {
-    let spooled = drain_spool(spool);
+    let mut taker = SpoolTaker::new(spool);
+    let spooled = parse_lines(taker.take());
     let (tx, rx) = crossbeam_channel::unbounded();
-    let path = spool.to_path_buf();
     std::thread::Builder::new()
         .name("giverny hook spool".into())
         .spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_millis(400));
-                let batch = drain_spool(&path);
+                let batch = parse_lines(taker.take());
                 if batch.is_empty() {
                     continue;
                 }
@@ -2551,6 +2723,81 @@ mod tests {
         install_into(&path).unwrap();
         assert!(!needs_path_refresh(&path), "reinstalling repairs the path");
         assert!(installed_in(&path));
+    }
+
+    /// giverny#581: a relay that opened the spool before the app moved it
+    /// aside still gets its line through, a half-written line waits for its
+    /// end, and nothing is read twice.
+    #[test]
+    fn a_spool_moved_aside_is_read_on_until_still() {
+        let dir = std::env::temp_dir().join(format!("giverny-spool-581-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spool = dir.join("hook-spool.jsonl");
+        // An app before this one left a file it had read; it is not replayed.
+        std::fs::write(dir.join("hook-spool.jsonl.taking-1-0"), "old\n").unwrap();
+        let mut taker = SpoolTaker::with_grace(&spool, Duration::from_millis(300));
+        assert!(taker.take().is_empty(), "nothing yet, nothing replayed");
+
+        append_line(&spool, "one");
+        // A relay holds the spool open across the move.
+        let mut late = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&spool)
+            .unwrap();
+        assert_eq!(taker.take(), vec!["one".to_string()]);
+        assert!(!spool.exists(), "moved aside");
+        late.write_all(b"two\nthr").unwrap();
+        append_line(&spool, "four");
+        assert_eq!(taker.take(), vec!["two".to_string(), "four".to_string()]);
+        late.write_all(b"ee\n").unwrap();
+        drop(late);
+        assert_eq!(taker.take(), vec!["three".to_string()]);
+        assert!(taker.take().is_empty(), "nothing twice");
+
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(taker.take().is_empty());
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert!(
+            left.is_empty(),
+            "every file still for the grace is gone: {left:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Relays writing at once while the app takes: every line arrives,
+    /// once, whole.
+    #[test]
+    fn every_line_of_relays_writing_at_once_arrives_once() {
+        let dir = std::env::temp_dir().join(format!("giverny-spool-581b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spool = dir.join("hook-spool.jsonl");
+        let mut taker = SpoolTaker::with_grace(&spool, Duration::from_millis(200));
+        let writers: Vec<_> = (0..6)
+            .map(|w| {
+                let spool = spool.clone();
+                std::thread::spawn(move || {
+                    for i in 0..300 {
+                        append_line(&spool, &format!("{w}-{i}-{}", "x".repeat(200)));
+                    }
+                })
+            })
+            .collect();
+        let mut got = Vec::new();
+        while !writers.iter().all(|w| w.is_finished()) {
+            got.extend(taker.take());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        got.extend(taker.take());
+        let distinct: std::collections::HashSet<&String> = got.iter().collect();
+        assert_eq!(got.len(), 1800);
+        assert_eq!(distinct.len(), 1800);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
