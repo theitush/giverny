@@ -2435,6 +2435,13 @@ impl ClaudeWatch {
                         ));
                     }
                     entry.set_session(Some(live.entry.session_id.clone()), &mut self.prompts_asked);
+                    // Its pane, should its `SessionStart` have been lost
+                    // on the way (giverny#581).
+                    self.agents.session_seen(
+                        tab_id,
+                        &live.entry.session_id,
+                        Some(live.config_dir.clone()),
+                    );
                 }
                 entry.session_name = live.entry.name.clone();
 
