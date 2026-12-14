@@ -2724,6 +2724,9 @@ fn format_row(
                     None => how.to_string(),
                 },
                 Some(Unworked::Finished { how, .. }) => turn_ended(how, waiting),
+                // Its notice says it waits on its own background work
+                // (giverny#563): waiting, not at work.
+                None if asleep.is_some() => asleep_now(asleep.unwrap_or_default(), waiting, now_ms),
                 // Its own command runs, no worker on it (giverny#545): the
                 // command (giverny#564).
                 None if l.is_none() && f.is_some_and(FeedRow::own_command_runs) => running_now(
@@ -2820,6 +2823,14 @@ fn format_row(
                     Some(Unworked::Finished { ended_ms, .. }) if asleep.is_some() => Some(
                         asleep_why(asleep.unwrap_or_default(), ended_ms, now_ms, &clock.tz),
                     ),
+                    // Waiting by its notice (giverny#563): since its turn
+                    // ended.
+                    None if asleep.is_some() => Some(asleep_why(
+                        asleep.unwrap_or_default(),
+                        row.live.and_then(|l| l.waiting_ms),
+                        now_ms,
+                        &clock.tz,
+                    )),
                     Some(Unworked::Finished {
                         how: how @ (CMD_FINISHED | CMD_FAILED),
                         ended_ms,
@@ -2867,7 +2878,7 @@ fn format_row(
                 .map(|(w, n)| waiting_why(w, n, now_ms, &clock.tz));
             // What the worker is doing right now, whole: NOW cuts it to fit.
             let doing = l
-                .filter(|l| l.running())
+                .filter(|l| l.running() && !l.waiting())
                 .and_then(|l| l.activity.clone())
                 .filter(|a| !a.is_empty());
             doing
@@ -3323,23 +3334,32 @@ fn running_why(
 /// "waiting on its own background work" — while shells it started still
 /// run ([`bg_shells::Watch`]). Claude Code wakes it when one ends, so it is
 /// asleep, not ended: nothing to land, nobody to wake. Oldest first.
+///
+/// A worker whose notice says it waits ([`SubagentRow::waiting`],
+/// giverny#563) is asleep in any session, manager or not, on the shells
+/// known of it or on none named: Claude Code's word is enough.
 fn asleep_on<'s>(
     row: &PaneRow<'_, SubagentRow>,
     shells: &'s Shells,
     now_ms: u64,
 ) -> Option<&'s [bg_shells::Shell]> {
     let l = row.live?;
+    let own = shells.get(&l.id).map_or(&[][..], Vec::as_slice);
+    if l.waiting() {
+        return Some(own);
+    }
     match unworked(row, now_ms) {
         Some(Unworked::Finished {
             how: "finished", ..
         }) => {}
         _ => return None,
     }
-    shells
-        .get(&l.id)
-        .map(Vec::as_slice)
-        .filter(|s| !s.is_empty())
+    Some(own).filter(|s| !s.is_empty())
 }
+
+/// What a waiting worker is drawn waiting on when no shell or command of
+/// its own is known (giverny#563): Claude Code's own words.
+const OWN_WORK: &str = "its background work";
 
 /// NOW's state word for a worker whose turn ended while work of its own
 /// runs on (giverny#476, giverny#571): Claude Code's "waiting on its own
@@ -3454,7 +3474,11 @@ fn asleep_now(
     waiting: Option<(u64, Option<&str>)>,
     now_ms: u64,
 ) -> String {
-    let mut base = format!("{WAITING_WORD} · {}", bg_shells::named(shells, now_ms));
+    let what = match bg_shells::named(shells, now_ms) {
+        n if n.is_empty() => OWN_WORK.to_string(),
+        n => n,
+    };
+    let mut base = format!("{WAITING_WORD} · {what}");
     let waking = shells.iter().filter(|s| wakes(s)).count();
     if waking > 0 {
         let when = if waking == 1 { "it ends" } else { "one ends" };
@@ -3493,6 +3517,12 @@ fn asleep_why(
         })
         .collect();
     let what = "its own background work runs";
+    if shells.is_empty() {
+        return format!(
+            "its worker is waiting{since}: its turn ended while {what}, Claude Code says. \
+             Claude Code wakes it when that work ends; nothing to land yet"
+        );
+    }
     let waking = shells.iter().filter(|s| wakes(s)).count();
     let wake = match waking {
         0 => "Claude Code does not wake it when that ends: the command runs on by itself",
@@ -5115,6 +5145,46 @@ mod tests {
         // A click on it is any worker's: its own id and transcript.
         assert_eq!(t.lines[1].click.agent_id.as_deref(), Some("c1"));
         assert_eq!(t.lines[2].click.stage, Stage::Done);
+    }
+
+    /// giverny#563: a worker whose notice says it waits on its own
+    /// background work is Running and waiting in any session, a manager's
+    /// or not, with no shell or command of its own known: Claude Code's
+    /// word is enough. Its last tool call is not drawn as work going on.
+    #[test]
+    fn a_worker_waiting_by_its_notice_reads_waiting_in_any_session() {
+        let mut rows = family(&[("w1", "running", 0, None)]);
+        rows[0].activity = Some("Monitor: tail -F pass.log".into());
+        rows[0].waiting_ms = Some(T0 - 60_000);
+        assert!(rows[0].waiting());
+        let t = build_open(None, &rows, T0);
+        let w1 = &t.lines[0];
+        assert_eq!(w1.stage, Stage::Running);
+        assert_eq!(kind_word(w1), "Subagent");
+        assert_eq!(w1.now, "waiting · its background work");
+        assert!(w1.click.asleep);
+        let tip = w1.tip();
+        assert!(tip.contains("its worker is waiting since"), "{tip}");
+        assert!(tip.contains("wakes it when that work ends"), "{tip}");
+        assert!(!tip.contains("tail -F"), "{tip}");
+        // Nothing to land: it is not done.
+        let f = feed(&format!(
+            r#"{{"version":1,"session":"s","rows":[
+              {{"key":"p926","stage":"running","title":"Sell 24h refit","started":{},
+                "agent_id":"w1"}}]}}"#,
+            T0 - 600_000
+        ));
+        let chores = chores(
+            Drawn::Every,
+            Some(&f),
+            &rows,
+            &Logs::new(),
+            &Shells::new(),
+            T0,
+        );
+        assert!(chores.is_empty(), "{chores:?}");
+        let t = build_open(Some(&f), &rows, T0);
+        assert_eq!(t.lines[0].now, "waiting · its background work");
     }
 
     /// giverny#571: the leftmost word says what a row is — `Cmd` for a

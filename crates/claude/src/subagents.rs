@@ -775,6 +775,32 @@ pub struct Completion {
     pub at_ms: u64,
     /// `<summary>`: `Agent "…" finished`.
     pub summary: Option<String>,
+    /// Not a landing (giverny#563): Claude Code wrote it as the worker
+    /// ended its turn with background work of its own still running —
+    /// `<status>completed</status>`, yet "is waiting on its own background
+    /// work", "may resume on its own when that work completes". It wakes
+    /// the worker when that work ends, and the worker notifies again.
+    #[serde(default)]
+    pub waiting: bool,
+}
+
+/// The words Claude Code's notification says a worker waits with
+/// (2.1.3xx): the `<summary>` (`Agent "…" is waiting on its own background
+/// work`) and the `<note>` (`This agent stopped with background work of its
+/// own still running.`). Either marks it [`Completion::waiting`].
+const WAITING_WORDS: [&str; 2] = [
+    "waiting on its own background work",
+    "background work of its own still running",
+];
+
+/// A notification `body` that says its worker waits on its own background
+/// work ([`Completion::waiting`]): only its `<summary>` and `<note>` are
+/// read, never the worker's own report in `<result>`.
+fn says_waiting(body: &str) -> bool {
+    [tag(body, "summary"), tag(body, "note")]
+        .into_iter()
+        .flatten()
+        .any(|t| WAITING_WORDS.iter().any(|w| t.contains(w)))
 }
 
 /// Pull `<tag>…</tag>` out of `text`.
@@ -819,12 +845,14 @@ fn completion_in_line(line: &str) -> Option<(String, Completion)> {
         .and_then(Outcome::parse)
         .unwrap_or(Outcome::Unknown);
     let summary = tag(body, "summary").map(str::to_string);
+    let waiting = outcome == Outcome::Completed && says_waiting(body);
     Some((
         id,
         Completion {
             outcome,
             at_ms,
             summary,
+            waiting,
         },
     ))
 }
@@ -848,6 +876,7 @@ fn foreground_result(line: &str) -> Option<(String, Completion)> {
             outcome,
             at_ms: as_millis(&v, "timestamp")?,
             summary: None,
+            waiting: false,
         },
     ))
 }
@@ -1047,6 +1076,12 @@ pub struct SubagentRow {
     /// leaving it, and while one lists it the disk does not end it.
     #[serde(default)]
     pub listed_ms: Option<u64>,
+    /// Running, its turn ended at this time with background work of its
+    /// own still running (giverny#563): Claude Code's "waiting on its own
+    /// background work" ([`Completion::waiting`]). It wakes the worker when
+    /// that work ends; `None` again once it writes a turn after, or ends.
+    #[serde(default)]
+    pub waiting_ms: Option<u64>,
 }
 
 impl SubagentRow {
@@ -1072,6 +1107,7 @@ impl SubagentRow {
             parent_id: None,
             depth: None,
             listed_ms: None,
+            waiting_ms: None,
         }
     }
 
@@ -1201,6 +1237,7 @@ impl SubagentRow {
             self.ended_ms = Some(at_ms);
         }
         self.activity = None;
+        self.waiting_ms = None;
     }
 
     fn revive(&mut self) {
@@ -1208,6 +1245,23 @@ impl SubagentRow {
         self.outcome = None;
         self.ended_ms = None;
         self.summary = None;
+        self.waiting_ms = None;
+    }
+
+    /// Its turn ended, at `at_ms`, with background work of its own still
+    /// running (giverny#563): not done, waiting. A Done row from the meta's
+    /// `finished` (the moment before the notice) runs again on its clock.
+    fn mark_waiting(&mut self, at_ms: u64) {
+        if self.stage == Stage::Done {
+            self.revive();
+        }
+        self.waiting_ms = Some(at_ms);
+    }
+
+    /// Waiting on its own background work ([`SubagentRow::waiting_ms`]):
+    /// Running, but no turn of its own going.
+    pub fn waiting(&self) -> bool {
+        self.stage == Stage::Running && self.waiting_ms.is_some()
     }
 
     fn fill_meta(&mut self, meta: AgentMeta) {
@@ -1794,11 +1848,18 @@ impl Tracker {
                 outcome: Outcome::Unknown,
                 at_ms,
                 summary: None,
+                waiting: false,
             });
         let landing = notified
             .filter(|c| is_finished(c, alive_ms))
             .cloned()
             .or_else(|| finished.filter(|f| is_finished(f, alive_ms)));
+        // A notice that it waits on its own background work is no landing
+        // (giverny#563): it runs on, and Claude Code wakes it when that
+        // work ends. Its meta says `finished` all the same, so the notice
+        // wins over the meta.
+        let waiting = landing.as_ref().filter(|l| l.waiting).map(|l| l.at_ms);
+        let landing = landing.filter(|l| !l.waiting);
         let landed = landing.is_some();
         // A worker new to us is Done when landed; else it has run since its
         // landing (messaged again) or has none yet: Running, until the
@@ -1850,6 +1911,11 @@ impl Tracker {
                 row.summary = l.summary;
             }
             return;
+        }
+        match waiting {
+            Some(at) => row.mark_waiting(at),
+            // A turn since its notice: woken, working again.
+            None => row.waiting_ms = None,
         }
         let listed = row
             .listed_ms
@@ -2135,6 +2201,102 @@ mod tests {
         assert_eq!(r.ended_ms, Some(t0 + 6030));
     }
 
+    /// The notice Claude Code 2.1.3xx writes as a worker ends its turn with
+    /// background work of its own still running (giverny#563, poly#926).
+    fn waiting_lines(id: &str, ms: u64) -> String {
+        let text = format!(
+            "<task-notification>\n<task-id>{id}</task-id>\n<status>completed</status>\n<summary>Agent \"x\" is waiting on its own background work</summary>\n<note>This agent stopped with background work of its own still running. It may resume on its own when that work completes or reports, and the same task-id notifies again if it does; the result below may be interim.</note>\n<result>Still waiting.</result>\n</task-notification>"
+        );
+        [
+            serde_json::json!({"type": "queue-operation", "operation": "enqueue", "timestamp": iso(ms), "content": text}),
+            serde_json::json!({"type": "user", "timestamp": iso(ms + 30), "message": {"role": "user", "content": text}}),
+        ]
+        .iter()
+        .map(|v| v.to_string() + "\n")
+        .collect()
+    }
+
+    #[test]
+    fn a_notice_of_waiting_is_read_as_such() {
+        let (_, _, parent) = layout("waiting-notice", "s1");
+        append(&parent, &waiting_lines("a1", 1_000_000));
+        append(&parent, &notification_lines("a2", "completed", 1_000_000));
+        let got = read_completions(&parent);
+        assert!(got["a1"].waiting);
+        assert_eq!(got["a1"].outcome, Outcome::Completed);
+        assert!(!got["a2"].waiting, "a plain finish is a landing");
+        // Only the summary and note count: a report that says the words
+        // is no wait.
+        let body = "<summary>Agent \"x\" finished</summary><result>was waiting on its own background work</result>";
+        assert!(!says_waiting(body));
+    }
+
+    #[test]
+    fn a_worker_waiting_on_its_own_background_work_runs_on() {
+        // poly#926: the worker ended its turn with a `giverny-manage run`
+        // and a Monitor of its own still running. Claude Code wrote
+        // `finished` into its meta and a `completed` notice, but one that
+        // says it waits; the row read Done.
+        let (config, subs, parent) = layout("disk-waiting", "s1");
+        let t0 = now() - 60_000;
+        spawn(&subs, "a1", t0);
+        let mut t = Tracker::new(Some(config));
+        t.set_session("s1");
+        let host = Some(t0 - 600_000);
+        t.refresh(host, now());
+        meta(&subs, "a1", true, "");
+        append(&parent, &waiting_lines("a1", t0 + 6000));
+        t.refresh(host, now());
+        let r = t.get("a1").unwrap();
+        assert!(r.running(), "waiting is not done");
+        assert!(r.waiting());
+        assert_eq!(r.waiting_ms, Some(t0 + 6030));
+        assert_eq!(r.outcome, None);
+        assert_eq!(r.started_ms, Some(t0), "its clock runs on from its start");
+
+        // Its work ends and Claude Code wakes it: it works again.
+        let woke = now() + 5_000;
+        append(&agent_transcript(&subs, "a1"), &turn(woke, "cat pass.log"));
+        t.refresh(host, now());
+        let r = t.get("a1").unwrap();
+        assert!(r.running());
+        assert!(!r.waiting(), "a turn since its notice: working");
+        assert_eq!(r.started_ms, Some(t0));
+
+        // It hands back: done.
+        append(
+            &parent,
+            &notification_lines("a1", "completed", woke + 3_000),
+        );
+        t.refresh(host, now());
+        let r = t.get("a1").unwrap();
+        assert!(!r.running());
+        assert!(!r.waiting());
+        assert_eq!(r.outcome, Some(Outcome::Completed));
+    }
+
+    #[test]
+    fn a_row_done_from_its_meta_waits_once_the_notice_says_so() {
+        // The meta's `finished` comes a moment before the notice: Done for
+        // that moment, then Running again on the same clock.
+        let (config, subs, parent) = layout("disk-waiting-meta", "s1");
+        let t0 = now() - 60_000;
+        spawn(&subs, "a1", t0);
+        let mut t = Tracker::new(Some(config));
+        t.set_session("s1");
+        let host = Some(t0 - 600_000);
+        t.refresh(host, now());
+        meta(&subs, "a1", true, "");
+        t.refresh(host, now());
+        assert!(!t.get("a1").unwrap().running());
+        append(&parent, &waiting_lines("a1", t0 + 6000));
+        t.refresh(host, now());
+        let r = t.get("a1").unwrap();
+        assert!(r.waiting());
+        assert_eq!(r.ended_ms, None);
+        assert_eq!(r.started_ms, Some(t0));
+    }
+
     #[test]
     fn a_finished_meta_lands_it_before_its_notification() {
         let (config, subs, parent) = layout("disk-finished", "s1");
@@ -2331,6 +2493,7 @@ mod tests {
             outcome: Outcome::Completed,
             at_ms: T0,
             summary: None,
+            waiting: false,
         };
         assert!(is_finished(&c, Some(T0 - 5000)));
         assert!(is_finished(&c, Some(T0 + 500)), "within slack");

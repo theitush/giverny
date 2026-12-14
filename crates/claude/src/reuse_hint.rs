@@ -201,12 +201,14 @@ pub fn hint(spawn: &Spawn, env: &Env) -> Option<String> {
     if fits.is_empty() {
         return None;
     }
-    // A worker killed, stopped or failed is not idle, whatever its meta.
+    // A worker killed, stopped or failed is not idle, whatever its meta;
+    // nor one waiting on its own background work (giverny#563), which
+    // Claude Code wakes when that ends.
     let landings = subagents::read_completions_tail(transcript, LANDINGS_TAIL);
     fits.retain(|f| {
-        landings
-            .get(&f.agent)
-            .is_none_or(|c| matches!(c.outcome, Outcome::Completed | Outcome::Unknown))
+        landings.get(&f.agent).is_none_or(|c| {
+            matches!(c.outcome, Outcome::Completed | Outcome::Unknown) && !c.waiting
+        })
     });
     fits.sort_by(|a, b| {
         b.task
