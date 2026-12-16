@@ -348,7 +348,7 @@ pub fn offered_for(settings_path: &Path, warm: &[PathBuf]) -> Offer {
 pub struct Plan {
     /// Write the marketplace directory.
     pub write_dir: bool,
-    /// Remove it.
+    /// Remove it: the switch is off.
     pub remove_dir: bool,
     /// Per account, in order: the keys on, off, or left as they are
     /// (`None`, an account not decided yet).
@@ -369,6 +369,13 @@ impl Plan {
 /// exactly as it is — keys and the directory they point at — so a working
 /// WSL account's settings do not flap on every start while its
 /// distribution boots (giverny#546). Off decides for every account.
+///
+/// The directory goes only with the switch, never because no account takes
+/// the plugin now: before a cold WSL answers, the accounts known are the
+/// empty Windows fallback or a WSL one whose settings cannot be read, each a
+/// plain no. Removing it then left a claude started before it was written
+/// back with no plugin for its whole life, `/clear` included: no ETA asks,
+/// no manage skill (giverny#582). One no account names does nothing.
 pub fn plan(native: bool, enable: bool, accounts: &[(bool, Offer)]) -> Plan {
     let keys: Vec<Option<bool>> = accounts
         .iter()
@@ -380,10 +387,9 @@ pub fn plan(native: bool, enable: bool, accounts: &[(bool, Offer)]) -> Plan {
         })
         .collect();
     let write_dir = enable && (native || keys.contains(&Some(true)));
-    let undecided = keys.iter().any(Option::is_none);
     Plan {
         write_dir,
-        remove_dir: !write_dir && !undecided,
+        remove_dir: !enable,
         keys,
     }
 }
@@ -804,10 +810,10 @@ mod tests {
         assert_eq!(p.keys, vec![Some(true), None, Some(false)]);
         assert!(p.write_dir && !p.remove_dir);
 
-        // Decided, none takes it: the directory goes.
+        // Decided, none takes it: no keys, but the directory stays.
         let p = plan(false, true, &[(true, No), (false, Yes)]);
         assert_eq!(p.keys, vec![Some(false), Some(false)]);
-        assert!(!p.write_dir && p.remove_dir && !p.waiting());
+        assert!(!p.write_dir && !p.remove_dir && !p.waiting());
 
         // Off is off, undecided or not.
         let p = plan(false, false, &[(true, Undecided)]);
@@ -817,6 +823,24 @@ mod tests {
         // Unix: the directory is written with the switch on, as before.
         let p = plan(true, true, &[(false, Yes)]);
         assert!(p.write_dir && p.keys == vec![Some(false)]);
+    }
+
+    /// A start before WSL answers knows no account that takes the plugin:
+    /// the directory stays for a claude starting meanwhile, and goes only
+    /// with the switch (giverny#582).
+    #[test]
+    fn a_cold_start_leaves_the_directory() {
+        use Offer::*;
+        for accounts in [
+            vec![],            // none found
+            vec![(false, No)], // the Windows fallback, or settings not read
+            vec![(true, No)],  // a Windows account with our hooks
+            vec![(false, No), (true, Undecided)],
+        ] {
+            let on = plan(false, true, &accounts);
+            assert!(!on.write_dir && !on.remove_dir, "{accounts:?}: {on:?}");
+            assert!(plan(false, false, &accounts).remove_dir, "{accounts:?}");
+        }
     }
 
     /// A WSL account's launchers (the Windows build's) run the Linux
