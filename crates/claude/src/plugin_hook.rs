@@ -9,7 +9,8 @@
 //! back once while background shells of its own still run ([`handback`],
 //! giverny#478), and, with the manage skill in, its `PreToolUse` Agent
 //! hook, which holds a session's spawn of a worker once when an idle one of
-//! its own could be reused ([`crate::reuse_hint`], giverny#580) and nudges a session
+//! its own could be reused ([`crate::reuse_hint`], giverny#580), and its message
+//! to a worker over the reuse limit ([`crate::send_hold`], giverny#584), and nudges a session
 //! that is no manager toward the skill when a subagent it starts looks like
 //! task work ([`crate::manage_hint`], giverny#358), and the plugin's
 //! `UserPromptSubmit` hook, which sends a prompt that asks to manage to the
@@ -1020,7 +1021,7 @@ pub fn main() -> i32 {
             &spawn,
             &crate::reuse_hint::Env {
                 feeds: &feeds,
-                config: None,
+                config: crate::reuse_hint::config_beside(&feeds).as_deref(),
                 probe: &crate::bg_shells::System,
                 now: manage::now_ms(),
             },
@@ -1030,6 +1031,26 @@ pub fn main() -> i32 {
             println!("{}", deny(&all.join("\n\n")));
         } else if let Some(nudge) = nudge {
             println!("{}", crate::manage_hint::pre_context(nudge));
+        }
+        return 0;
+    }
+    // Its own message to a worker of its: held once when the worker is over
+    // the reuse limit, its context told while it is at work (giverny#584).
+    if let Some(send) = crate::send_hold::send_of(&input) {
+        let feeds = crate::feed::feed_dir();
+        let said = crate::send_hold::look(
+            &send,
+            &crate::reuse_hint::Env {
+                feeds: &feeds,
+                config: crate::reuse_hint::config_beside(&feeds).as_deref(),
+                probe: &crate::bg_shells::System,
+                now: manage::now_ms(),
+            },
+        );
+        match said {
+            Some(crate::send_hold::Say::Hold(why)) => println!("{}", deny(&why)),
+            Some(crate::send_hold::Say::Tell(said)) => println!("{}", pre_context(&said)),
+            None => {}
         }
         return 0;
     }
