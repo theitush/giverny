@@ -136,13 +136,7 @@ pub fn hint(spawn: &Spawn, env: &Env) -> Option<String> {
     let project = transcript.parent()?;
     let manager = crate::managers::is_manager(env.feeds, &spawn.session, Some(transcript));
     let doc = manager_doc(env.feeds, &spawn.session);
-    let mut sessions = doc
-        .as_ref()
-        .map(crate::continuation::ids)
-        .unwrap_or_default();
-    if !sessions.contains(&spawn.session) {
-        sessions.insert(0, spawn.session.clone());
-    }
+    let sessions = sessions_of(doc.as_ref(), &spawn.session);
     // The session's own finished workers, newest first.
     let mut finished: Vec<(String, PathBuf, subagents::AgentMeta, u64)> = Vec::new();
     for s in &sessions {
@@ -225,8 +219,25 @@ pub fn hint(spawn: &Spawn, env: &Env) -> Option<String> {
     Some(notice(best, max, new_task.as_deref()))
 }
 
+/// `session` and the earlier ones its manager feed `doc` continues, whose
+/// workers are its own.
+pub(crate) fn sessions_of(doc: Option<&Value>, session: &str) -> Vec<String> {
+    let mut sessions = doc.map(crate::continuation::ids).unwrap_or_default();
+    if !sessions.iter().any(|s| s == session) {
+        sessions.insert(0, session.to_string());
+    }
+    sessions
+}
+
+/// The `config.toml` beside the feed dir: the app's own, the Windows app's
+/// for its WSL tabs. `None`, Giverny's own, when there is none.
+pub fn config_beside(feeds: &Path) -> Option<PathBuf> {
+    let file = feeds.parent()?.join("config.toml");
+    file.is_file().then_some(file)
+}
+
 /// The session's manager feed, when this writer wrote it.
-fn manager_doc(feeds: &Path, session: &str) -> Option<Value> {
+pub(crate) fn manager_doc(feeds: &Path, session: &str) -> Option<Value> {
     let doc: Value =
         serde_json::from_slice(&std::fs::read(crate::manage::file_for(feeds, session)).ok()?)
             .ok()?;
@@ -235,7 +246,7 @@ fn manager_doc(feeds: &Path, session: &str) -> Option<Value> {
 
 /// Whether anything of worker `agent` still runs: a background call, a
 /// background shell, a `run` its call started.
-fn runs(env: &Env, sessions: &[String], agent: &str) -> bool {
+pub(crate) fn runs(env: &Env, sessions: &[String], agent: &str) -> bool {
     let runs_dir = crate::run_live::runs_dir(&crate::resources::ledger_path(env.feeds));
     sessions.iter().any(|s| {
         crate::calls::agent_running(env.feeds, s, agent)
@@ -250,7 +261,11 @@ fn runs(env: &Env, sessions: &[String], agent: &str) -> bool {
 
 /// The tasks worker `agent` worked on: its manager rows' keys, else the
 /// key its spawn description starts with (`580-land: …`).
-fn worker_tasks(doc: Option<&Value>, agent: &str, description: Option<&str>) -> Vec<String> {
+pub(crate) fn worker_tasks(
+    doc: Option<&Value>,
+    agent: &str,
+    description: Option<&str>,
+) -> Vec<String> {
     let mut keys: Vec<String> = doc
         .and_then(|d| d.get("rows"))
         .and_then(Value::as_array)
@@ -515,7 +530,7 @@ pub fn hold(spawn: &Spawn, env: &Env) -> Option<String> {
     if !crate::manage_hint::is_worker(spawn) {
         return None;
     }
-    let file = held_path(env.feeds, &spawn.session)?;
+    let file = session_file(env.feeds, DIR, &spawn.session)?;
     let key = spawn_key(spawn);
     let mut held: Vec<String> = std::fs::read(&file)
         .ok()
@@ -537,11 +552,10 @@ pub fn hold(spawn: &Spawn, env: &Env) -> Option<String> {
     Some(why)
 }
 
-/// `<feeds>/reuse-hint/<session>.json`; `None` for an id unfit for a file
-/// name.
-fn held_path(feeds: &Path, session: &str) -> Option<PathBuf> {
+/// `<feeds>/<dir>/<session>.json`; `None` for an id unfit for a file name.
+pub(crate) fn session_file(feeds: &Path, dir: &str, session: &str) -> Option<PathBuf> {
     let safe = !session.is_empty() && !session.contains(['/', '\\']) && !session.starts_with('.');
-    safe.then(|| feeds.join(DIR).join(format!("{session}.json")))
+    safe.then(|| feeds.join(dir).join(format!("{session}.json")))
 }
 
 fn keep_held(file: &Path, held: &[String]) -> std::io::Result<()> {

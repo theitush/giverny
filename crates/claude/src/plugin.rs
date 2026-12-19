@@ -163,8 +163,9 @@ fn wrapper(exes: &[String], sub: &str) -> String {
 /// to that skill ([`crate::manage_trigger`]) and a `PreToolUse` hook on the
 /// `Agent` tool (`Task` in older Claude Code) that nudges a session toward
 /// the skill when a subagent it starts looks like task work
-/// ([`crate::manage_hint`], giverny#358). With the skill off both go: they
-/// would point at a skill that is not there.
+/// ([`crate::manage_hint`], giverny#358), also run on `SendMessage`, to hold
+/// new work for a heavy worker once ([`crate::send_hold`], giverny#584).
+/// With the skill off all go: they would point at a skill that is not there.
 ///
 /// The same launcher is a `SessionStart` hook too, on every source (startup,
 /// resume, clear, compact): with `management_panel.ask_names` on
@@ -194,6 +195,12 @@ fn wrapper(exes: &[String], sub: &str) -> String {
 /// ([`crate::plugin_hook::handback`], giverny#478).
 pub const PRE_MATCHER: &str = "Bash|Monitor|Edit|Write|MultiEdit|NotebookEdit|SubagentHandback";
 
+/// The tools it sees only with the manage skill in: a subagent's spawn
+/// (`Task` in older Claude Code; [`crate::manage_hint`],
+/// [`crate::reuse_hint`]) and a message to one ([`crate::send_hold`],
+/// giverny#584).
+pub const SKILL_MATCHER: &str = "Agent|Task|SendMessage";
+
 /// The hooks module `hooks.json` names, beside it: [`crate::view_ask::MODULE`].
 pub const OPEN_MODULE: &str = "open.tsx";
 
@@ -216,7 +223,7 @@ fn session_hooks(skill: bool) -> Value {
         hooks["UserPromptSubmit"] = json!([{ "hooks": hook() }]);
         hooks["PreToolUse"] = json!([
             { "matcher": PRE_MATCHER, "hooks": hook() },
-            { "matcher": "Agent|Task", "hooks": hook() }
+            { "matcher": SKILL_MATCHER, "hooks": hook() }
         ]);
     }
     json!({
