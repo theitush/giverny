@@ -186,11 +186,13 @@ fn wrapper(exes: &[String], sub: &str) -> String {
 /// sessions started after the `hooks.json` that names it was written.
 /// The tools the `PreToolUse` guard sees: Bash, for the cap
 /// ([`crate::bash_guard`]) and for reaching into another session's work,
+/// `Monitor`, whose command is a row of the panel as a Bash call's is
+/// ([`crate::calls`], giverny#583),
 /// and the editing tools, for its worktrees ([`crate::reach_guard`],
 /// giverny#415), and a subagent's report tool, held back once while a task
 /// worker's own background shells still run
 /// ([`crate::plugin_hook::handback`], giverny#478).
-pub const PRE_MATCHER: &str = "Bash|Edit|Write|MultiEdit|NotebookEdit|SubagentHandback";
+pub const PRE_MATCHER: &str = "Bash|Monitor|Edit|Write|MultiEdit|NotebookEdit|SubagentHandback";
 
 /// The hooks module `hooks.json` names, beside it: [`crate::view_ask::MODULE`].
 pub const OPEN_MODULE: &str = "open.tsx";

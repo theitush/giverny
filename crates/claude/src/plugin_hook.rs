@@ -802,7 +802,8 @@ fn context_reply(event: &str, contexts: &[Option<&str>]) -> Option<String> {
     })
 }
 
-/// A `PreToolUse` Bash call, for the panel (giverny#562): recorded, or held
+/// A `PreToolUse` Bash or `Monitor` call, for the panel (giverny#562,
+/// giverny#583): recorded, or held
 /// back once (the deny reply) when it runs on with no estimate. Only in a
 /// Giverny tab, whose pane shows it.
 fn calls_pre(input: &str, feeds: &Path) -> Option<String> {
@@ -812,7 +813,13 @@ fn calls_pre(input: &str, feeds: &Path) -> Option<String> {
     }
     let ask = crate::calls::ask_on(feeds);
     match crate::calls::pre(feeds, &pre, manage::now_ms(), ask) {
-        crate::calls::Verdict::Hold(why) => Some(deny(&why)),
+        crate::calls::Verdict::Hold(why) => {
+            // It has said what detaching costs: no reminder on the retry.
+            if crate::calls::detaching(&pre).is_some() {
+                crate::escapes::mark_told(feeds, &pre.session, "detach");
+            }
+            Some(deny(&why))
+        }
         crate::calls::Verdict::Run => None,
     }
 }
@@ -846,7 +853,7 @@ pub fn main() -> i32 {
             crate::names::keep_title(&feeds, &payload);
         }
         // Its foreground calls ended with its turn (giverny#562).
-        crate::calls::turn_ended(&feeds, &stop.session, None);
+        crate::calls::turn_ended(&feeds, &stop.session, None, manage::now_ms());
         let probe = crate::strays::System;
         crate::strays::stop(&stop, &feeds, manage::now_ms(), &probe, in_giverny_tab);
         return 0;
@@ -860,7 +867,7 @@ pub fn main() -> i32 {
         // now, so the manager hears of it with its task (giverny#476).
         backfill(&stop, &feeds, now);
         // Its foreground calls ended with its turn (giverny#562).
-        crate::calls::turn_ended(&feeds, &stop.session, Some(&stop.agent_id));
+        crate::calls::turn_ended(&feeds, &stop.session, Some(&stop.agent_id), now);
         if let Some(out) = crate::leftovers::subagent_stop(&stop, &feeds, now, in_giverny_tab) {
             println!("{out}");
             return 0;

@@ -102,6 +102,13 @@ pub struct Live {
 pub trait Probe {
     /// One look at each of `session`'s `shells`, in order.
     fn look(&self, session: &str, shells: &[Shell]) -> Vec<Found>;
+
+    /// The pid of `session`'s running shell for exactly `cmd`, none of
+    /// `taken`: how a `Monitor`'s is found, whose output goes to a socket,
+    /// not a file (giverny#583).
+    fn wrapper(&self, _session: &str, _cmd: &str, _taken: &[u32]) -> Option<u32> {
+        None
+    }
 }
 
 /// The real look: on Linux, `/proc` for the processes holding each shell's
@@ -112,6 +119,17 @@ impl Probe for System {
     fn look(&self, session: &str, shells: &[Shell]) -> Vec<Found> {
         look_proc(session, shells)
     }
+
+    #[cfg(target_os = "linux")]
+    fn wrapper(&self, session: &str, cmd: &str, taken: &[u32]) -> Option<u32> {
+        use crate::worker_pids::{Machine, Source};
+        crate::session_use::proc_table(4)
+            .iter()
+            .filter(|p| !taken.contains(&p.pid) && wrapper_of(p.pid, cmd))
+            .filter(|p| Machine.session_of(p.pid).is_some_and(|(s, _)| s == session))
+            .max_by_key(|p| p.start)
+            .map(|p| p.pid)
+    }
 }
 
 /// The processes holding each shell's output file, and the one top among
@@ -119,8 +137,8 @@ impl Probe for System {
 /// ancestors (the claude that runs it, which may be reading the file) are
 /// not the shell's.
 #[cfg(target_os = "linux")]
-fn look_proc(session: &str, shells: &[Shell]) -> Vec<Found> {
-    let Some(held) = holders_proc(session, shells) else {
+fn look_proc(_session: &str, shells: &[Shell]) -> Vec<Found> {
+    let Some(held) = holders_proc(shells) else {
         return vec![Found::default(); shells.len()];
     };
     shells
@@ -151,8 +169,19 @@ fn look_proc(session: &str, shells: &[Shell]) -> Vec<Found> {
         .collect()
 }
 
+/// How a shell's output file's path ends. The folder above is a session's,
+/// but not always the one the shell is recorded under: a session resumed as
+/// another keeps writing under the id its claude started with (Claude Code
+/// 2.1.353), so a shell looked for under its session's own was taken to have
+/// ended as it started, its row gone with it (giverny#583). The shell's id
+/// alone names it.
+#[cfg(target_os = "linux")]
+fn output_tail(id: &str) -> String {
+    format!("/tasks/{id}.output")
+}
+
 /// One look at `/proc`: for each shell, the processes holding its output
-/// file (`…/<session>/tasks/<id>.output`), each with its start (clock
+/// file (`…/tasks/<id>.output`, [`output_tail`]), each with its start (clock
 /// ticks after boot), and every process's parent. `None` when `/proc`
 /// could not be read.
 #[cfg(target_os = "linux")]
@@ -162,7 +191,7 @@ struct Held {
 }
 
 #[cfg(target_os = "linux")]
-fn holders_proc(session: &str, shells: &[Shell]) -> Option<Held> {
+fn holders_proc(shells: &[Shell]) -> Option<Held> {
     use std::collections::HashSet;
     if shells.is_empty() {
         return Some(Held {
@@ -184,10 +213,7 @@ fn holders_proc(session: &str, shells: &[Shell]) -> Option<Held> {
             _ => break,
         }
     }
-    let wanted: Vec<String> = shells
-        .iter()
-        .map(|s| format!("/{session}/tasks/{}.output", s.id))
-        .collect();
+    let wanted: Vec<String> = shells.iter().map(|s| output_tail(&s.id)).collect();
     let mut pids: Vec<Vec<(u32, u64)>> = vec![Vec::new(); shells.len()];
     for p in &table {
         if mine.contains(&p.pid) {
@@ -952,8 +978,8 @@ pub trait Holders {
 
 impl Holders for System {
     #[cfg(target_os = "linux")]
-    fn holders(&self, session: &str, shells: &[Shell]) -> Option<Vec<Pids>> {
-        holders_proc(session, shells).map(|h| h.pids)
+    fn holders(&self, _session: &str, shells: &[Shell]) -> Option<Vec<Pids>> {
+        holders_proc(shells).map(|h| h.pids)
     }
 
     /// The Windows app's shells run in WSL: who holds their files is what
@@ -1014,9 +1040,12 @@ fn wsl_holders(session: &str, shells: &[Shell]) -> Option<Vec<Pids>> {
     let mut young = false;
     for sh in shells {
         let first = *asked.entry(sh.id.clone()).or_insert(now);
+        // Under this session, or the one its claude started as (giverny#583).
+        let tail = format!("/{}", sh.id);
         let pids = r
             .held
-            .get(&format!("{session}/{}", sh.id))
+            .get(&format!("{session}{tail}"))
+            .or_else(|| r.held.iter().find(|(k, _)| k.ends_with(&tail)).map(|e| e.1))
             .cloned()
             .unwrap_or_default();
         young |= pids.is_empty() && now.duration_since(first) < WSL_FIRST_LOOK;
@@ -1152,6 +1181,35 @@ mod tests {
 
     /// A command is named past its setup and wrappers (giverny#476), and a
     /// `python -m` run by its module (giverny#564).
+    /// giverny#583: a resumed session's shells write under the id its claude
+    /// started with, not the session's own; the shell's id finds them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_resumed_sessions_shell_is_found_under_its_first_id() {
+        let d = std::env::temp_dir().join(format!("giverny-bg-583-{}", std::process::id()));
+        let tasks = d.join("first-id/tasks");
+        std::fs::create_dir_all(&tasks).unwrap();
+        let out = std::fs::File::create(tasks.join("b583x.output")).unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .stdout(out)
+            .spawn()
+            .unwrap();
+        let shell = |id: &str| Shell {
+            id: id.into(),
+            agent: String::new(),
+            task: String::new(),
+            cmd: "sleep 30".into(),
+            started_ms: 0,
+        };
+        let found = System.look("resumed-id", &[shell("b583x"), shell("583x")]);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(found[0].running, Some(true));
+        assert_eq!(found[1].running, Some(false), "a whole id only");
+    }
+
     #[test]
     fn a_command_is_named_past_its_setup() {
         let cases = [

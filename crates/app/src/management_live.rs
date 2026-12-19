@@ -815,6 +815,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&feeds);
     }
 
+    /// A command a plain session detached (giverny#583), once the sampler
+    /// put it on the session's calls: its table opens too.
+    #[test]
+    fn a_detached_command_gives_a_plain_session_its_table() {
+        let feeds = std::env::temp_dir().join(format!("giverny-ml-583-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&feeds);
+        std::fs::create_dir_all(feeds.join("calls")).unwrap();
+        let mut live = ManagementLive::in_memory();
+        live.session_started(TAB, Some("startup"), Some("s1"), None);
+        // Its call is over, kept a while to match what it left: no row.
+        let ended = r#"{"cmd":"nohup make &","started_ms":1,"ended_ms":2}"#;
+        let file = giverny_claude::calls::path(&feeds, "s1");
+        std::fs::write(&file, format!(r#"{{"ended":[{ended}]}}"#)).unwrap();
+        live.adopt_managers(&feeds);
+        assert!(live.tracker(TAB).is_none());
+        std::fs::write(
+            &file,
+            format!(
+                r#"{{"calls":[{{"id":"detached-9-0042","cmd":"make","started_ms":{},
+                    "timeout_ms":0,"background":true,"pid":42,"ticks":9}}],"ended":[{ended}]}}"#,
+                now_ms() - 8_000
+            ),
+        )
+        .unwrap();
+        live.adopt_managers(&feeds);
+        let t = live.shown(TAB).expect("a table, shown");
+        assert_eq!(t.session_id.as_deref(), Some("s1"));
+        let _ = std::fs::remove_dir_all(&feeds);
+    }
+
     /// giverny#581: the session's `SessionStart` never reached Giverny, so
     /// its tab never waited for a table; the scan that finds its claude in
     /// the tab stands in for it, and its run on the panel gives it one. A

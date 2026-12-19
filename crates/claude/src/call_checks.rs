@@ -505,7 +505,9 @@ pub fn check(
                 let found = judge(c, s, now);
                 changed = true;
                 let stray = c.bg_id.as_ref().is_some_and(|b| strays.contains(b));
-                if let Some(e) = found.filter(|e| !(stray && matches!(e, Event::Quiet { .. }))) {
+                // A monitor waits by design, up to its own deadline.
+                let hush = stray || c.monitor;
+                if let Some(e) = found.filter(|e| !(hush && matches!(e, Event::Quiet { .. }))) {
                     c.said.push(Said {
                         what: e,
                         main: false,
@@ -593,7 +595,16 @@ fn per_core(permille: u64) -> String {
 /// The call as a line names it: its command, its shell.
 fn named(c: &Call) -> String {
     let cmd = crate::strays::quote(calls::bare(&c.cmd));
-    format!("`{cmd}` (shell {})", calls::handle(c))
+    format!("`{cmd}` ({})", shell(c))
+}
+
+/// What it is known by: Claude Code's shell, or a detached command's pid
+/// (giverny#583), which `giverny-manage eta` takes the end of.
+fn shell(c: &Call) -> String {
+    match c.pid.filter(|_| c.detached()) {
+        Some(pid) => format!("detached, pid {pid}"),
+        None => format!("shell {}", calls::handle(c)),
+    }
 }
 
 /// Where its output is, as a line says it.
@@ -608,6 +619,8 @@ fn output(c: &Call) -> String {
 fn stop(c: &Call) -> String {
     let h = calls::handle(c);
     match c.pid {
+        // No shell of Claude Code's: its process alone.
+        Some(pid) if c.detached() => format!("`kill {pid}`"),
         Some(pid) => format!("`TaskStop {h}` (or `kill {pid}`)"),
         None => format!("`TaskStop {h}`"),
     }
@@ -713,7 +726,7 @@ fn watch_hint(c: &Call, now: u64) -> String {
         })
         .unwrap_or_default();
     let cmd = crate::strays::quote(calls::bare(&c.cmd));
-    let named = format!("`{cmd}` (shell {}{left})", calls::handle(c));
+    let named = format!("`{cmd}` ({}{left})", shell(c));
     let what = match &c.agent {
         Some(a) => format!("your subagent {a}'s command {named}"),
         None => format!("your command {named}"),
@@ -780,6 +793,7 @@ mod tests {
             cwd: Some("/w".into()),
             background: true,
             timeout_ms: calls::DEFAULT_TIMEOUT_MS,
+            monitor: false,
         };
         assert_eq!(calls::pre(d, &p, T0, false), calls::Verdict::Run);
         calls::edit(d, "s1", |doc| {
@@ -927,8 +941,7 @@ mod tests {
             ticks: None,
             log: None,
             looked_ms: None,
-            said: Vec::new(),
-            health: None,
+            ..Call::default()
         };
         let mut far = c.clone();
         let mut small = c.clone();

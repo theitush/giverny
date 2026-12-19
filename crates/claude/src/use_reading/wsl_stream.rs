@@ -342,6 +342,9 @@ pub fn main(args: &[String]) -> i32 {
     sampler.tabs_seen.only = std::env::var(ONLY_TAB_ENV)
         .ok()
         .filter(|t| !t.trim().is_empty());
+    if let Some(caps) = &mut sampler.caps {
+        caps.only_tab(sampler.tabs_seen.only.clone());
+    }
     let mut out = std::io::stdout().lock();
     let mut next = std::time::Instant::now();
     loop {

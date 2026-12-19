@@ -486,6 +486,9 @@ pub struct Adopter {
     /// Heavy commands on no task's row (giverny#559): told to their
     /// session and its manager, never stopped.
     unrowed: crate::unrowed::Watch,
+    /// Commands that detached themselves from their claude (giverny#583):
+    /// put on the panel, never stopped.
+    detached: crate::detached::Watch,
     look: Option<crate::escapes::System>,
     /// Where the sweep's escapes are recorded for the sessions' hooks to
     /// tell: the feed dir of the app whose tabs these are. `None` for this
@@ -603,11 +606,41 @@ impl Adopter {
     #[cfg(not(target_os = "linux"))]
     pub fn tick(&mut self, _procs: &[Proc], _claudes: &HashSet<u32>) {}
 
+    /// Put each command that left its claude's tree on the panel
+    /// ([`crate::detached`], giverny#583), capped or not. `app` is the pass's
+    /// root. The ones on it now.
+    #[cfg(target_os = "linux")]
+    pub fn detached(
+        &mut self,
+        procs: &[Proc],
+        app: u32,
+        claudes: &HashSet<u32>,
+        runs: &HashSet<u32>,
+    ) -> Vec<crate::detached::Tree> {
+        let feeds = self.feeds.clone().unwrap_or_else(crate::feed::feed_dir);
+        let pass = crate::detached::Pass {
+            procs,
+            app,
+            claudes,
+            runs,
+            now_ms: crate::session_use::now_ms(),
+        };
+        self.detached.tick(&pass, &crate::detached::System, &feeds)
+    }
+
+    /// Follow detached commands of tab `only` alone (trying a sampler on a
+    /// tab of one's own).
+    pub fn only_tab(&mut self, only: Option<String>) {
+        self.detached.only = only;
+    }
+
     /// Find each claude's heavy commands on no task's row and record them
     /// for their sessions' hooks to tell ([`crate::unrowed`], giverny#559).
     /// `spent` is each process's CPU ticks since the last pass, `runs` every
-    /// process in a `run` scope, `agents` each worker's processes.
+    /// process in a `run` scope, `agents` each worker's processes,
+    /// `detached` what [`Adopter::detached`] found.
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     pub fn unrowed(
         &mut self,
         procs: &[Proc],
@@ -616,6 +649,7 @@ impl Adopter {
         claudes: &HashSet<u32>,
         runs: &HashSet<u32>,
         agents: &HashMap<String, HashSet<u32>>,
+        detached: &[crate::detached::Tree],
     ) {
         if self.state == State::Off {
             return;
@@ -628,6 +662,7 @@ impl Adopter {
             claudes,
             runs,
             agents,
+            detached,
             look,
             crate::session_use::now_ms(),
         );
