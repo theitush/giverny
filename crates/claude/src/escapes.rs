@@ -156,6 +156,23 @@ pub fn record(feed_dir: &Path, found: &[(String, Found)]) {
     }
 }
 
+/// Take it that the session was told of `kind` ([`crate::bash_guard`]'s):
+/// the hold on a detaching call says it already (giverny#583).
+pub fn mark_told(feed_dir: &Path, session: &str, kind: &str) {
+    if !safe(session) || std::fs::create_dir_all(feed_dir.join(DIR)).is_err() {
+        return;
+    }
+    let file = path(feed_dir, session);
+    let Ok(_lock) = Lock::take(&file) else {
+        return;
+    };
+    let mut doc = read(&file);
+    if !doc.told.iter().any(|t| t == kind) {
+        doc.told.push(kind.to_string());
+        let _ = manage::write(&file, &json!(doc));
+    }
+}
+
 /// The session's escapes found since it was last told, said once: on its
 /// next tool call or prompt. A `stat` when there is no file.
 pub fn deliver(feed_dir: &Path, session: &str) -> Option<String> {
@@ -225,6 +242,9 @@ pub struct Env {
     pub tab: Option<String>,
     pub claude: Option<u32>,
     pub session: Option<String>,
+    /// `GIVERNY_FEED_DIR`: the feed dir of the app whose tab it is, where
+    /// that is not this machine's own (a Windows app's tab in WSL).
+    pub feeds: Option<String>,
 }
 
 impl Env {
@@ -239,6 +259,7 @@ impl Env {
                 continue;
             };
             match k {
+                "GIVERNY_FEED_DIR" if !v.is_empty() => e.feeds = Some(v.to_string()),
                 "GIVERNY_TAB_ID" => e.tab = Some(v.to_string()),
                 "CLAUDE_PID" => e.claude = v.trim().parse().ok(),
                 manage::SESSION_ENV => e.session = Some(v.to_string()),

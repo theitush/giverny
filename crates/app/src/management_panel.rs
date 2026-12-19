@@ -3419,7 +3419,11 @@ fn cmd_shells(shells: &Shells, rows: &[PaneRow<'_, SubagentRow>]) -> Shells {
         if list.iter().any(|s| bg_shells::gist(&s.cmd) == gist) {
             continue;
         }
-        let kind = if f.call { CALL_SHELL } else { CMD_SHELL };
+        let kind = if f.call && !f.call_detached {
+            CALL_SHELL
+        } else {
+            CMD_SHELL
+        };
         list.push(bg_shells::Shell {
             id: format!("{kind}{}", f.key),
             agent: agent.to_string(),
@@ -4963,8 +4967,7 @@ mod tests {
             ticks: None,
             log: None,
             looked_ms: None,
-            said: Vec::new(),
-            health: None,
+            ..Default::default()
         };
         let feed_of = |c: &Call| Feed {
             session: Some("s".into()),
@@ -5233,8 +5236,7 @@ mod tests {
                     ticks: None,
                     log: None,
                     looked_ms: None,
-                    said: Vec::new(),
-                    health: None,
+                    ..Default::default()
                 },
                 T0,
             )
@@ -5370,8 +5372,7 @@ mod tests {
                 ticks: None,
                 log: None,
                 looked_ms: None,
-                said: Vec::new(),
-                health: None,
+                ..Default::default()
             },
             T0,
         )

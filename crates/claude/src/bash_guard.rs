@@ -200,6 +200,9 @@ pub(crate) struct Segment {
     /// The text of its heredocs (`<<EOF … EOF`), when it has any: what it
     /// reads on stdin, never words of its own.
     pub(crate) heredoc: Option<String>,
+    /// It ends in a lone `&`, or is the last of a group that does
+    /// (`(a; b) &`): the shell goes on without it.
+    pub(crate) background: bool,
 }
 
 #[derive(Debug, Default)]
@@ -236,6 +239,9 @@ pub(crate) fn split(cmd: &str) -> Parsed {
     let mut pending: Vec<(String, bool, usize)> = Vec::new();
     let chars: Vec<char> = cmd.chars().collect();
     let mut i = 0;
+    // Where the arithmetic being read (`((a & b))`) closes: no `&` up to
+    // there is a shell's.
+    let mut arithmetic = 0;
 
     let end_word = |word: &mut String,
                     open: &mut bool,
@@ -284,6 +290,26 @@ pub(crate) fn split(cmd: &str) -> Parsed {
             ';' | '\n' | '&' | '|' | '(' | ')' | '`' => {
                 end_word!();
                 redirect = None;
+                if c == '(' && chars.get(i + 1) == Some(&'(') && i >= arithmetic {
+                    arithmetic = until_close(&chars, i + 1, '(', ')').1;
+                }
+                // `a &`, `(a) &`, `(a &)`; not `&&`, `&>`, `|&`, `;&`, nor
+                // the `&` of an unquoted URL.
+                let lone = c == '&'
+                    && i >= arithmetic
+                    && !matches!(i.checked_sub(1).map(|p| chars[p]), Some('&' | '|' | ';'))
+                    && chars
+                        .get(i + 1)
+                        .is_none_or(|n| n.is_whitespace() || matches!(n, ')' | ';'));
+                if lone {
+                    if seg.words.is_empty() {
+                        if let Some(last) = out.segments.last_mut() {
+                            last.background = true;
+                        }
+                    } else {
+                        seg.background = true;
+                    }
+                }
                 end_seg(&mut seg, &mut out);
                 if c == '\n' && !pending.is_empty() {
                     i = heredoc_bodies(&chars, i + 1, &mut pending, &mut out);
@@ -293,6 +319,9 @@ pub(crate) fn split(cmd: &str) -> Parsed {
             '$' if chars.get(i + 1) == Some(&'(') => {
                 end_word!();
                 redirect = None;
+                if chars.get(i + 2) == Some(&'(') && i >= arithmetic {
+                    arithmetic = until_close(&chars, i + 2, '(', ')').1;
+                }
                 end_seg(&mut seg, &mut out);
                 i += 1;
             }
@@ -380,6 +409,95 @@ pub(crate) fn split(cmd: &str) -> Parsed {
     end_word!();
     end_seg(&mut seg, &mut out);
     out
+}
+
+/// How `cmd` leaves a command running after it returns (giverny#583), as
+/// the hold says it (`` `nohup … &` ``); `None` when it does not, or may
+/// not. A miss costs little, a false alarm holds back a call that was
+/// fine, so only the plain case counts: a lone `&` the shell runs (or
+/// `setsid --fork`), with nothing after it that waits for the job or ends
+/// it (`wait`, `fg`, `kill`, `tail --pid`, `while kill -0 …`), and not one a
+/// `timeout` ends soon. `nohup x` with no `&` is waited for: not detached.
+pub(crate) fn detaches(cmd: &str) -> Option<String> {
+    detaches_at(cmd, 0)
+}
+
+fn detaches_at(cmd: &str, depth: usize) -> Option<String> {
+    if depth > MAX_DEPTH || !(cmd.contains('&') || cmd.contains("setsid")) {
+        return None;
+    }
+    const ENDS: &[&str] = &["kill", "pkill", "killall", "fuser"];
+    let mut found: Option<String> = None;
+    for seg in split(cmd).segments {
+        // Past what only leads into the command, noting how it detaches.
+        let mut words = &seg.words[..];
+        let mut how = None;
+        let mut polls = false;
+        while let Some(w) = words.first() {
+            let w = base(w);
+            polls |= matches!(w, "while" | "until");
+            if matches!(w, "nohup" | "setsid") {
+                how.get_or_insert_with(|| w.to_string());
+            }
+            if w == "setsid" {
+                let n = after_options(&words[1..], &[]);
+                if words[1..=n].iter().any(|a| a == "-f" || a == "--fork") {
+                    found = Some("`setsid --fork`".into());
+                }
+                words = &words[1 + n..];
+            } else if is_assignment(w) || LEADERS.contains(&w) {
+                words = &words[1..];
+            } else {
+                break;
+            }
+        }
+        let prog = words.first().map_or("", |w| base(w));
+        let args = words.get(1..).unwrap_or_default();
+        let ends = words.iter().any(|w| ENDS.contains(&w.as_str()));
+        if prog == "trap" && args.first().is_some_and(|a| a.contains("kill")) {
+            return None;
+        }
+        if matches!(prog, "wait" | "fg")
+            || (ends && (polls || !args.iter().any(|a| a == "-0")))
+            || (polls && matches!(prog, "pgrep" | "ps"))
+            || (prog == "tail" && args.iter().any(|a| a.starts_with("--pid")))
+        {
+            found = None;
+            continue;
+        }
+        if SHELLS.contains(&prog)
+            && let Some(c) = args
+                .iter()
+                .position(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c'))
+            && let Some(inner) = args.get(c + 1).and_then(|s| detaches_at(s, depth + 1))
+        {
+            found = Some(inner);
+        }
+        if prog == "disown" && found.is_some() {
+            found = Some("`& disown`".into());
+        }
+        if seg.background && !ends_soon(prog, args) {
+            found = Some(match how {
+                Some(h) => format!("`{h} … &`"),
+                None => "`&`".into(),
+            });
+        }
+    }
+    found
+}
+
+/// `timeout 20 …`, `sleep 5`: over within two minutes by itself.
+fn ends_soon(prog: &str, args: &[String]) -> bool {
+    let secs = match prog {
+        "timeout" => {
+            let j = after_options(args, &["-s", "--signal", "-k", "--kill-after"]);
+            args.get(j)
+        }
+        "sleep" => args.first(),
+        _ => None,
+    };
+    secs.and_then(|s| s.trim_end_matches('s').parse::<f64>().ok())
+        .is_some_and(|s| s <= 120.0)
 }
 
 /// Read the bodies of the `pending` heredocs, one after another, from
@@ -949,6 +1067,62 @@ mod tests {
 
     fn escapes_of(cmd: &str) -> bool {
         !escapes(cmd).is_empty()
+    }
+
+    /// giverny#583: a call that plainly leaves its command running, and the
+    /// many that only look like one.
+    #[test]
+    fn a_detaching_command_is_told_from_one_that_is_not() {
+        for (cmd, how) in [
+            ("nohup npm run dash:local > log 2>&1 &", "`nohup … &`"),
+            ("(npm run dash:local > log 2>&1 &)", "`&`"),
+            ("(cd web && npm run dev > log 2>&1) &", "`&`"),
+            (
+                "cd x && OUT=/r setsid nohup python -u a.py --out $OUT >> l 2>&1 < /dev/null & disown; sleep 2; pgrep -f a.py",
+                "`& disown`",
+            ),
+            ("setsid -f node server.js", "`setsid --fork`"),
+            ("node server.js & echo $!", "`&`"),
+            ("node server.js &\nsleep 2\ncurl -s localhost:3000", "`&`"),
+            (
+                "nohup python a.py & sleep 3; kill -0 $! && echo up",
+                "`nohup … &`",
+            ),
+            ("bash -c 'node server.js &'", "`&`"),
+            ("{ a; b; } & # eta 5m", "`&`"),
+            ("for i in 1 2; do python x.py $i & done", "`&`"),
+            ("pkill -f old; nohup node new.js &", "`nohup … &`"),
+        ] {
+            assert_eq!(detaches(cmd).as_deref(), Some(how), "{cmd}");
+        }
+        for cmd in [
+            "cargo build && cargo test",
+            "make > log 2>&1",
+            "make &> log; cat log",
+            "make |& tee log",
+            "exec 3<&0; cat <&3",
+            "echo 'run it with nohup x &'",
+            "git commit -m \"a & b\" -m 'nohup y &'",
+            "cat > run.sh <<'EOF'\nnohup node server.js &\nEOF\nchmod +x run.sh",
+            "ssh host 'nohup ./serve > log 2>&1 &'",
+            "ssh host \"cd x; ./serve &\"",
+            "a & b & wait",
+            "node server.js & PID=$!; sleep 2; curl localhost; kill $PID",
+            "node server.js & sleep 2; pkill -f server.js",
+            "trap 'kill $(jobs -p)' EXIT; node a.js & sleep 5",
+            "nohup make & while kill -0 $!; do sleep 5; done",
+            "python a.py > l & tail --pid=$! -f l",
+            "timeout 20 node server.js & sleep 2; curl localhost",
+            "nohup make",
+            "setsid make",
+            "echo $(( a & b )); (( x = y & 1 ))",
+            "curl http://h/x?a=1&b=2",
+            "case $x in a) b ;& c) d ;; esac",
+            "make # then nohup it &",
+            "grep nohup log",
+        ] {
+            assert_eq!(detaches(cmd), None, "{cmd}");
+        }
     }
 
     #[test]

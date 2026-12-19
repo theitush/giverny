@@ -13,6 +13,7 @@ pub mod bg_shells;
 pub mod call_checks;
 pub mod calls;
 pub mod continuation;
+pub mod detached;
 pub mod escapes;
 pub mod feed;
 pub mod hooks;

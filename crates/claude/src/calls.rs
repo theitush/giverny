@@ -43,6 +43,19 @@
 //! foreground call cannot outlive its timeout, which moves it to the
 //! background with a `PostToolUse` of its own.
 //!
+//! **A command that detaches itself** (giverny#583: `nohup x &`, `setsid`,
+//! a script that daemonizes) outlives its call, whose `PostToolUse` takes it
+//! off here. The app's sampler finds its process ([`crate::detached`]) and
+//! puts it back as a background call with its pid ([`adopt`]), titled and
+//! credited by the call that started it, which is kept a while after it
+//! ends for that ([`Ended`]). A call that plainly detaches
+//! ([`crate::bash_guard::detaches`]) is asked for its estimate as a
+//! background one is.
+//!
+//! **A `Monitor`** (giverny#583) runs a shell command too: a background call
+//! from the start, never held for an estimate (it waits, up to its own
+//! deadline), its shell found by its command, as it writes to no file.
+//!
 //! Giverny suggests, managers decide: nothing here stops or slows a
 //! command. The hold is a hold on Giverny's own panel, given once.
 
@@ -89,6 +102,19 @@ const TIMES_MAX: usize = 500;
 /// How many held-back commands a session remembers.
 const HELD_MAX: usize = 50;
 
+/// How long an ended call is kept for what it left running to be matched to
+/// it, how many of them a session keeps, and how much of each command.
+const ENDED_KEEP_MS: u64 = 10 * 60_000;
+const ENDED_MAX: usize = 20;
+pub(crate) const ENDED_CMD_MAX: usize = 4096;
+
+/// Claude Code's `Monitor` deadline when a call gives none.
+const MONITOR_TIMEOUT_MS: u64 = 300_000;
+
+/// The same command's last runs say nothing of how long what it leaves
+/// running lasts when they are the call's own: under this, they are.
+const CALL_ONLY_S: u64 = 5;
+
 /// What a held call is told: run it again with an estimate.
 pub const HOLD: &str = "Giverny: every run goes on the management panel with a time \
 estimate, and this one runs on ({why}) with none. Add your honest estimate as a comment \
@@ -96,8 +122,16 @@ at the end of the command, e.g. `{example} # eta 5m` (s, m or h), and run it aga
 task work (a build, a backtest, a fleet) goes through `giverny-manage run <task> -- \
 <command>` instead, after `giverny-manage start <task> --eta …`, so it holds a lease.";
 
-/// One Bash call.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What a held call that detaches is told besides.
+const HOLD_DETACHED: &str = " Detaching it is not needed to keep it running: the Bash tool's \
+`run_in_background: true` runs it on past the call with no `nohup`, `setsid` or `&`, keeps its \
+output in a file and tells you when it ends, which a detached command never does.";
+
+/// How a detached command's [`Call::id`] starts; its pid ends it.
+pub(crate) const DETACHED: &str = "detached-";
+
+/// One Bash (or `Monitor`) call, or a command one left running.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Call {
     /// Claude Code's `tool_use_id`.
     pub id: String,
@@ -142,12 +176,54 @@ pub struct Call {
     /// Its checks' current window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<crate::call_checks::Health>,
+    /// A `Monitor`'s command (giverny#583).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub monitor: bool,
+    /// A detached command's: the text of the call that started it, which
+    /// its time is kept as, for that call's next estimate. `cmd` is the
+    /// process's own command line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<String>,
+}
+
+impl Call {
+    /// A command that detached itself from its call (giverny#583): no shell
+    /// of Claude Code's, which neither stops it nor hears of its end.
+    pub fn detached(&self) -> bool {
+        self.id.starts_with(DETACHED)
+    }
+
+    /// The command its time is kept as.
+    fn times_cmd(&self) -> &str {
+        self.started_by.as_deref().unwrap_or(&self.cmd)
+    }
+}
+
+/// A call that ended, kept [`ENDED_KEEP_MS`] for what it left running
+/// ([`crate::detached`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ended {
+    pub cmd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The caller's own estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_s: Option<u64>,
+    pub started_ms: u64,
+    pub ended_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Doc {
     #[serde(default)]
     pub(crate) calls: Vec<Call>,
+    /// Calls that just ended, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) ended: Vec<Ended>,
     /// Commands held back once ([`hash`]).
     #[serde(default)]
     pub(crate) held: Vec<String>,
@@ -164,6 +240,34 @@ pub(crate) struct Doc {
     /// ([`crate::call_checks`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) looked_ms: Option<u64>,
+}
+
+impl Doc {
+    /// Take off the calls `gone` says, each kept as [`Ended`] at `now`.
+    /// What was taken.
+    fn end(&mut self, now: u64, gone: impl Fn(&Call) -> bool) -> Vec<Call> {
+        let (out, left): (Vec<Call>, Vec<Call>) =
+            std::mem::take(&mut self.calls).into_iter().partition(gone);
+        self.calls = left;
+        for c in out.iter().filter(|c| !c.detached() && !c.monitor) {
+            self.ended.push(Ended {
+                cmd: c.cmd.chars().take(ENDED_CMD_MAX).collect(),
+                agent: c.agent.clone(),
+                title: c.title.clone(),
+                cwd: c.cwd.clone(),
+                eta_s: c.eta_s.filter(|_| c.eta_given),
+                started_ms: c.started_ms,
+                ended_ms: now,
+            });
+        }
+        if !out.is_empty() {
+            self.ended
+                .retain(|e| now.saturating_sub(e.ended_ms) < ENDED_KEEP_MS);
+            let over = self.ended.len().saturating_sub(ENDED_MAX);
+            self.ended.drain(..over);
+        }
+        out
+    }
 }
 
 /// A `giverny manage run <task>` call, as the hook saw it go out
@@ -197,6 +301,8 @@ pub struct Pre {
     pub cwd: Option<String>,
     pub background: bool,
     pub timeout_ms: u64,
+    /// A `Monitor` call: `background` too.
+    pub monitor: bool,
 }
 
 /// A `PostToolUse` Bash payload, as far as this reads it.
@@ -205,7 +311,8 @@ pub struct Post {
     pub session: String,
     pub agent: Option<String>,
     pub id: String,
-    /// `backgroundTaskId`: the call left a shell in the background.
+    /// `backgroundTaskId`: the call left a shell in the background; a
+    /// `Monitor`'s `taskId`.
     pub bg_id: Option<String>,
     pub log: Option<String>,
 }
@@ -227,17 +334,21 @@ fn id_ok(s: &str) -> bool {
 }
 
 fn parse(input: &str, event: &str) -> Option<Payload> {
-    if !input.contains("\"Bash\"") || !input.contains(event) {
+    if !(input.contains("\"Bash\"") || input.contains("\"Monitor\"")) || !input.contains(event) {
         return None;
     }
     let p: Payload = serde_json::from_str(input).ok()?;
-    (p.hook_event_name.as_deref() == Some(event) && p.tool_name.as_deref() == Some("Bash"))
-        .then_some(p)
+    (p.hook_event_name.as_deref() == Some(event)
+        && matches!(p.tool_name.as_deref(), Some("Bash" | "Monitor")))
+    .then_some(p)
 }
 
-/// A `PreToolUse` payload's Bash call; `None` for anything else.
+/// A `PreToolUse` payload's Bash call, or a `Monitor`'s (`command`,
+/// `description`, `timeout_ms`, Claude Code 2.1.353; one that watches a
+/// WebSocket has no command); `None` for anything else.
 pub fn pre_of(input: &str) -> Option<Pre> {
     let p = parse(input, "PreToolUse")?;
+    let monitor = p.tool_name.as_deref() == Some("Monitor");
     let i = p.tool_input.unwrap_or_default();
     let session = p.session_id.filter(|s| id_ok(s))?;
     Some(Pre {
@@ -252,17 +363,24 @@ pub fn pre_of(input: &str) -> Option<Pre> {
             .filter(|d| !d.is_empty())
             .map(String::from),
         cwd: p.cwd,
-        background: i.get("run_in_background").and_then(Value::as_bool) == Some(true),
-        timeout_ms: i
-            .get("timeout")
-            .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_TIMEOUT_MS),
+        background: monitor || i.get("run_in_background").and_then(Value::as_bool) == Some(true),
+        timeout_ms: if monitor {
+            i.get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(MONITOR_TIMEOUT_MS)
+        } else {
+            i.get("timeout")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_TIMEOUT_MS)
+        },
+        monitor,
     })
 }
 
-/// A `PostToolUse` payload's Bash call; `None` for anything else.
+/// A `PostToolUse` payload's Bash or `Monitor` call; `None` for anything else.
 pub fn post_of(input: &str) -> Option<Post> {
     let p = parse(input, "PostToolUse")?;
+    let monitor = p.tool_name.as_deref() == Some("Monitor");
     let r = p.tool_response.unwrap_or_default();
     let field = |k: &str| {
         r.get(k)
@@ -275,7 +393,11 @@ pub fn post_of(input: &str) -> Option<Post> {
         session: p.session_id.filter(|s| id_ok(s))?,
         agent: p.agent_id.filter(|a| !a.is_empty()),
         id: p.tool_use_id.filter(|s| !s.is_empty())?,
-        bg_id: field("backgroundTaskId"),
+        bg_id: field(if monitor {
+            "taskId"
+        } else {
+            "backgroundTaskId"
+        }),
         log: field("backgroundOutputPath"),
     })
 }
@@ -297,7 +419,7 @@ pub(crate) fn read_doc(file: &Path) -> Doc {
 }
 
 fn keep_doc(file: &Path, doc: &Doc) {
-    if doc.calls.is_empty() && doc.held.is_empty() && doc.runs.is_empty() {
+    if doc.calls.is_empty() && doc.held.is_empty() && doc.runs.is_empty() && doc.ended.is_empty() {
         let _ = std::fs::remove_file(file);
         return;
     }
@@ -422,16 +544,23 @@ fn remember(dir: &Path, cwd: Option<&str>, cmd: &str, secs: u64, now: u64) {
 
 /// A command `giverny manage` runs, which keeps its own row (`run`) or is
 /// quick (the rest).
-fn is_manage(cmd: &str) -> bool {
+pub(crate) fn is_manage(cmd: &str) -> bool {
     let c = cmd.trim_start();
     c.contains("giverny-manage ") || c.contains("giverny manage ") || c.starts_with("giverny-eta")
 }
 
 /// Why a call is sure to run on, as [`HOLD`] says it; `None` for a call
-/// that may well be quick.
-fn runs_on(pre: &Pre) -> Option<String> {
+/// that may well be quick, and for a `Monitor`, which ends at its own
+/// deadline. `detaches` is how it leaves its command running.
+fn runs_on(pre: &Pre, detaches: Option<&str>) -> Option<String> {
+    if pre.monitor {
+        return None;
+    }
     if pre.background {
         return Some("in the background".into());
+    }
+    if let Some(how) = detaches {
+        return Some(format!("detached from its call, {how}"));
     }
     (pre.timeout_ms > DEFAULT_TIMEOUT_MS)
         .then(|| format!("with a {}m timeout", pre.timeout_ms.div_ceil(60_000)))
@@ -456,16 +585,22 @@ pub fn pre(dir: &Path, p: &Pre, now: u64, ask: bool) -> Verdict {
         return Verdict::Run;
     }
     let given = eta_marker(&p.cmd);
-    let eta = given.or_else(|| estimate(dir, p.cwd.as_deref(), &p.cmd));
+    let detaches = detaching(p);
+    let eta = given.or_else(|| match p.monitor {
+        true => None,
+        false => estimate_of(dir, p.cwd.as_deref(), &p.cmd, detaches.is_some()),
+    });
     let held = hash(p.cwd.as_deref(), &p.cmd);
-    let hold = match (ask, eta, runs_on(p)) {
+    let hold = match (ask, eta, runs_on(p, detaches.as_deref())) {
         (true, None, Some(why)) => Some(why),
         _ => None,
     };
     let mut verdict = Verdict::Run;
     edit(dir, &p.session, |doc| {
-        doc.calls.retain(|c| {
-            c.background || c.agent != p.agent || now.saturating_sub(c.started_ms) < SEQUENTIAL_MS
+        doc.end(now, |c| {
+            !(c.background
+                || c.agent != p.agent
+                || now.saturating_sub(c.started_ms) < SEQUENTIAL_MS)
         });
         if let Some(why) = &hold
             && !doc.held.contains(&held)
@@ -480,7 +615,11 @@ pub fn pre(dir: &Path, p: &Pre, now: u64, ask: bool) -> Verdict {
             } else {
                 example
             };
-            verdict = Verdict::Hold(HOLD.replace("{why}", why).replace("{example}", &example));
+            let mut said = HOLD.replace("{why}", why).replace("{example}", &example);
+            if detaches.is_some() {
+                said.push_str(HOLD_DETACHED);
+            }
+            verdict = Verdict::Hold(said);
             return true;
         }
         doc.held.retain(|h| *h != held);
@@ -496,17 +635,27 @@ pub fn pre(dir: &Path, p: &Pre, now: u64, ask: bool) -> Verdict {
             eta_s: eta,
             eta_given: given.is_some(),
             background: p.background,
-            bg_id: None,
-            pid: None,
-            ticks: None,
-            log: None,
-            looked_ms: None,
-            said: Vec::new(),
-            health: None,
+            monitor: p.monitor,
+            ..Call::default()
         });
         true
     });
     verdict
+}
+
+/// How `p` leaves its command running past its call, when it plainly does
+/// and is not in the background anyway (giverny#583).
+pub fn detaching(p: &Pre) -> Option<String> {
+    if p.background || is_manage(&p.cmd) {
+        return None;
+    }
+    crate::bash_guard::detaches(&p.cmd)
+}
+
+/// [`estimate`], for a command that detaches (`detaches`) only from runs of
+/// what it left running: a call that returned at once says nothing of it.
+fn estimate_of(dir: &Path, cwd: Option<&str>, cmd: &str, detaches: bool) -> Option<u64> {
+    estimate(dir, cwd, cmd).filter(|s| !detaches || *s >= CALL_ONLY_S)
 }
 
 /// What a call is named by in its notices and in `giverny-manage eta`
@@ -666,7 +815,7 @@ pub fn post(dir: &Path, p: &Post, now: u64, look: &dyn crate::bg_shells::Probe) 
         };
         match &p.bg_id {
             None => {
-                ended = Some(doc.calls.remove(i));
+                ended = doc.end(now, |c| c.id == p.id).pop();
             }
             Some(bg) => {
                 let c = &mut doc.calls[i];
@@ -678,12 +827,21 @@ pub fn post(dir: &Path, p: &Post, now: u64, look: &dyn crate::bg_shells::Probe) 
         }
         true
     });
-    if let Some(c) = ended {
+    // A call that only started what it detached took no time worth keeping.
+    if let Some(c) = ended
+        && !c.monitor
+        && crate::bash_guard::detaches(&c.cmd).is_none()
+    {
         let secs = now.saturating_sub(c.started_ms) / 1000;
         remember(dir, c.cwd.as_deref(), &c.cmd, secs, now);
     }
     // Its shell, found outside the lock: one look at `/proc`.
-    if let Some(c) = find
+    if let Some(c) = find.as_ref().filter(|c| c.monitor) {
+        let taken = pids_of(&read_doc(&file));
+        if let Some(pid) = look.wrapper(&p.session, &c.cmd, &taken) {
+            found_pid(dir, &p.session, &c.id, pid);
+        }
+    } else if let Some(c) = find
         && let Some(bg) = c.bg_id.as_deref()
     {
         let shell = crate::bg_shells::Shell {
@@ -698,30 +856,80 @@ pub fn post(dir: &Path, p: &Post, now: u64, look: &dyn crate::bg_shells::Probe) 
             .first()
             .and_then(|f| f.pid)
         {
-            let ticks = crate::manage_cmd::start_ticks(pid);
-            edit(dir, &p.session, |doc| {
-                let Some(c) = doc.calls.iter_mut().find(|c| c.id == p.id) else {
-                    return false;
-                };
-                c.pid = Some(pid);
-                c.ticks = ticks;
-                true
-            });
+            found_pid(dir, &p.session, &p.id, pid);
         }
+    }
+}
+
+/// The processes the session's calls are known by.
+fn pids_of(doc: &Doc) -> Vec<u32> {
+    doc.calls.iter().filter_map(|c| c.pid).collect()
+}
+
+/// Call `id`'s shell is `pid`.
+fn found_pid(dir: &Path, session: &str, id: &str, pid: u32) {
+    let ticks = crate::manage_cmd::start_ticks(pid);
+    edit(dir, session, |doc| {
+        let Some(c) = doc.calls.iter_mut().find(|c| c.id == id) else {
+            return false;
+        };
+        c.pid = Some(pid);
+        c.ticks = ticks;
+        true
+    });
+}
+
+/// Put a command its call left running on `session`'s calls (giverny#583,
+/// [`crate::detached`]): its estimate the call's own, else that of the same
+/// call's last runs. Whether it went on: not when the process is there.
+pub(crate) fn adopt(dir: &Path, session: &str, mut c: Call) -> bool {
+    if !id_ok(session) {
+        return false;
+    }
+    if c.eta_s.is_none() {
+        c.eta_s = estimate_of(dir, c.cwd.as_deref(), c.times_cmd(), true);
+    }
+    let mut on = false;
+    edit(dir, session, |doc| {
+        on = !doc.calls.iter().any(|o| o.pid.is_some() && o.pid == c.pid);
+        if on {
+            doc.calls.push(c);
+        }
+        on
+    });
+    on
+}
+
+/// Take detached command `id` off again: its process ended at `ended`,
+/// its time kept, or (`None`) another row holds it.
+pub(crate) fn release(dir: &Path, session: &str, id: &str, ended: Option<u64>) {
+    if !path(dir, session).exists() {
+        return;
+    }
+    let mut gone = None;
+    edit(dir, session, |doc| {
+        gone = doc
+            .calls
+            .iter()
+            .position(|c| c.id == id)
+            .map(|i| doc.calls.remove(i));
+        gone.is_some()
+    });
+    if let (Some(c), Some(end)) = (gone, ended) {
+        let secs = end.saturating_sub(c.started_ms) / 1000;
+        remember(dir, c.cwd.as_deref(), c.times_cmd(), secs, end);
     }
 }
 
 /// The caller's turn ended (`Stop` for the session's own, `SubagentStop`
 /// for a subagent's): its foreground calls have too.
-pub fn turn_ended(dir: &Path, session: &str, agent: Option<&str>) {
+pub fn turn_ended(dir: &Path, session: &str, agent: Option<&str>, now: u64) {
     if !path(dir, session).exists() {
         return;
     }
     edit(dir, session, |doc| {
-        let before = doc.calls.len();
-        doc.calls
-            .retain(|c| c.background || c.agent.as_deref() != agent);
-        doc.calls.len() != before
+        !doc.end(now, |c| !c.background && c.agent.as_deref() == agent)
+            .is_empty()
     });
 }
 
@@ -754,6 +962,8 @@ pub fn sweep(dir: &Path, session: &str, now: u64, look: &dyn crate::bg_shells::P
                 .is_none_or(|l| now.saturating_sub(l) >= LOOK_EVERY_MS)
         })
         .collect();
+    let (monitors, unknown): (Vec<&Call>, Vec<&Call>) =
+        unknown.into_iter().partition(|c| c.monitor);
     let shells: Vec<crate::bg_shells::Shell> = unknown
         .iter()
         .map(|c| crate::bg_shells::Shell {
@@ -770,6 +980,17 @@ pub fn sweep(dir: &Path, session: &str, now: u64, look: &dyn crate::bg_shells::P
         look.look(session, &shells)
     };
     let mut found: Vec<(String, Option<u32>)> = Vec::new();
+    // A monitor's shell is there before its call returns: none is its end.
+    let mut taken = pids_of(&doc);
+    for c in monitors {
+        match look.wrapper(session, &c.cmd, &taken) {
+            Some(pid) => {
+                taken.push(pid);
+                found.push((c.id.clone(), Some(pid)));
+            }
+            None => gone.push((c.id.clone(), None)),
+        }
+    }
     for (c, f) in unknown.iter().zip(looked) {
         if f.running == Some(false) {
             gone.push((c.id.clone(), Some(ended_at(c, now))));
@@ -813,22 +1034,17 @@ pub fn sweep(dir: &Path, session: &str, now: u64, look: &dyn crate::bg_shells::P
     }
     let mut times: Vec<(Option<String>, String, u64)> = Vec::new();
     edit(dir, session, |doc| {
-        let before = doc.calls.len();
-        doc.calls
-            .retain(|c| match gone.iter().find(|(id, _)| *id == c.id) {
-                Some((_, end)) => {
-                    if let Some(end) = end {
-                        times.push((
-                            c.cwd.clone(),
-                            c.cmd.clone(),
-                            end.saturating_sub(c.started_ms) / 1000,
-                        ));
-                    }
-                    false
-                }
-                None => true,
-            });
-        doc.calls.len() != before
+        let off = doc.end(now, |c| gone.iter().any(|(id, _)| *id == c.id));
+        for c in off.iter().filter(|c| !c.monitor) {
+            if let Some((_, Some(end))) = gone.iter().find(|(id, _)| *id == c.id) {
+                times.push((
+                    c.cwd.clone(),
+                    c.times_cmd().to_string(),
+                    end.saturating_sub(c.started_ms) / 1000,
+                ));
+            }
+        }
+        !off.is_empty()
     });
     for (cwd, cmd, secs) in times {
         remember(dir, cwd.as_deref(), &cmd, secs, now);
@@ -836,7 +1052,7 @@ pub fn sweep(dir: &Path, session: &str, now: u64, look: &dyn crate::bg_shells::P
 }
 
 /// When a background call ended: its output's last write, else now.
-fn ended_at(c: &Call, now: u64) -> u64 {
+pub(crate) fn ended_at(c: &Call, now: u64) -> u64 {
     c.log
         .as_deref()
         .and_then(|l| crate::manage_cmd::modified_ms(Path::new(l)))
@@ -891,6 +1107,7 @@ pub fn row(c: &Call, now: u64) -> Option<FeedRow> {
     r.started_ms = Some(c.started_ms);
     r.eta_s = c.eta_s;
     r.agent_id = None;
+    r.call_detached = c.detached();
     // The subagent that made it: the pane hangs it under that agent's row
     // (giverny#571).
     r.cmd_agent = c.agent.clone();
@@ -920,12 +1137,13 @@ pub fn row(c: &Call, now: u64) -> Option<FeedRow> {
 /// without its folder (`.venv/bin/python x.py` → `python`).
 pub fn program(cmd: &str) -> String {
     let skip = [
-        "cd", "export", "source", ".", "set", "env", "nice", "time", "timeout",
+        "cd", "export", "source", ".", "set", "env", "nice", "time", "timeout", "nohup", "setsid",
     ];
     for part in bare(cmd).split(['&', ';', '|', '\n']) {
         let words = part
             .split_whitespace()
-            .filter(|w| !w.contains('=') && !w.starts_with('-'));
+            .map(|w| w.trim_start_matches(['(', '{']))
+            .filter(|w| !w.is_empty() && !w.contains('=') && !w.starts_with('-'));
         let mut words =
             words.skip_while(|w| skip.contains(w) || w.chars().all(|c| c.is_ascii_digit()));
         let first = part.split_whitespace().next().unwrap_or("");
@@ -1008,6 +1226,7 @@ mod tests {
             cwd: Some("/w".into()),
             background: bg,
             timeout_ms: timeout,
+            monitor: false,
         }
     }
 
@@ -1158,7 +1377,9 @@ mod tests {
             &NoLook,
         );
         assert!(rows(&d, &["s1"], T0 + 96_000).is_empty());
-        assert!(!path(&d, "s1").exists(), "an empty file goes");
+        let doc = read_doc(&path(&d, "s1"));
+        assert!(doc.calls.is_empty());
+        assert_eq!(doc.ended.len(), 1, "kept for what it may have left running");
         // Its time is the next run's estimate, which shows it at once.
         assert_eq!(
             estimate(&d, Some("/w"), "python sim.py  # eta 3m"),
@@ -1188,8 +1409,8 @@ mod tests {
             ["toolu_c"]
         );
         // So does its turn's end.
-        turn_ended(&d, "s1", None);
-        assert!(!path(&d, "s1").exists());
+        turn_ended(&d, "s1", None, T0);
+        assert!(read_doc(&path(&d, "s1")).calls.is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1257,14 +1478,14 @@ mod tests {
             true,
         );
         assert_eq!(rows(&d, &["s1"], T0 + 41_000).len(), 1);
-        turn_ended(&d, "s1", None);
+        turn_ended(&d, "s1", None, T0);
         assert_eq!(
             read_doc(&path(&d, "s1")).calls.len(),
             1,
             "the session's turn is not the worker's"
         );
-        turn_ended(&d, "s1", Some("a1"));
-        assert!(!path(&d, "s1").exists());
+        turn_ended(&d, "s1", Some("a1"), T0);
+        assert!(read_doc(&path(&d, "s1")).calls.is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1355,6 +1576,105 @@ mod tests {
             .collect();
         by.sort();
         assert_eq!(by, [None, Some("a1".to_string())]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// giverny#583: a call that plainly detaches is held once as a background
+    /// one is, told of `run_in_background`; its own instant return is no
+    /// estimate of what it left running.
+    #[test]
+    fn a_detaching_call_is_held_once() {
+        let d = scratch("detach");
+        let cmd = "nohup npm run dash:local > log 2>&1 &";
+        let p = call("toolu_1", cmd, false, DEFAULT_TIMEOUT_MS);
+        let Verdict::Hold(why) = pre(&d, &p, T0, true) else {
+            panic!("held")
+        };
+        assert!(why.contains("detached from its call, `nohup … &`"), "{why}");
+        assert!(why.contains("`run_in_background: true`"), "{why}");
+        assert!(why.contains(&format!("`{cmd} # eta 5m`")), "{why}");
+        assert_eq!(pre(&d, &p, T0 + 1, true), Verdict::Run);
+        let ran = |id: &str, at: u64| {
+            let p = Post {
+                session: "s1".into(),
+                id: id.into(),
+                ..Post::default()
+            };
+            post(&d, &p, at, &NoLook);
+        };
+        ran("toolu_1", T0 + 400);
+        assert_eq!(estimate(&d, Some("/w"), cmd), None);
+        // An estimate, a server ended in the same call, the setting off.
+        for (id, cmd, ask) in [
+            ("toolu_2", "nohup make > log & # eta 5m", true),
+            ("toolu_3", "node s.js & sleep 2; curl x; kill $!", true),
+            ("toolu_4", "nohup make > log2 &", false),
+        ] {
+            let p = call(id, cmd, false, DEFAULT_TIMEOUT_MS);
+            assert_eq!(pre(&d, &p, T0, ask), Verdict::Run, "{cmd}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// giverny#583, as Claude Code 2.1.353 sends them: a `Monitor` is a
+    /// background call from the start, never held, its shell found by its
+    /// command; it goes when that does. One on a WebSocket runs nothing, a
+    /// `giverny-manage watch` keeps no row.
+    #[test]
+    fn a_monitor_is_a_background_call() {
+        struct Shells(std::cell::Cell<Option<u32>>);
+        impl Probe for Shells {
+            fn look(&self, _: &str, _: &[Shell]) -> Vec<Found> {
+                panic!("a monitor writes to no output file")
+            }
+            fn wrapper(&self, session: &str, cmd: &str, taken: &[u32]) -> Option<u32> {
+                assert_eq!((session, cmd), ("s1", "tail -f x | grep --line-buffered E"));
+                self.0.get().filter(|p| !taken.contains(p))
+            }
+        }
+        let d = scratch("monitor");
+        let input = |cmd: &str| {
+            serde_json::json!({"session_id": "s1", "agent_id": "a1", "cwd": "/w",
+                "hook_event_name": "PreToolUse", "tool_name": "Monitor", "tool_use_id": "toolu_m",
+                "tool_input": {"command": cmd, "description": "errors in x", "timeout_ms": 1_800_000}})
+            .to_string()
+        };
+        let cmd = "tail -f x | grep --line-buffered E";
+        let p = pre_of(&input(cmd)).expect("a monitor's command");
+        assert!(p.monitor && p.background);
+        assert_eq!(p.timeout_ms, 1_800_000);
+        assert_eq!(pre(&d, &p, T0, true), Verdict::Run, "never held");
+        let after = r#"{"session_id":"s1","agent_id":"a1","hook_event_name":"PostToolUse",
+            "tool_name":"Monitor","tool_use_id":"toolu_m","tool_input":{},
+            "tool_response":{"taskId":"b4ethkf1y","timeoutMs":1800000,"persistent":false}}"#;
+        let me = std::process::id();
+        let look = Shells(std::cell::Cell::new(Some(me)));
+        let p = post_of(after).unwrap();
+        assert_eq!(p.bg_id.as_deref(), Some("b4ethkf1y"));
+        post(&d, &p, T0 + 100, &look);
+        let r = rows(&d, &["s1"], T0 + 200);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].title.as_deref(), Some("errors in x"));
+        assert_eq!(r[0].cmd_agent.as_deref(), Some("a1"));
+        assert_eq!(r[0].cmd.as_ref().map(|c| c.pid), Some(me));
+        if cfg!(target_os = "linux") {
+            sweep(&d, "s1", T0 + 60_000, &look);
+            assert_eq!(rows(&d, &["s1"], T0 + 60_000).len(), 1, "it runs");
+            // Its process gone (another start under its pid).
+            edit(&d, "s1", |doc| {
+                doc.calls[0].ticks = Some(1);
+                true
+            });
+            sweep(&d, "s1", T0 + 61_000, &look);
+            assert!(rows(&d, &["s1"], T0 + 61_000).is_empty());
+            assert_eq!(estimate(&d, Some("/w"), cmd), None);
+        }
+
+        let p = pre_of(&input("giverny-manage watch")).unwrap();
+        assert_eq!(pre(&d, &p, T0, true), Verdict::Run);
+        assert!(rows(&d, &["s1"], T0 + 60_000).is_empty());
+        let ws = input(cmd).replace("\"command\"", "\"ws\"");
+        assert_eq!(pre_of(&ws), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

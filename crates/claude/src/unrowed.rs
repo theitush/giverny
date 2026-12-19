@@ -16,6 +16,9 @@
 //! heavy once it has used [`HEAVY_CORES`] on average over the last
 //! [`HEAVY_MS`], or holds [`HEAVY_RAM_KB`] at once. Each command is found
 //! once ([`Watch::tick`]); a short burst (a test run, a grep) never is.
+//! A command that detached itself (`nohup x &`) is no claude's child any
+//! more: the trees [`crate::detached`] finds are measured the same way
+//! (giverny#583).
 //!
 //! **Who is told.** The session the command's wrapper names
 //! (`CLAUDE_CODE_SESSION_ID`, else the claude's registry file). A worker's
@@ -35,6 +38,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::detached::Tree;
 use crate::escapes::Look;
 use crate::manage::{self, Lock};
 use crate::session_use::{Proc, subtree};
@@ -112,7 +116,7 @@ impl Watch {
     /// One pass: the commands that became heavy since the last, each with
     /// its session. `spent` is each process's CPU ticks since the last
     /// pass; `runs` every process in a `run` scope; `agents` each worker's
-    /// processes.
+    /// processes; `detached` the commands that left their claude's tree.
     #[allow(clippy::too_many_arguments)]
     pub fn tick(
         &mut self,
@@ -122,6 +126,7 @@ impl Watch {
         claudes: &HashSet<u32>,
         runs: &HashSet<u32>,
         agents: &HashMap<String, HashSet<u32>>,
+        detached: &[Tree],
         look: &dyn Look,
         now_ms: u64,
     ) -> Vec<(String, Heavy)> {
@@ -130,10 +135,14 @@ impl Watch {
         let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
         let per_s = ticks_per_s.max(1);
         let mut out = Vec::new();
-        for root in procs
+        let below = procs
             .iter()
             .filter(|p| claudes.contains(&p.ppid) && !claudes.contains(&p.pid))
-        {
+            .map(|p| (p, None));
+        let left = detached
+            .iter()
+            .filter_map(|t| Some((*by_pid.get(&t.pid)?, Some(t))));
+        for (root, detached) in below.chain(left) {
             let tree: Vec<u32> = subtree(procs, root.pid)
                 .into_iter()
                 .filter(|p| !runs.contains(p) && !claudes.contains(p))
@@ -170,10 +179,13 @@ impl Watch {
                 continue;
             }
             track.found = true;
-            let session = look.environ(root.pid).and_then(|e| e.session).or_else(|| {
-                let claude = by_pid.get(&root.ppid)?;
-                look.session_of(claude.pid, claude.start)
-            });
+            let session = match detached {
+                Some(t) => Some(t.session.clone()),
+                None => look.environ(root.pid).and_then(|e| e.session).or_else(|| {
+                    let claude = by_pid.get(&root.ppid)?;
+                    look.session_of(claude.pid, claude.start)
+                }),
+            };
             let Some(session) = session else { continue };
             // The busiest process names it: the wrapper is only a shell.
             let top = tree
@@ -183,10 +195,13 @@ impl Watch {
                 .max_by_key(|p| p.ticks)
                 .copied()
                 .unwrap_or(root);
-            let agent = agents
-                .iter()
-                .find(|(_, pids)| pids.contains(&root.pid))
-                .map(|(a, _)| a.clone());
+            let agent = match detached {
+                Some(t) => t.agent.clone(),
+                None => agents
+                    .iter()
+                    .find(|(_, pids)| pids.contains(&root.pid))
+                    .map(|(a, _)| a.clone()),
+            };
             out.push((
                 session,
                 Heavy {
@@ -438,6 +453,7 @@ mod tests {
                 &claudes,
                 &runs,
                 agents,
+                &[],
                 &look,
                 1_000_000 + i * 10_000,
             ));
@@ -469,6 +485,45 @@ mod tests {
         assert!(run(&mut w, 6, 3_000, &HashMap::new()).is_empty());
     }
 
+    /// giverny#583: a detached tree, under no claude, is measured too, and
+    /// told once, its session and worker those it was adopted with.
+    #[test]
+    fn a_detached_tree_is_found_once() {
+        let procs = vec![
+            proc(10, 1, 0, 400_000),
+            proc(50, 1, 0, 3_000),
+            proc(51, 50, 900, 500_000),
+            proc(60, 1, 900, 500_000), // nobody's
+        ];
+        let tree = Tree {
+            pid: 50,
+            session: "s1".into(),
+            agent: Some("a1".into()),
+        };
+        let look = Fake {
+            session: HashMap::new(),
+        };
+        let mut w = Watch::default();
+        let mut found = Vec::new();
+        for i in 0..30u64 {
+            found.extend(w.tick(
+                &procs,
+                &HashMap::from([(51, 2_000), (60, 2_000)]),
+                100,
+                &HashSet::from([10]),
+                &HashSet::new(),
+                &HashMap::new(),
+                std::slice::from_ref(&tree),
+                &look,
+                1_000_000 + i * 10_000,
+            ));
+        }
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, "s1");
+        assert_eq!(found[0].1.pid, 51);
+        assert_eq!(found[0].1.agent.as_deref(), Some("a1"));
+    }
+
     #[test]
     fn big_memory_is_found_at_once_with_its_worker() {
         let mut w = Watch::default();
@@ -483,6 +538,7 @@ mod tests {
             &HashSet::from([10]),
             &HashSet::from([30]),
             &agents,
+            &[],
             &look,
             5_000,
         );

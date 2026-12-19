@@ -29,11 +29,14 @@ use crate::session_use::{Proc, subtree};
 
 /// The command Claude Code's Bash wrapper evals, out of the wrapper's `-c`
 /// script: the single shell word after `&& eval `, unquoted, when the
-/// script ends the way the wrapper's does (`< /dev/null && pwd -P …`).
+/// script ends the way the wrapper's does (`< /dev/null && pwd -P …`, or
+/// with no `< /dev/null`).
 pub fn eval_command(script: &str) -> Option<String> {
     let at = script.find("&& eval ")? + "&& eval ".len();
     let (word, rest) = shell_word(&script[at..])?;
-    rest.trim_start().starts_with("< /dev/null").then_some(word)
+    // A command that reads a file or a heredoc itself gets no `< /dev/null`.
+    let rest = rest.trim_start();
+    (rest.starts_with("< /dev/null") || rest.starts_with("&& pwd -P")).then_some(word)
 }
 
 /// One shell word from the start of `s` — `'…'`, `"…"` (with `\"`, `\\`,
@@ -366,6 +369,14 @@ mod tests {
         assert_eq!(
             eval_command(&s).as_deref(),
             Some("cd /a\ncargo build \\\n  --release")
+        );
+        // One with its own stdin.
+        assert_eq!(
+            eval_command(&format!(
+                "{WRAP}'cat < f' && pwd -P >| /tmp/claude-a888-cwd"
+            ))
+            .as_deref(),
+            Some("cat < f")
         );
         // Not the wrapper's shape: nothing.
         assert_eq!(eval_command("echo hi"), None);

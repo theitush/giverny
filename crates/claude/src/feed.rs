@@ -218,6 +218,9 @@ pub struct FeedRow {
     /// A Bash call of the session's, drawn while it runs (giverny#562,
     /// [`crate::calls`]): never in the feed file, never a chore.
     pub call: bool,
+    /// A call row whose command detached itself from its call (giverny#583):
+    /// Claude Code wakes no one when it ends.
+    pub call_detached: bool,
     /// A call row with no process to look at (a foreground call): taken
     /// to run until then, unless its record goes first.
     pub call_until_ms: Option<u64>,
@@ -646,6 +649,7 @@ fn parse_row(v: &Value) -> Option<FeedRow> {
         start_nudged_ms: millis_field(v, "start_nudged"),
         worker_nudged_ms: millis_field(v, "worker_nudged"),
         call: false,
+        call_detached: false,
         call_until_ms: None,
     })
 }

@@ -577,6 +577,7 @@ impl Sampler {
             .attribute(&table.procs, &claudes, &crate::worker_pids::Machine);
         if let Some(caps) = &mut self.caps {
             let in_runs: HashSet<u32> = runs.iter().flat_map(|r| r.2.iter().copied()).collect();
+            let detached = caps.detached(&table.procs, app, &claudes, &in_runs);
             caps.unrowed(
                 &table.procs,
                 &table.spent,
@@ -584,6 +585,7 @@ impl Sampler {
                 &claudes,
                 &in_runs,
                 &agents,
+                &detached,
             );
         }
         let claude_of = self.claude_of(&table.procs, &claudes, &runs);
