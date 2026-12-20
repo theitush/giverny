@@ -62,10 +62,10 @@ usage: giverny manage <command> [args] [--session <id>]
                               another task, refused for one carrying more
                               context than the reuse limit (200k unless set in
                               Settings → Management panel) unless --heavy-ok;
-                              on a landed task,
-                              --agent <its own worker> reopens it once that
-                              worker is woken (the time since it landed is
-                              left out)
+                              a landed task runs again by itself when its
+                              own worker is woken (SendMessage), the time
+                              since it landed left out; `--agent <its own
+                              worker>` reopens it too
   eta   <task> <dur left> [--gut <dur>] [--note N]
                               [--why wait|blocked|scope|load|ready]
                               [--title T] [--agent <id>] [--repo R]
@@ -1463,11 +1463,27 @@ pub fn apply(
                 let i = at.ok_or_else(missing)?;
                 let row = rows[i].as_object_mut().ok_or("row is not an object")?;
                 let held_by = row.get("agent_id").and_then(Value::as_str);
-                return match f.agent.as_deref() {
-                    Some(agent) if held_by == Some(agent) => Ok(reopen(row, &key, agent, f, now)),
-                    _ => Err(format!(
-                        "`{key}` has landed already. Its worker woken again (SendMessage) \
-                         reopens it with `start {key} --agent <that worker's id>`"
+                // Only the row's own worker reopens it (giverny#561): work
+                // by another, or on a command's row, is a task of its own.
+                return match (f.agent.as_deref(), held_by) {
+                    (Some(agent), Some(own)) if own == agent => {
+                        Ok(reopen(row, &key, agent, f, now))
+                    }
+                    (Some(agent), own) => Err(format!(
+                        "`{key}` has landed already, and {} not {agent}'s: give this work \
+                         its own key, `start {key}-2 --agent {agent}`",
+                        match own {
+                            Some(own) => format!("its worker was {own},"),
+                            None => "it was a command's row,".to_string(),
+                        }
+                    )),
+                    (None, Some(own)) => Err(format!(
+                        "`{key}` has landed already. Its worker {own} woken again reopens it \
+                         by itself; else `start {key} --agent {own}`"
+                    )),
+                    (None, None) => Err(format!(
+                        "`{key}` has landed already: new work on it goes under a key of its \
+                         own, `start {key}-2`"
                     )),
                 };
             }
@@ -1916,6 +1932,73 @@ pub(crate) fn reopen_auto(dir: &Path, session: &str, task: &str, now: u64) -> Op
          out of its time, and it lands again when this ends",
         feed::fmt_span((gap / 1000) as i64)
     ))
+}
+
+/// Whether every row worker `agent` holds has landed, and it holds one: a
+/// call of its own now means it was woken ([`reopen_woken`]).
+pub(crate) fn all_landed(doc: &Value, agent: &str) -> bool {
+    let mut held = doc
+        .get("rows")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(|r| r.get("agent_id").and_then(Value::as_str) == Some(agent))
+        .peekable();
+    held.peek().is_some() && held.all(|r| stage_of(r) == Some(feed::Stage::Done))
+}
+
+/// Worker `agent`, woken after its task landed (giverny#561): its
+/// manager's `SendMessage` reached it, or it called a tool again. Its
+/// latest landed row is Running again, as `start <task> --agent <it>`
+/// reopens it: the time the row sat landed is left out of its working
+/// time, and the row lands again at the worker's next end. A landing
+/// Giverny made by itself is told again in the history as `Reopened` and
+/// its notice, unread, taken back ([`reopen_auto`]). Nothing when a row of
+/// the worker's is Running already (paused or held included: those are
+/// its manager's to resume) or none is its. Says what it did.
+pub(crate) fn reopen_woken(dir: &Path, session: &str, agent: &str, now: u64) -> Option<String> {
+    let file = file_for(dir, session);
+    std::fs::metadata(&file).ok()?;
+    let (key, landed, said) = {
+        let _lock = Lock::take(&file).ok()?;
+        let mut doc = read_doc(dir, session)?;
+        let rows = rows_mut(&mut doc).ok()?;
+        let mine =
+            |r: &Map<String, Value>| r.get("agent_id").and_then(Value::as_str) == Some(agent);
+        let held: Vec<(usize, &Map<String, Value>)> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| Some((i, r.as_object()?)))
+            .filter(|(_, r)| mine(r))
+            .collect();
+        if held
+            .iter()
+            .any(|(_, r)| stage_of(r) != Some(feed::Stage::Done))
+        {
+            return None;
+        }
+        let i = held
+            .iter()
+            .max_by_key(|(_, r)| ms_of(r, "ended").unwrap_or(0))
+            .map(|(i, _)| *i)?;
+        let row = rows[i].as_object_mut()?;
+        let key = row.get("key").and_then(Value::as_str)?.to_string();
+        let landed = (row.get("auto_landed").and_then(Value::as_bool) == Some(true))
+            .then(|| record_of(row, session, &sleeps::load(dir)))
+            .flatten();
+        let said = reopen(row, &key, agent, &Flags::default(), now);
+        write(&file, &doc).ok()?;
+        (key, landed, said)
+    };
+    if let (Some(h), Some(mut rec)) = (manage_history::path(dir), landed) {
+        rec.outcome = Some(REOPENED.to_string());
+        if let Err(e) = manage_history::append(&h, &rec) {
+            eprintln!("giverny manage: {}: {e}", h.display());
+        }
+    }
+    crate::manage_land::retract(dir, session, &key);
+    Some(said)
 }
 
 /// The outcome a reopened landing's history line is told again with: no

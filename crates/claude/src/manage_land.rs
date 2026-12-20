@@ -729,6 +729,83 @@ mod tests {
     }
 
     #[test]
+    fn a_woken_worker_runs_its_landed_task_again() {
+        let (dir, s) = (scratch("woken"), "land-woken");
+        // poly#1023's day: the worker ends, its row lands itself; a review
+        // finds gaps and the manager wakes the same worker (giverny#561).
+        run(&dir, s, "start t1 --eta 20 --agent w1", T0).unwrap();
+        worker_stopped(&dir, &stop(s, "w1"), T0 + 16 * MIN);
+        assert_eq!(stage(&dir, s, "t1"), Some(feed::Stage::Done));
+        let said = manage::reopen_woken(&dir, s, "w1", T0 + 25 * MIN).unwrap();
+        assert!(
+            said.starts_with("reopened t1: its worker w1 runs again"),
+            "{said}"
+        );
+        let r = the_row(&dir, s, "t1");
+        assert_eq!(manage::stage_of(&r), Some(feed::Stage::Running));
+        assert!(!r.contains_key("landing") && !r.contains_key("auto_landed"));
+        assert!(!r.contains_key(ENDED), "awake: its own end lands it");
+        assert_eq!(manage::u64_of(&r, "paused_s"), Some(9 * 60));
+        assert_eq!(deliver(&dir, s, T0 + 25 * MIN), None, "the notice went");
+        assert_eq!(history(&dir)[0].outcome.as_deref(), Some(manage::REOPENED));
+        // Running already: nothing more.
+        assert_eq!(manage::reopen_woken(&dir, s, "w1", T0 + 26 * MIN), None);
+        // Its next end lands it again, the landed span left out.
+        worker_stopped(&dir, &stop(s, "w1"), T0 + 40 * MIN);
+        assert_eq!(stage(&dir, s, "t1"), Some(feed::Stage::Done));
+        let h = history(&dir);
+        assert_eq!(
+            (h[1].outcome.as_deref(), h[1].work_s),
+            (Some("Done"), 31 * 60)
+        );
+
+        // Handed on: its later task is the one woken; one landed by hand,
+        // review and all, runs again too.
+        run(&dir, s, "start t2 --eta 5 --agent w1", T0 + 41 * MIN).unwrap();
+        run(&dir, s, "land t2 --review ita-look", T0 + 41 * MIN).unwrap();
+        assert!(
+            manage::reopen_woken(&dir, s, "w1", T0 + 50 * MIN)
+                .unwrap()
+                .contains("t2")
+        );
+        assert_eq!(stage(&dir, s, "t2"), Some(feed::Stage::Running));
+        assert_eq!(stage(&dir, s, "t1"), Some(feed::Stage::Done));
+        assert!(!the_row(&dir, s, "t2").contains_key("review"));
+        // A worker with no row, or another session's feed: nothing.
+        assert_eq!(manage::reopen_woken(&dir, s, "w9", T0 + 51 * MIN), None);
+        assert_eq!(
+            manage::reopen_woken(&dir, "other", "w1", T0 + 51 * MIN),
+            None
+        );
+    }
+
+    #[test]
+    fn start_on_a_landed_row_that_is_not_the_workers_says_to_use_a_key_of_its_own() {
+        let (dir, s) = (scratch("not-its"), "land-not-its");
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        run(&dir, s, &format!("start p858 --cmd {}", child.id()), T0).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        run(&dir, s, "land p858", T0 + MIN).ok();
+        assert_eq!(stage(&dir, s, "p858"), Some(feed::Stage::Done));
+        let e = run(&dir, s, "start p858 --agent w1 --eta 22", T0 + 2 * MIN).unwrap_err();
+        assert!(e.contains("it was a command's row"), "{e}");
+        assert!(e.contains("`start p858-2 --agent w1`"), "{e}");
+        run(&dir, s, "start t1 --eta 5 --agent w2", T0).unwrap();
+        run(&dir, s, "land t1", T0 + MIN).unwrap();
+        let e = run(&dir, s, "start t1 --agent w1", T0 + 2 * MIN).unwrap_err();
+        assert!(e.contains("its worker was w2"), "{e}");
+        assert!(
+            run(&dir, s, "start t1 --agent w2", T0 + 2 * MIN)
+                .unwrap()
+                .contains("reopened")
+        );
+    }
+
+    #[test]
     fn more_work_under_a_row_that_landed_itself_reopens_it() {
         let (dir, s) = (scratch("reopen"), "land-reopen");
         // A worker's row lands at its end; its notice waits, unread.

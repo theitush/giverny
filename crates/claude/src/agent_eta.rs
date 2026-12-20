@@ -505,6 +505,65 @@ fn parse_args(args: &[String]) -> Result<(String, u64, Option<String>, Option<St
     Ok((agent.clone(), left_s, note, session))
 }
 
+/// `giverny eta <agent>` for a worker that holds a row of `session`'s
+/// manager feed (giverny#561): the row's new estimate, as `giverny-manage
+/// eta <task>` gives it, when the worker's row runs; when all it holds has
+/// landed, nothing would show the figure, and the error says what would.
+/// `None` for an agent that holds no row: its agent ETA is the figure.
+fn on_row(
+    dir: &Path,
+    session: &str,
+    agent: &str,
+    left_s: u64,
+    note: Option<&str>,
+    now: u64,
+) -> Option<Result<String, String>> {
+    let doc = manage::read_doc(dir, session)?;
+    let held: Vec<&Map<String, Value>> = doc
+        .get("rows")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|r| r.get("agent_id").and_then(Value::as_str) == Some(agent))
+        .collect();
+    let key_of = |r: &Map<String, Value>| r.get("key").and_then(Value::as_str).map(String::from);
+    let running = held
+        .iter()
+        .filter(|r| manage::stage_of(r) == Some(crate::feed::Stage::Running))
+        .find_map(|r| {
+            key_of(r).filter(|k| manage::current_worker(&doc, k).as_deref() == Some(agent))
+        });
+    if let Some(key) = running {
+        let flags = manage::Flags {
+            note: note.map(String::from),
+            ..manage::Flags::default()
+        };
+        return Some(manage::run_in(
+            dir,
+            session,
+            &manage::Cmd::Eta(key, left_s),
+            &flags,
+            now,
+        ));
+    }
+    let landed = held
+        .iter()
+        .filter(|r| manage::stage_of(r) == Some(crate::feed::Stage::Done))
+        .max_by_key(|r| {
+            r.get("ended")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string()
+        })
+        .and_then(|r| key_of(r))?;
+    Some(Err(format!(
+        "{agent}'s task `{landed}` has landed, so no row shows this figure. When the worker \
+         works on it again its row runs again by itself; else `giverny-manage start {landed} \
+         --agent {agent} --eta {}m`",
+        left_s.div_ceil(60)
+    )))
+}
+
 /// `giverny eta …`: record the estimate and say what the pane will show.
 pub fn main(args: &[String]) -> i32 {
     let (agent, left_s, note, session) = match parse_args(args) {
@@ -527,6 +586,20 @@ pub fn main(args: &[String]) -> i32 {
         return 2;
     };
     let now = manage::now_ms();
+    // A manager task's worker: the figure is its row's, which is what the
+    // panel shows of it, not an agent ETA (giverny#561).
+    let feeds = crate::feed::feed_dir();
+    match on_row(&feeds, &session, &agent, left_s, note.as_deref(), now) {
+        Some(Ok(said)) => {
+            println!("{said}");
+            return 0;
+        }
+        Some(Err(e)) => {
+            eprintln!("giverny eta: {e}");
+            return 1;
+        }
+        None => {}
+    }
     match set(
         &crate::feed::feed_dir(),
         &session,
@@ -581,6 +654,42 @@ mod tests {
         // Nothing a feed search would take for a feed.
         assert!(!dir.join("s1.json").exists());
         assert!(set(&dir, "s1", "../x", 60, None, T0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_task_workers_figure_goes_on_its_row() {
+        let dir = temp("on-row");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manage = |line: &str, now: u64| {
+            let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+            let (cmd, flags) = manage::parse_args(&args).unwrap();
+            manage::run_in(&dir, "s1", &cmd, &flags, now).unwrap()
+        };
+        assert!(on_row(&dir, "s1", "w1", 600, None, T0).is_none(), "no feed");
+        manage("start t1 --eta 20 --agent w1", T0);
+        let said = on_row(&dir, "s1", "w1", 35 * 60, None, T0 + 10 * MIN)
+            .unwrap()
+            .unwrap();
+        assert!(said.contains("t1"), "{said}");
+        let doc = manage::read_doc(&dir, "s1").unwrap();
+        assert_eq!(doc["rows"][0]["eta_s"], 45 * 60, "10m in, 35m left");
+        assert!(read(&dir, "s1").is_empty(), "no agent ETA beside it");
+        // Landed: nothing would show it, and it says so (giverny#561).
+        manage("land t1", T0 + 20 * MIN);
+        let e = on_row(&dir, "s1", "w1", 35 * 60, None, T0 + 30 * MIN)
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            e.contains("`t1` has landed, so no row shows this figure"),
+            "{e}"
+        );
+        assert!(
+            e.contains("giverny-manage start t1 --agent w1 --eta 35m"),
+            "{e}"
+        );
+        // An agent that holds no row: its agent ETA.
+        assert!(on_row(&dir, "s1", "w9", 600, None, T0).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
