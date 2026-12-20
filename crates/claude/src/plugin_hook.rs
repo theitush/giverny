@@ -269,6 +269,18 @@ pub fn payload_of(input: &str) -> Option<Value> {
     {
         m.insert("own_eta".into(), json!(task));
     }
+    // The session's own `SendMessage` that woke a worker whose turn had
+    // ended (its response names it, `resumedAgentId`): that worker's
+    // landed task runs again (giverny#561). Read whole only then.
+    if !m.contains_key("agent_id")
+        && m.get("tool_name").and_then(Value::as_str) == Some("SendMessage")
+        && m.get("hook_event_name").and_then(Value::as_str) == Some("PostToolUse")
+        && input.contains("resumedAgentId")
+        && let Ok(s) = serde_json::from_str::<Spawn>(input)
+        && let Some(id) = s.tool_response.as_ref().and_then(resumed_agent)
+    {
+        m.insert("woke_agent".into(), json!(id));
+    }
     // The session's own `Skill` call: which skill, for the manager mark
     // ([`crate::managers`]). Its response is the skill's text, never read.
     if skill && let Ok(s) = serde_json::from_str::<Spawn>(input) {
@@ -282,6 +294,29 @@ pub fn payload_of(input: &str) -> Option<Value> {
         }
     }
     Some(Value::Object(m))
+}
+
+/// The worker a `SendMessage` response says it woke: its `resumedAgentId`,
+/// in the response as an object, or as the text of one (Claude Code
+/// 2.1.3xx gives either).
+fn resumed_agent(response: &Value) -> Option<String> {
+    let of = |v: &Value| {
+        v.get("resumedAgentId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(String::from)
+    };
+    match response {
+        Value::String(s) => of(&serde_json::from_str::<Value>(s).ok()?),
+        Value::Array(parts) => parts.iter().find_map(|p| {
+            p.get("text")
+                .and_then(Value::as_str)
+                .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                .and_then(|v| of(&v))
+        }),
+        v => of(v),
+    }
 }
 
 /// Whether this process runs for a session a Giverny pane shows: a tab's
@@ -377,6 +412,7 @@ pub fn run_with(
     // running (giverny#370), and its own that went quiet (giverny#450).
     let asks: Vec<String> = [
         away,
+        woke(payload, dir, session, now),
         manage_inbox::deliver(dir, &ledger, session, now),
         // Its tasks that landed themselves, to check (giverny#580).
         crate::manage_land::deliver(dir, session, now),
@@ -452,6 +488,22 @@ fn spawned(payload: &Value, dir: &Path, session: &str, in_tab: bool) -> Option<S
     agent_eta::dispatcher_ask(dir, session, &agent, description.as_deref())
 }
 
+/// The dispatcher's `SendMessage` woke a worker whose task had landed
+/// (giverny#561): the task is Running again, and the dispatcher is told,
+/// with the old figure to replace.
+fn woke(payload: &Value, dir: &Path, session: &str, now: u64) -> Option<String> {
+    let agent = text(payload, "woke_agent")?;
+    let said = manage::reopen_woken(dir, session, &agent, now)?;
+    let key = said
+        .strip_prefix("reopened ")
+        .and_then(|s| s.split(':').next())
+        .unwrap_or("<task>");
+    Some(format!(
+        "Giverny: {said}. Its estimate is still the one it landed with: give the new \
+         work's with `giverny-manage eta {key} <dur>`."
+    ))
+}
+
 /// A worker's call: its re-estimate ask, when something tracks it — a
 /// Giverny tab, or a manager session.
 fn worker(caller: &Caller, payload: &Value, dir: &Path, now: u64, in_tab: bool) -> Option<String> {
@@ -460,6 +512,15 @@ fn worker(caller: &Caller, payload: &Value, dir: &Path, now: u64, in_tab: bool) 
     match manager_doc(dir, &caller.session) {
         Err(()) => return None,
         Ok(Some((file, d))) if holds_row(&d, &caller.agent_id, desc) => {
+            // Calling tools again after its task landed: woken, so the
+            // task runs again (giverny#561), should the message that woke
+            // it not have said so. Its report is its turn's end, not a
+            // wake.
+            if text(payload, "tool_name").as_deref() != Some("SubagentHandback")
+                && manage::all_landed(&d, &caller.agent_id)
+            {
+                manage::reopen_woken(dir, &caller.session, &caller.agent_id, now);
+            }
             // A shell it left in the background is its task's
             // (giverny#472).
             if let Some(bg) = payload.get("bg_shell")
@@ -1183,5 +1244,80 @@ mod tests {
             .unwrap();
         assert_eq!(p["session_id"], "s1");
         assert!(p.get("spawned_agent").is_none());
+    }
+
+    #[test]
+    fn a_send_message_that_woke_a_worker_names_it() {
+        let input = |r: Value| {
+            json!({"session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "SendMessage",
+                   "tool_input": {"to": "a1", "message": "…"}, "tool_response": r})
+            .to_string()
+        };
+        let woke = json!({"success": true, "message": "Resuming agent a1", "resumedAgentId": "a1"});
+        let p = payload_of(&input(woke.clone())).unwrap();
+        assert_eq!(p["woke_agent"], "a1");
+        let p = payload_of(&input(json!(woke.to_string()))).unwrap();
+        assert_eq!(p["woke_agent"], "a1", "as text");
+        let p = payload_of(&input(json!([{"type": "text", "text": woke.to_string()}]))).unwrap();
+        assert_eq!(p["woke_agent"], "a1", "as content");
+        // Queued for a worker mid-turn: it woke nothing.
+        let p = payload_of(&input(json!({"success": true, "message": "queued"}))).unwrap();
+        assert!(p.get("woke_agent").is_none());
+    }
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("giverny-hook-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn stage(dir: &Path, s: &str, key: &str) -> Option<crate::feed::Stage> {
+        let doc = manage::read_doc(dir, s).unwrap();
+        let rows = doc["rows"].as_array().unwrap();
+        rows.iter()
+            .filter_map(Value::as_object)
+            .find(|r| r["key"] == key)
+            .and_then(manage::stage_of)
+    }
+
+    fn manage(dir: &Path, s: &str, line: &str, now: u64) {
+        let args: Vec<String> = line.split_whitespace().map(String::from).collect();
+        let (cmd, flags) = manage::parse_args(&args).unwrap();
+        manage::run_in(dir, s, &cmd, &flags, now).unwrap();
+    }
+
+    #[test]
+    fn a_landed_task_runs_again_when_its_worker_is_woken() {
+        const T0: u64 = 1_790_000_000_000;
+        const MIN: u64 = 60_000;
+        let (dir, s) = (temp("woken"), "hook-woken");
+        manage(&dir, s, "start t1 --eta 20 --agent w1", T0);
+        manage(&dir, s, "land t1", T0 + 10 * MIN);
+        // The manager's message wakes it: Running again, and told so.
+        let send = json!({"session_id": s, "hook_event_name": "PostToolUse",
+            "tool_name": "SendMessage", "tool_input": {"to": "w1", "message": "…"},
+            "tool_response": {"success": true, "resumedAgentId": "w1"}})
+        .to_string();
+        let out = run(&payload_of(&send).unwrap(), &dir, T0 + 15 * MIN, false).unwrap();
+        assert!(
+            out.contains("reopened t1: its worker w1 runs again"),
+            "{out}"
+        );
+        assert!(out.contains("giverny-manage eta t1 <dur>"), "{out}");
+        assert_eq!(stage(&dir, s, "t1"), Some(crate::feed::Stage::Running));
+
+        // Woken with no word of it (an older Claude Code): its own next
+        // call does it; its report does not.
+        manage(&dir, s, "land t1", T0 + 20 * MIN);
+        let call = |tool: &str| {
+            json!({"session_id": s, "agent_id": "w1", "hook_event_name": "PostToolUse",
+                   "tool_name": tool})
+        };
+        run(&call("SubagentHandback"), &dir, T0 + 21 * MIN, false);
+        assert_eq!(stage(&dir, s, "t1"), Some(crate::feed::Stage::Done));
+        run(&call("Read"), &dir, T0 + 25 * MIN, false);
+        assert_eq!(stage(&dir, s, "t1"), Some(crate::feed::Stage::Running));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
