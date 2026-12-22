@@ -42,8 +42,15 @@ pub struct RenderShared {
     /// `window.opacity`, as far as the window can show it: 1.0 wherever
     /// the window was not made see-through.
     pub opacity: f32,
+    /// `theme.texture`: whether the theme's texture is drawn.
+    pub texture: bool,
+    /// What the texture is laid out across: the whole area around the grids,
+    /// so it runs on through margins and splits. `None`: each grid alone.
+    pub ground: Option<Rect>,
     metrics: Option<(u32, CellMetrics)>,
     pub(crate) generation: u32,
+    /// Ctrl+hover image previews, decoded once for every tab.
+    pub(crate) previews: crate::preview::Previews,
 }
 
 impl RenderShared {
@@ -59,8 +66,11 @@ impl RenderShared {
             theme,
             font_size,
             opacity: 1.0,
+            texture: true,
+            ground: None,
             metrics: None,
             generation: 0,
+            previews: crate::preview::Previews::default(),
         })
     }
 
@@ -68,6 +78,22 @@ impl RenderShared {
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// The terminal's empty background over `rect`: its colour, as solid as
+    /// the window is, and the theme's texture.
+    pub fn paint_ground(&self, painter: &egui::Painter, rect: Rect) {
+        painter.rect_filled(rect, 0.0, see_through(self.theme.bg, self.opacity));
+        painter.extend(self.texture_over(rect));
+    }
+
+    /// The texture alone, for the margins, which have a colour already.
+    pub fn texture_over(&self, rect: Rect) -> Vec<Shape> {
+        if !self.texture {
+            return Vec::new();
+        }
+        let area = self.ground.unwrap_or(rect);
+        self.theme.look.texture.shapes(area, rect, self.opacity)
     }
 
     pub(crate) fn metrics_for(&mut self, px: f32) -> CellMetrics {
@@ -150,6 +176,9 @@ pub struct TabView {
     pub search: Option<Search>,
     /// Click target under the pointer while Ctrl is held.
     hover_target: Option<(ClickTarget, u16, u16, u16)>,
+    /// The image path under that target and its preview ticket, asked for
+    /// once per hover.
+    preview: Option<(PathBuf, u64)>,
     /// Keyboard hints (`Ctrl+Shift+E`): every URL and path on screen, labelled.
     hints: Option<Hints>,
     /// Uploaded image textures, keyed by graphics id.
@@ -266,6 +295,7 @@ impl Default for TabView {
             blink_from: None,
             search: None,
             hover_target: None,
+            preview: None,
             hints: None,
             textures: std::collections::HashMap::new(),
             paste_chord: input::PasteChord::default(),
@@ -386,6 +416,7 @@ impl TabView {
         self.handle_search(ui, session, rect, ppp, metrics);
         self.handle_hints(ui, session, rect, ppp, metrics);
         self.handle_click_targets(ui, session, &response, rect, ppp, metrics);
+        self.request_preview(ui, shared, session);
         // Ctrl over a path or URL makes the pointer ours: we open what is
         // under it, so the click must not also reach the program. Claude Code
         // opens hyperlinks itself (`onHyperlinkClick` → `xdg-open`), and a
@@ -522,7 +553,7 @@ impl TabView {
             return response;
         }
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, see_through(shared.theme.bg, shared.opacity));
+        shared.paint_ground(&painter, rect);
         // Search match rows, as bands across the grid.
         let search_bands: Vec<Rect> = self
             .search
@@ -602,6 +633,14 @@ impl TabView {
                 Vec2::new((len as f32 * metrics.cell_w as f32) / ppp, 1.0),
             );
             painter.rect_filled(underline, 0.0, shared.theme.ansi[12]);
+            if let Some((path, ticket)) = &self.preview {
+                let anchor = Rect::from_min_size(
+                    Pos2::new(x, rect.min.y + (*line as f32 * metrics.cell_h as f32) / ppp),
+                    Vec2::new(underline.width(), metrics.cell_h as f32 / ppp),
+                );
+                shared.previews.poll(ui.ctx());
+                shared.previews.paint(ui, *ticket, path, anchor);
+            }
         }
 
         response
@@ -1291,6 +1330,23 @@ impl TabView {
             session.mark_dirty();
         } else {
             self.search = Some(search);
+        }
+    }
+
+    /// Ctrl over an image path: ask for its preview when the hover starts,
+    /// and again on the next one, so a file rewritten since is seen anew.
+    fn request_preview(&mut self, ui: &Ui, shared: &mut RenderShared, session: &TermSession) {
+        let Some(path) = self
+            .hover_target
+            .as_ref()
+            .and_then(|(target, ..)| crate::preview::image_path(target))
+        else {
+            self.preview = None;
+            return;
+        };
+        if self.preview.as_ref().is_none_or(|(p, _)| *p != path) {
+            let ticket = shared.previews.request(ui.ctx(), &path, session.child_pid);
+            self.preview = Some((path, ticket));
         }
     }
 
