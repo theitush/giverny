@@ -19,6 +19,12 @@
 //! session from the very hooks in question, so a nested session would
 //! claim the tab before anything could tell the two apart.
 //!
+//! A WSL tab of the Windows app has no [`APP_PID_ENV`]: a Windows pid means
+//! nothing in there. The relay is a Linux program all the same and sees its
+//! own parents, so it walks them to the top and turns away a claude inside a
+//! claude ([`lineage_without_app`], giverny#592). With no app to reach, one
+//! claude alone is trusted, a multiplexer's too.
+//!
 //! Where the walk cannot see a claude at all — a relay that runs as a
 //! Windows program on behalf of a session inside WSL, whose parents are not
 //! that session's — it has nothing to judge by and trusts the tab id, as
@@ -40,7 +46,8 @@ pub enum Lineage {
     /// A second claude on the way, or a claude whose parents never reach
     /// the app: some other session that inherited the tab's identity.
     Nested,
-    /// No claude seen on the way: nothing to judge by.
+    /// No claude seen on the way, or only one and no app to reach:
+    /// nothing to judge by.
     Unknown,
 }
 
@@ -86,6 +93,38 @@ pub fn lineage(
     } else {
         Lineage::Nested
     }
+}
+
+/// [`lineage`] where no app is known (a WSL tab of the Windows app): walk
+/// from `start` to the top, and a second claude on the way is
+/// [`Lineage::Nested`]. One or none stays [`Lineage::Unknown`].
+///
+/// The walk ends at a background daemon's `bg-pty-host`: it and the daemon
+/// above it are processes named claude too, and no session.
+pub fn lineage_without_app(
+    start: u32,
+    parent: impl Fn(u32) -> Option<u32>,
+    is_claude: impl Fn(u32) -> bool,
+    is_pty_host: impl Fn(u32) -> bool,
+) -> Lineage {
+    let mut claudes = 0usize;
+    let mut pid = start;
+    for _ in 0..MAX_DEPTH {
+        if is_claude(pid) {
+            if is_pty_host(pid) {
+                break;
+            }
+            claudes += 1;
+            if claudes > 1 {
+                return Lineage::Nested;
+            }
+        }
+        match parent(pid) {
+            Some(p) if p != pid && p != 0 => pid = p,
+            _ => break,
+        }
+    }
+    Lineage::Unknown
 }
 
 /// The environment variable Claude Code gives a session its background
@@ -285,10 +324,12 @@ fn runs_as_bg_worker(pid: u32) -> bool {
     let Some(start) = proc_parent(pid) else {
         return false;
     };
-    under_pty_host(start, proc_parent, proc_is_claude, |p| {
-        std::fs::read(format!("/proc/{p}/cmdline")).is_ok_and(|cmd| is_pty_host_cmdline(&cmd))
-    })
-    .unwrap_or(false)
+    under_pty_host(start, proc_parent, proc_is_claude, proc_is_pty_host).unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn proc_is_pty_host(pid: u32) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmd| is_pty_host_cmdline(&cmd))
 }
 
 /// The daemon's pty host, by its command line: it runs with
@@ -320,16 +361,32 @@ pub fn is_claude_name(name: &str) -> bool {
 }
 
 /// The lineage of the session that ran this process, judged against the
-/// app named in [`APP_PID_ENV`]. `Unknown` when the variable is missing or
-/// unreadable — a tab spawned by a Giverny that did not set it.
+/// app named in [`APP_PID_ENV`]. When the variable is missing or unreadable
+/// — a WSL tab of the Windows app — by [`lineage_without_app`].
 pub fn of_this_process() -> Lineage {
     let Some(app) = std::env::var(APP_PID_ENV)
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
     else {
-        return Lineage::Unknown;
+        return of_process_without_app(std::process::id());
     };
     of_process(std::process::id(), app)
+}
+
+/// The lineage of the session above `pid` with no app to judge it against.
+#[cfg(target_os = "linux")]
+fn of_process_without_app(pid: u32) -> Lineage {
+    let Some(start) = proc_parent(pid) else {
+        return Lineage::Unknown;
+    };
+    lineage_without_app(start, proc_parent, proc_is_claude, proc_is_pty_host)
+}
+
+/// Every Giverny tab outside WSL names its app; a Windows relay without one
+/// speaks for a session inside WSL, whose parents it cannot see.
+#[cfg(not(target_os = "linux"))]
+fn of_process_without_app(_pid: u32) -> Lineage {
+    Lineage::Unknown
 }
 
 /// The lineage of the session above `pid`, judged against `app`.
@@ -423,6 +480,58 @@ mod tests {
             (400, 320, false),
         ];
         assert_eq!(walk(&tree, 400, APP), Lineage::Nested);
+    }
+
+    /// [`lineage_without_app`] from `start`, `hosts` being pty hosts.
+    fn walk_to_top(tree: &[(u32, u32, bool)], start: u32, hosts: &[u32]) -> Lineage {
+        let map: HashMap<u32, (u32, bool)> = tree.iter().map(|&(p, pp, c)| (p, (pp, c))).collect();
+        lineage_without_app(
+            start,
+            |p| map.get(&p).map(|e| e.0),
+            |p| map.get(&p).is_some_and(|e| e.1),
+            |p| hosts.contains(&p),
+        )
+    }
+
+    /// giverny#592: a WSL tab names no app, and a claude inside its claude
+    /// is still told apart.
+    #[test]
+    fn without_an_app_a_claude_inside_a_claude_is_nested() {
+        // init → WSL's relay → shell → claude → bash → node → claude → sh
+        let tree = [
+            (1, 0, false),
+            (190, 1, false),
+            (200, 190, false),
+            (300, 200, true),
+            (310, 300, false),
+            (320, 310, false),
+            (330, 320, true),
+            (400, 330, false),
+        ];
+        assert_eq!(walk_to_top(&tree, 400, &[]), Lineage::Nested);
+        // The tab's own: its hook's shell, or the hook right under it.
+        assert_eq!(walk_to_top(&tree, 310, &[]), Lineage::Unknown);
+        assert_eq!(walk_to_top(&tree, 300, &[]), Lineage::Unknown);
+        // No claude at all.
+        assert_eq!(walk_to_top(&tree, 200, &[]), Lineage::Unknown);
+        assert!(Lineage::Unknown.is_tabs());
+    }
+
+    /// The daemon and its pty host are named claude and are no session's; a
+    /// claude inside the job's own is still a second one.
+    #[test]
+    fn a_pty_host_is_not_a_second_claude() {
+        // init → claude daemon → claude bg-pty-host → claude → sh → claude
+        let tree = [
+            (1, 0, false),
+            (500, 1, true),
+            (510, 500, true),
+            (520, 510, true),
+            (530, 520, false),
+            (540, 530, true),
+        ];
+        assert_eq!(walk_to_top(&tree, 530, &[510]), Lineage::Unknown);
+        assert_eq!(walk_to_top(&tree, 540, &[510]), Lineage::Nested);
     }
 
     /// giverny#576: a Giverny started from another's tab keeps nothing that
