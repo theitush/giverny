@@ -1,0 +1,44 @@
+#!/bin/bash
+# An off-screen display for test windows, so they never appear on Ita's screen
+# or take his keyboard focus. Rendering there is software (llvmpipe): it says
+# nothing about the GPU path.
+#   test-display start <n>        start display :<n> (use your task's number)
+#   test-display shot <n> <png>   capture it
+#   test-display stop <n>         stop the one started here
+# Launch the app with DISPLAY=:<n> LIBGL_ALWAYS_SOFTWARE=1, and without
+# WAYLAND_DISPLAY or GALLIUM_DRIVER.
+set -eu
+T=/home/ita/giverny/.toolchain/xvfb; export LD_LIBRARY_PATH=$T/usr/lib/x86_64-linux-gnu
+listening() { grep -q "@/tmp/.X11-unix/X${n}$" /proc/net/unix; }
+cmd=${1:?start|shot|stop}; n=${2:?display number}
+case $n in ''|*[!0-9]*|0) echo "not a test display: $n" >&2; exit 2;; esac
+D=/tmp/giverny-display-$n; pid=$(cat "$D/pid" 2>/dev/null || true)
+up() { [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] && tr "\0" " " < "/proc/$pid/cmdline" | grep -q "Xvfb-local :$n "; }
+case $cmd in
+start)
+  up && { echo ":$n is up"; exit 0; }
+  listening && { echo ":$n is taken" >&2; exit 1; }
+  ln -sfn "$T/usr/bin" /tmp/xkb  # where this Xvfb looks for xkbcomp; WSL has none in /usr/bin
+  mkdir -p "$D"
+  setsid "$T/usr/bin/Xvfb-local" ":$n" -screen 0 1600x1000x24 -fbdir "$D" -nolisten tcp -nolisten unix -noreset > "$D/log" 2>&1 < /dev/null &
+  echo $! > "$D/pid"
+  for _ in $(seq 50); do listening && { echo ":$n"; exit 0; }; sleep 0.1; done
+  cat "$D/log" >&2; exit 1;;
+shot)
+  up || { echo ":$n is not up" >&2; exit 1; }
+  python3 - "$D/Xvfb_screen0" "${3:?png}" <<'P'
+import struct,sys,zlib
+d=open(sys.argv[1],'rb').read(); h=struct.unpack('>25I',d[:100])
+size,w,ht,order,bpl,nc=h[0],h[4],h[5],h[7],h[12],h[19]
+o=size+nc*12; out=bytearray(); a=(2,1,0) if order==0 else (1,2,3)
+for y in range(ht):
+    r=d[o+y*bpl:o+y*bpl+w*4]; px=bytearray(w*3)
+    for i in range(3): px[i::3]=r[a[i]::4]
+    out+=b'\0'+px
+c=lambda t,b: struct.pack('>I',len(b))+t+b+struct.pack('>I',zlib.crc32(t+b))
+open(sys.argv[2],'wb').write(b'\x89PNG\r\n\x1a\n'+c(b'IHDR',struct.pack('>IIBBBBB',w,ht,8,2,0,0,0))+c(b'IDAT',zlib.compress(bytes(out)))+c(b'IEND',b''))
+P
+  ;;
+stop) up && kill "$pid"; echo stopped;;
+*) echo "start|shot|stop" >&2; exit 2;;
+esac
