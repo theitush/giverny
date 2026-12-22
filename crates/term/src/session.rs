@@ -392,15 +392,14 @@ impl TermSession {
         out
     }
 
-    /// The live screen row the cursor is on, while the program shows it
-    /// (`DECTCEM`); `None` while it is hidden. Claude Code shows it only
-    /// while its prompt has the keyboard, which is how a walk tells the
-    /// prompt's focus from the strip's or a footer pill's.
+    /// The live screen row the program left the cursor on, shown or hidden.
+    /// Claude Code leaves it in its prompt box only while the prompt has the
+    /// keyboard, which is how a walk tells the prompt's focus from the
+    /// strip's or a footer pill's. Its being shown says nothing: Claude Code
+    /// 2.1.355 draws a cursor of its own and keeps the terminal's hidden
+    /// (giverny#497).
     pub fn cursor_row(&self) -> Option<usize> {
         let term = self.term.lock();
-        if !term.mode().contains(TermMode::SHOW_CURSOR) {
-            return None;
-        }
         usize::try_from(term.grid().cursor.point.line.0).ok()
     }
 

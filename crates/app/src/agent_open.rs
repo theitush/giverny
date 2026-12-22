@@ -63,6 +63,7 @@
 //! A row with none of these still answers the click, with a page saying
 //! what is missing, rather than doing nothing.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -359,6 +360,10 @@ pub fn resumed_session(command: &str) -> Option<String> {
 ///    `Enter to view` hint. A one-line draft stays where it is.
 /// 2. ↑/↓ step the `❯` along the strip onto the worker, read off the
 ///    screen one key at a time; its label is the Agent call's description.
+///    The strip shows `main` and at most five agents (2.1.355). With more it
+///    scrolls under `main`: `↓ N more` sits under the last row and `↑ N
+///    more` at the right of `main`'s own, and ↓ on the last row drawn
+///    brings the next one in. [`Strip`] counts the rows out of sight.
 /// 3. Enter opens that agent's view. The strip keeps the focus, and
 ///    anything typed next goes to the view's prompt — which messages the
 ///    worker. A draft in the main prompt comes along into it.
@@ -373,14 +378,16 @@ pub mod cc_keys {
     pub const PREVIOUS: Keystroke = Keystroke::Up;
     /// Opens the selected strip row's view.
     pub const VIEW: Keystroke = Keystroke::Enter;
-    /// The strip's hint rows while it has the focus.
-    pub const STRIP_HINTS: &[&str] = &["↑/↓ to select", "Enter to view"];
+    /// The strip's hint rows while it has the focus, in small letters:
+    /// Claude Code 2.1.355 writes `enter to view` where 2.1.325 wrote
+    /// `Enter to view`, so hints are matched whatever their case ([`has`]).
+    pub const STRIP_HINTS: &[&str] = &["↑/↓ to select", "enter to view"];
 
     /// The `/tasks` dialog's hint row in list mode, and the part only it
     /// has (the strip's hint also says "↑/↓ to select"). The dialog is not
     /// used any more; it is recognised so an attach never types into it.
     pub const LIST_HINT: &str = "↑/↓ to select";
-    pub const LIST_HINT_CLOSE: &str = "Esc to close";
+    pub const LIST_HINT_CLOSE: &str = "esc to close";
     /// The hint row of an agent's detail card.
     pub const DETAIL_HINT: &str = "← to go back";
     /// Between the agent type and its description on a detail card.
@@ -394,6 +401,11 @@ pub mod cc_keys {
     /// subagent's or teammate's view is. Read off Claude Code 2.1.281's
     /// strip row (`[❯ |  ]<● or ◯> main`, then `↑ N more` right-aligned).
     pub const MAIN_UNVIEWED: &[&str] = &["◯ main", "( ) main"];
+
+    /// Whether `row` carries `hint` (one of the above), whatever its case.
+    pub fn has(row: &str, hint: &str) -> bool {
+        row.to_ascii_lowercase().contains(hint)
+    }
 }
 
 /// Whether Claude Code on this screen shows a worker's view rather than the
@@ -452,13 +464,65 @@ pub struct Item {
     pub id: Option<String>,
 }
 
+/// The focused agent strip as drawn: the rows on screen, and how many more
+/// it says are scrolled out of sight. Its rows are counted from `main` as 0
+/// through every agent, drawn or not, so a step along it is one ↑ or ↓
+/// however far it has scrolled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Strip {
+    /// The rows drawn; one is selected.
+    pub items: Vec<Item>,
+    /// Agents scrolled out above the first one drawn (`↑ N more`).
+    pub above: usize,
+    /// Agents below the last one drawn (`↓ N more`).
+    pub below: usize,
+}
+
+impl Strip {
+    /// The place in the whole strip of the drawn row `row`. `main` stays on
+    /// top while the agents scroll under it.
+    fn index(&self, row: usize) -> usize {
+        if row == 0 && self.has_main() {
+            0
+        } else {
+            self.above + row
+        }
+    }
+
+    fn has_main(&self) -> bool {
+        self.items.first().is_some_and(|m| m.label == "main")
+    }
+
+    /// The selected row's place in the whole strip.
+    fn selected(&self) -> Option<usize> {
+        let row = self.items.iter().position(|it| it.selected)?;
+        Some(self.index(row))
+    }
+
+    /// How many rows the whole strip has, `main` included.
+    fn len(&self) -> usize {
+        self.above + self.items.len() + self.below
+    }
+
+    /// The places of the agent rows drawn.
+    fn drawn(&self) -> impl Iterator<Item = usize> + '_ {
+        (usize::from(self.has_main())..self.items.len()).map(|row| self.index(row))
+    }
+}
+
+/// `N` of a row that ends in `<arrow> N more`.
+fn more(row: &str, arrow: char) -> Option<usize> {
+    let (_, n) = row.trim_end().strip_suffix(" more")?.rsplit_once(arrow)?;
+    n.trim().parse().ok()
+}
+
 /// What the parent's screen shows, as far as the attach cares.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum View {
     /// The prompt box; `draft` when it holds typed text.
     Prompt { draft: bool },
     /// The agent strip under the prompt, with the focus (a `❯` row).
-    Strip(Vec<Item>),
+    Strip(Strip),
     /// The `/tasks` dialog's list.
     List(Vec<Item>),
     /// An agent's detail card, titled with its description.
@@ -479,7 +543,7 @@ pub fn read_view(screen: &str, undimmed: &str) -> View {
 
     let hint = |needle: &str, also: Option<&str>| {
         rows.iter()
-            .rposition(|r| r.contains(needle) && also.is_none_or(|a| r.contains(a)))
+            .rposition(|r| has(r, needle) && also.is_none_or(|a| has(r, a)))
     };
     let top_above = |at: usize| {
         rows[..at]
@@ -503,8 +567,8 @@ pub fn read_view(screen: &str, undimmed: &str) -> View {
     {
         return View::Detail(title.to_string());
     }
-    if let Some(items) = read_strip(&rows) {
-        return View::Strip(items);
+    if let Some(strip) = read_strip(&rows) {
+        return View::Strip(strip);
     }
     match prompt_box(screen, undimmed) {
         Some(b) => View::Prompt { draft: b.draft },
@@ -600,31 +664,54 @@ fn parse_item(row: &str) -> Option<Item> {
 
 /// The agent strip, when it has the focus: the rows under its hint row,
 /// one of them selected. `None` when no strip row is selected.
-fn read_strip(rows: &[&str]) -> Option<Vec<Item>> {
+fn read_strip(rows: &[&str]) -> Option<Strip> {
     let h = rows.iter().rposition(|r| {
-        cc_keys::STRIP_HINTS.iter().any(|hint| r.contains(hint))
-            && !r.contains(cc_keys::LIST_HINT_CLOSE)
+        cc_keys::STRIP_HINTS
+            .iter()
+            .any(|hint| cc_keys::has(r, hint))
+            && !cc_keys::has(r, cc_keys::LIST_HINT_CLOSE)
     })?;
-    let items: Vec<Item> = rows[h + 1..]
+    let drawn: Vec<&str> = rows[h + 1..]
         .iter()
         .map(|r| r.trim())
         // Inside a worker's view a blank row sits under the hint.
         .skip_while(|r| r.is_empty())
         .take_while(|r| !r.is_empty())
-        .filter_map(parse_strip_item)
         .collect();
-    items.iter().any(|it| it.selected).then_some(items)
+    let items: Vec<Item> = drawn.iter().filter_map(|r| parse_strip_item(r)).collect();
+    // Only on the strip's own rows: an agent's label may say anything.
+    let above = drawn
+        .iter()
+        .filter(|r| main_row(r).is_some() || r.starts_with('↑'))
+        .find_map(|r| more(r, '↑'));
+    let below = drawn
+        .iter()
+        .filter(|r| r.starts_with('↓'))
+        .find_map(|r| more(r, '↓'));
+    items.iter().any(|it| it.selected).then(|| Strip {
+        items,
+        above: above.unwrap_or(0),
+        below: below.unwrap_or(0),
+    })
 }
 
 /// `❯ ◯ general-purpose  eta worker     8s · ↓ 27.2k tokens` → `eta worker`
 /// (selected); `● main` → `main`; a row the relay tagged,
 /// `◯ [a95d7f3452a3597df] Reading main.rs`, → `Reading main.rs` with that
-/// id. `↑ N more` rows are not items.
+/// id. `↑ N more` rows are not items; on `main`'s row it is no part of the
+/// label.
 fn parse_strip_item(row: &str) -> Option<Item> {
     let (selected, rest) = match row.strip_prefix(cc_keys::PROMPT) {
         Some(r) => (true, r.trim_start()),
         None => (false, row),
     };
+    if main_row(row).is_some() {
+        return Some(Item {
+            label: "main".into(),
+            selected,
+            id: None,
+        });
+    }
     // The dot: one symbol (`●`, `◯`, a spinner), or `( )` / `(*)` without
     // Unicode.
     let rest = if rest.len() >= 3 && rest.starts_with('(') && rest[2..].starts_with(')') {
@@ -847,10 +934,15 @@ pub struct Attach {
     /// After a key, wait until the view differs from this one, or the
     /// instant passes.
     settle: Option<(Instant, View)>,
-    /// The strip row the last steps were to bring the selection to: a
-    /// screen with it short of there is one the keys have not all reached
-    /// yet, and is waited out like an unchanged one.
+    /// The strip row (its place in the whole strip, [`Strip`]) the last
+    /// steps were to bring the selection to: a screen with it short of there
+    /// is one the keys have not all reached yet, and is waited out like an
+    /// unchanged one.
     expect: Option<usize>,
+    /// The agent rows looked at so far, by place, in a strip of so many
+    /// rows: a strip that scrolls is paged through until the worker's row
+    /// comes up. Another length starts the look over.
+    looked: (usize, BTreeSet<usize>),
     deadline: Instant,
 }
 
@@ -867,6 +959,7 @@ impl Attach {
             last_key: None,
             settle: None,
             expect: None,
+            looked: (0, BTreeSet::new()),
             deadline: now + DEADLINE,
         }
     }
@@ -906,6 +999,26 @@ impl Attach {
             || self.aliases.iter().any(|a| label_matches(label, a))
     }
 
+    /// The row to step to for a look at agents not seen yet, `strip` having
+    /// none of the worker's: a page further down while some are left there,
+    /// then back up (the strip may have been scrolled to begin with).
+    /// `None` once every row has been looked at.
+    fn page(&mut self, strip: &Strip) -> Option<usize> {
+        let len = strip.len();
+        if self.looked.0 != len {
+            self.looked = (len, BTreeSet::new());
+        }
+        self.looked.1.extend(strip.drawn());
+        let last = strip.drawn().last()?;
+        let page = last + strip.drawn().count();
+        let seen = &self.looked.1;
+        let left = |i: &usize| !seen.contains(i);
+        (last + 1..len.min(page + 1))
+            .rfind(left)
+            .or_else(|| (page + 1..len).find(left))
+            .or_else(|| (1..last).rfind(left))
+    }
+
     /// `key`, `n` times in one write; the next look waits for the view
     /// to change from `view`.
     fn push(&mut self, key: Keystroke, n: usize, view: View, now: Instant) -> Tick {
@@ -939,9 +1052,7 @@ impl Attach {
         }
         if let Some((until, before)) = &self.settle {
             let short = match (&view, self.expect) {
-                (View::Strip(items), Some(row)) => {
-                    items.iter().position(|it| it.selected) != Some(row)
-                }
+                (View::Strip(strip), Some(row)) => strip.selected() != Some(row),
                 _ => false,
             };
             if (view == *before || short) && now < *until {
@@ -950,7 +1061,8 @@ impl Attach {
             self.settle = None;
         }
         match &view {
-            View::Strip(items) => {
+            View::Strip(strip) => {
+                let items = &strip.items;
                 // Rows tagged with ids: the id alone says which is the
                 // worker's. A busy worker's label is Claude
                 // Code's summary of what it is doing, never its description.
@@ -965,29 +1077,36 @@ impl Attach {
                         Some(id) => it.id.as_deref() == Some(id),
                         None => self.names(&it.label),
                     })
-                    .map(|(i, _)| i)
+                    .map(|(row, _)| strip.index(row))
                     .collect();
                 // The strip's first row is `main`; the rest are agents.
-                let listed = by_id.is_none() && items.first().is_some_and(|m| m.label == "main");
-                let only = (listed && self.only_agent && items.len() == 2)
+                let listed = by_id.is_none() && strip.has_main();
+                let only = (listed && self.only_agent && strip.len() == 2)
                     .then_some(1)
                     .or_else(|| {
                         let (i, n) = self.order?;
-                        (listed && items.len() == n + 1).then_some(1 + i)
+                        (listed && strip.len() == n + 1).then_some(1 + i)
                     });
-                let target = match (hits.as_slice(), only) {
-                    ([], Some(one)) => one,
-                    ([], None) => return Tick::Stuck(Stuck::NotListed),
-                    ([one], _) => *one,
+                // `found`: the worker's row, not just one to look from.
+                let (target, found) = match (hits.as_slice(), only) {
+                    ([one], _) => (*one, true),
+                    ([], Some(one)) => (one, true),
+                    // Not among the rows drawn: on to those out of sight.
+                    ([], None) => match self.page(strip) {
+                        Some(next) => (next, false),
+                        None => return Tick::Stuck(Stuck::NotListed),
+                    },
                     _ => return Tick::Stuck(Stuck::Ambiguous),
                 };
-                let Some(at) = items.iter().position(|it| it.selected) else {
+                let Some(at) = strip.selected() else {
                     return Tick::Wait;
                 };
                 // Every step to the row in one write; Enter only once the
-                // screen shows the selection on it.
+                // screen shows the selection on it, and only on the
+                // worker's.
                 let steps = target.abs_diff(at);
                 let key = match target.cmp(&at) {
+                    std::cmp::Ordering::Equal if !found => return Tick::Wait,
                     std::cmp::Ordering::Equal => {
                         self.finishing = true;
                         cc_keys::VIEW
@@ -1035,10 +1154,13 @@ pub fn strip_agents(screen: &str) -> Vec<Item> {
 }
 
 /// Whether Claude Code's prompt has the keyboard: the terminal cursor
-/// (`cursor`, its screen row while it is shown) sits in the prompt box.
-/// Claude Code shows the cursor only there; with the focus on the strip or
-/// the footer's `N shells` pill it hides it (2.1.281), and
-/// nothing else on screen tells the pill's focus from the prompt's.
+/// (`cursor`, its screen row) sits in the prompt box. With the focus on the
+/// strip Claude Code leaves it on the selected row, and with the footer's
+/// `N shells` pill focused on the screen's last one (2.1.355; 2.1.281 hid
+/// it). Nothing else on screen reliably tells the pill's focus from the
+/// prompt's. Whether the cursor is shown is not asked: 2.1.355 keeps it
+/// hidden in the prompt too, and taking that for the pill sent an ↑ into the
+/// prompt, which recalled its history (giverny#497).
 pub fn prompt_focused(screen: &str, cursor: Option<usize>) -> bool {
     let Some(row) = cursor else {
         return false;
@@ -1053,7 +1175,7 @@ pub struct Look<'a> {
     pub screen: &'a str,
     /// The same with dim cells blanked (a draft told from the placeholder).
     pub undimmed: &'a str,
-    /// The terminal cursor's screen row, while the cursor is shown.
+    /// The terminal cursor's screen row, shown or hidden.
     pub cursor: Option<usize>,
     /// The plugin's answer to the walk's ask, once there is one
     /// ([`giverny_claude::view_ask::read_reply`]).
@@ -1111,8 +1233,10 @@ pub const BUTTON_CALM: Duration = Duration::from_millis(320);
 pub const CLICK_AGAIN: Duration = Duration::from_millis(300);
 const MAX_CLICKS: u8 = 4;
 /// The most `↑`s sent to bring the focus back up into the prompt: one per
-/// strip row above the selection, and one for the shells pill.
-const MAX_UPS: u8 = 12;
+/// strip row above the selection, drawn or scrolled out of sight, and one
+/// for the shells pill. Only a stop for a strip that never answers; what
+/// keeps an ↑ out of the prompt is the count of the rows above.
+const MAX_UPS: u8 = 120;
 
 /// Where the plugin's Button stands on screen (row, column) and since when:
 /// one that moved (the hint line redrawn under it) may have mounted again,
@@ -1563,9 +1687,10 @@ impl Walk {
                     // of the strip goes on its own, once the screen shows
                     // the selection on `main`, so no ↑ is ever sent past
                     // the strip on a guess: two too many there would
-                    // recall the prompt's history.
-                    View::Strip(items) if self.ups < MAX_UPS => {
-                        let at = items.iter().position(|it| it.selected).unwrap_or(0);
+                    // recall the prompt's history. A scrolled strip's rows
+                    // above the ones drawn count too.
+                    View::Strip(strip) if self.ups < MAX_UPS => {
+                        let at = strip.selected().unwrap_or(0);
                         if let Some((sent, to)) = self.ups_to
                             && to.is_none_or(|to| at > to)
                             && now < sent + SETTLE
@@ -1591,7 +1716,7 @@ impl Walk {
                         self.calm = None;
                         self.key(cc_keys::PREVIOUS, seen, now)
                     }
-                    // A terminal that never shows the cursor: the view is
+                    // The cursor never came to the prompt: the view is
                     // right, which is what counts.
                     View::Prompt { .. } if pill_up && calm => Tick::Done,
                     View::Prompt { .. } => Tick::Wait,
@@ -2137,10 +2262,11 @@ mod tests {
             read_view(&at_prompt(""), &at_prompt("")),
             View::Prompt { draft: false }
         );
-        let View::Strip(items) = read_view(&in_strip(1), &in_strip(1)) else {
+        let View::Strip(strip) = read_view(&in_strip(1), &in_strip(1)) else {
             panic!("expected the strip");
         };
-        let labels: Vec<(&str, bool)> = items
+        let labels: Vec<(&str, bool)> = strip
+            .items
             .iter()
             .map(|i| (i.label.as_str(), i.selected))
             .collect();
@@ -2365,6 +2491,218 @@ mod tests {
         assert_eq!(w.tick(t0 + ms(200), look(&main, None)), Tick::Wait);
         assert_eq!(w.phase_name(), "landing");
         assert_eq!(w.tick(t0 + ms(220), look(&main, None)), Tick::Done);
+    }
+
+    /// Claude Code 2.1.355 with more agents than its strip draws, as a real
+    /// one answered keys in tmux with eight background agents (giverny#497):
+    /// `main` on top, five agents under it, the rest counted by `↑ N more`
+    /// on `main`'s row and `↓ N more` under the last. It scrolls to the
+    /// selected agent, or, with `main` selected or the focus in the prompt,
+    /// to the one whose view is up.
+    struct Fake {
+        rows: Vec<String>,
+        /// The agent whose view is up, from 1; 0 is main.
+        view: usize,
+        /// The selected row; `None` with the focus in the prompt.
+        at: Option<usize>,
+        /// A shell runs in the background: its pill stands between the
+        /// prompt and the strip. `Some(true)` while it has the focus.
+        pill: Option<bool>,
+        /// An ↑ reached the prompt.
+        recalled: bool,
+    }
+
+    impl Fake {
+        const SHOWN: usize = 5;
+
+        fn new(rows: impl IntoIterator<Item = String>) -> Fake {
+            Fake {
+                rows: rows.into_iter().collect(),
+                view: 0,
+                at: None,
+                pill: None,
+                recalled: false,
+            }
+        }
+
+        fn key(&mut self, key: Keystroke) {
+            match (key, self.at) {
+                (Keystroke::Down, None) if self.pill == Some(false) => self.pill = Some(true),
+                (Keystroke::Up, None) if self.pill == Some(true) => self.pill = Some(false),
+                (Keystroke::Up, Some(0)) if self.pill.is_some() => {
+                    (self.at, self.pill) = (None, Some(true));
+                }
+                (Keystroke::Down, None) => {
+                    self.at = Some(0);
+                    self.pill = self.pill.map(|_| false);
+                }
+                (Keystroke::Down, Some(i)) => self.at = Some((i + 1).min(self.rows.len())),
+                (Keystroke::Up, None) => self.recalled = true,
+                (Keystroke::Up, Some(i)) => self.at = i.checked_sub(1),
+                (Keystroke::Enter, Some(i)) => self.view = i,
+                (Keystroke::Enter, None) => panic!("Enter went to the prompt"),
+            }
+        }
+
+        /// Where 2.1.355 leaves the (hidden) cursor.
+        fn cursor(&self, screen: &str) -> usize {
+            let row = |start: &str| screen.lines().position(|r| r.starts_with(start));
+            match self.at {
+                Some(_) => {
+                    screen
+                        .lines()
+                        .skip(8)
+                        .position(|r| r.starts_with('❯'))
+                        .unwrap()
+                        + 8
+                }
+                None if self.pill == Some(true) => screen.lines().count() - 1,
+                None => row("❯ \u{a0}").unwrap(),
+            }
+        }
+
+        fn screen(&self) -> String {
+            let rule = match self.view {
+                0 => RULE.to_string(),
+                v => format!("─── probe w{v} ─"),
+            };
+            let hint = match self.at {
+                None if self.pill == Some(true) => {
+                    "⏸ manual mode on · 1 background task · enter to view tasks"
+                }
+                None => "⏸ manual mode on · ? for shortcuts · ↓ to manage",
+                Some(i) if i == self.view => "↑/↓ to select · ctrl+x ctrl+k to stop all agents",
+                Some(0) => "↑/↓ to select · enter to view",
+                Some(_) => "enter to view · x to stop · ctrl+x ctrl+k to stop all agents",
+            };
+            let lead = |i: usize| {
+                let dot = if self.view == i { '●' } else { '◯' };
+                let pointer = if self.at == Some(i) { '❯' } else { ' ' };
+                format!("{pointer} {dot}")
+            };
+            let to = self.at.filter(|&i| i > 0).unwrap_or(self.view);
+            let above = to.saturating_sub(Self::SHOWN);
+            let end = (above + Self::SHOWN).min(self.rows.len());
+            let mut s = format!(
+                "{TRANSCRIPT}{rule}\n❯ \u{a0}\n{RULE}\n  {hint}\n{} main",
+                lead(0)
+            );
+            if above > 0 {
+                s.push_str(&format!("                    ↑ {above} more"));
+            }
+            s.push('\n');
+            for i in above + 1..=end {
+                s.push_str(&format!("{} {}\n", lead(i), self.rows[i - 1]));
+            }
+            if end < self.rows.len() {
+                s.push_str(&format!("  ↓ {} more\n", self.rows.len() - end));
+            }
+            s
+        }
+
+        /// Run `walk` to its end, a frame every 20 ms.
+        fn run(&mut self, mut walk: Walk, t0: Instant) -> Tick {
+            for frame in 0..2000 {
+                let screen = self.screen();
+                let look = Look {
+                    screen: &screen,
+                    undimmed: &screen,
+                    cursor: Some(self.cursor(&screen)),
+                    reply: None,
+                };
+                match walk.tick(t0 + ms(20 * frame), look) {
+                    Tick::Send(k) => self.key(k),
+                    Tick::Repeat(k, n) => (0..n).for_each(|_| self.key(k)),
+                    Tick::Wait => {}
+                    end => return end,
+                }
+            }
+            panic!("the walk never ended");
+        }
+    }
+
+    fn named(i: usize) -> String {
+        format!("general-purpose  probe w{i}        8s · ↓ 1.0k tokens")
+    }
+
+    fn busy(_: usize) -> String {
+        "general-purpose  Waiting on a build        8s · ↓ 1.0k tokens".into()
+    }
+
+    /// As the relay tags them for a walk.
+    fn tagged(i: usize) -> String {
+        format!("[a{i}] Waiting on a build")
+    }
+
+    #[test]
+    fn a_worker_scrolled_out_of_the_strip_opens_and_the_way_back_recalls_nothing() {
+        let t0 = Instant::now();
+        for n in [5, 6, 8, 23] {
+            for i in 1..=n {
+                let open = || Walk::open(format!("probe w{i}"), vec![], t0);
+                for (how, rows, walk) in [
+                    ("name", named as fn(usize) -> String, open()),
+                    ("id", tagged, open().by_id(format!("a{i}"))),
+                    ("start order", busy, open().in_order(i - 1, n)),
+                ] {
+                    let mut cc = Fake::new((1..=n).map(rows));
+                    // Every other one with a background shell's pill.
+                    cc.pill = (i % 2 == 0).then_some(false);
+                    let case = format!("w{i} of {n} by {how}");
+                    assert_eq!(cc.run(walk, t0), Tick::Done, "{case}");
+                    assert_eq!((cc.view, cc.at), (i, None), "{case}");
+                    // From that view to another worker's, then home.
+                    let back = Walk::open("probe w1", vec![], t0)
+                        .by_id("a1")
+                        .in_order(0, n);
+                    assert_eq!(cc.run(back, t0), Tick::Done, "{case}, on to w1");
+                    assert_eq!((cc.view, cc.at), (1, None), "{case}, on to w1");
+                    cc.view = i;
+                    assert_eq!(cc.run(Walk::home(t0), t0), Tick::Done, "{case}, home");
+                    assert_eq!((cc.view, cc.at), (0, None), "{case}, home");
+                    assert!(!cc.recalled, "{case}: an ↑ reached the prompt");
+                    assert_ne!(cc.pill, Some(true), "{case}: left on the pill");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_worker_in_no_row_of_a_scrolled_strip_is_not_listed() {
+        let t0 = Instant::now();
+        for view in [0, 9] {
+            let mut cc = Fake::new((1..=12).map(tagged));
+            cc.view = view;
+            let gone = Walk::open("gone", vec![], t0).by_id("b1");
+            assert_eq!(cc.run(gone, t0), Tick::Stuck(Stuck::NotListed));
+            assert_eq!(cc.view, view, "no other worker's view was opened");
+            assert!(!cc.recalled);
+        }
+    }
+
+    /// Claude Code 2.1.355's `/tasks` dialog and an agent's card there, its
+    /// hints in small letters: neither is the strip, so no key goes to it.
+    #[test]
+    fn the_background_dialog_is_not_the_strip() {
+        for (body, hint) in [
+            (
+                "    Background agents\n  ❯ ● probe w8   running · Haiku 5.5\n",
+                "↑/↓ to navigate · x to stop · f to foreground · enter to view · \
+                 ctrl+x ctrl+k to stop all agents · esc to close",
+            ),
+            (
+                "  Progress\n  › Bash(sleep 100)\n",
+                "← to go back · x to stop · f to foreground · enter/space to close · \
+                 ctrl+x ctrl+k to stop all agents · esc to close",
+            ),
+        ] {
+            let screen = format!("{TRANSCRIPT}▔▔▔▔▔▔▔▔\n{body}  {hint}\n");
+            let t0 = Instant::now();
+            assert_eq!(
+                Attach::new("probe w8", t0).tick(t0, &screen, &screen),
+                Tick::Stuck(Stuck::NoPrompt)
+            );
+        }
     }
 
     #[test]
