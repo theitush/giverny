@@ -1601,8 +1601,10 @@ pub struct App {
     pub stop_confirm: Option<StopConfirm>,
     /// The tabs stopped while they were on screen, in any window and any
     /// terminal of a split: each stays stopped, showing its saved
-    /// scrollback, until it is clicked or chosen again (giverny#474). Any
-    /// other stopped tab starts as a restored one does.
+    /// scrollback, until it is clicked or chosen again (giverny#474). An
+    /// agent tab, stopped or parked, shows its parked screen instead, and
+    /// `behavior.resume = "focus"` leaves it there as long (giverny#591).
+    /// Any other stopped tab starts as a restored one does.
     held: HashMap<TabId, walk::Preview>,
     /// Restored tabs whose shell is being decided off the UI thread, each
     /// showing its saved scrollback meanwhile (giverny#552).
@@ -3326,10 +3328,12 @@ impl App {
                 self.focus_terminal = true;
             }
             Action::Resume(id) => {
+                self.held.remove(&id);
                 self.resume_parked(ctx, id, true);
                 self.focus_terminal = true;
             }
             Action::NewSession(id) => {
+                self.held.remove(&id);
                 self.new_session(ctx, id);
                 self.focus_terminal = true;
             }
@@ -5449,7 +5453,15 @@ impl App {
                 Some(text) => self.park.set_view(id, &text),
                 None => self.park.forget_view(id),
             }
-        } else if self.is_on_screen(id) {
+        }
+        self.drop_page(id);
+        self.hold_on_screen(id);
+    }
+
+    /// Tab `id` was just stopped or parked: on screen, it stays so until it
+    /// is clicked or chosen again, whatever `behavior.resume` says.
+    fn hold_on_screen(&mut self, id: TabId) {
+        if self.is_on_screen(id) {
             let dump = state::load_snapshot(&self.paths, id);
             self.held
                 .insert(id, walk::Preview::new(id, dump.as_deref()));
@@ -5678,6 +5690,8 @@ impl App {
         // (giverny#474): no pane rows, and a status line naming no worker.
         let _ = giverny_claude::hooks::set_viewing(&self.paths.hook_spool(), &tab_env_id(id), None);
         self.claude.stopped(id);
+        self.drop_page(id);
+        self.hold_on_screen(id);
         if let Some(session) = rt.session {
             // As a close does: off the UI thread. The shell and the agent in
             // it get the hangup a quit sends them, and write what they write
@@ -6227,10 +6241,15 @@ impl App {
 
     /// The page `tab` shows goes, and its terminal is back.
     fn close_page(&mut self, tab: TabId) {
-        if self.brief.as_ref().is_some_and(|p| p.tab == tab) {
-            self.brief = None;
+        if self.drop_page(tab) {
             self.focus_terminal = true;
         }
+    }
+
+    /// Take down the worker page `tab` shows, leaving the keyboard where it
+    /// is. Whether there was one.
+    fn drop_page(&mut self, tab: TabId) -> bool {
+        self.brief.take_if(|p| p.tab == tab).is_some()
     }
 
     /// The worker whose view `tab` shows, or is on its way to: its id in the
@@ -7823,21 +7842,18 @@ impl App {
         }
 
         let walking = self.walking();
-        let overlay = self.overlay_owner == self.current_window
-            && (self.palette.is_some()
-                || self.session_picker.is_some()
-                || self.keys_overlay.is_some()
-                || self.stop_confirm.is_some()
-                || self.rename.is_some());
+        let overlay = self.overlay_up();
 
         // A parked agent tab (every one, after a restart): the last screen
         // its conversation drew, a button to resume it and one to start
         // a new session. With `behavior.resume = "focus"` it resumes as soon
         // as it is shown, as every restored tab did before parking; not while
-        // a keyboard walk is held over it, as below.
+        // a keyboard walk is held over it, as below, nor one just stopped or
+        // parked on screen.
         if let Some(agent) = self.parked_agent(tab) {
             let starting = self.starting.contains_key(&tab);
-            if self.cfg.behavior.resume == config::Resume::Focus && !walking && !starting {
+            let held = self.held.contains_key(&tab);
+            if resumes_when_shown(self.cfg.behavior.resume, walking, starting, held) {
                 self.resume_parked(ctx, tab, false);
             } else {
                 let paths = &self.paths;
@@ -8051,6 +8067,16 @@ impl App {
                 grid_rect = Some(drawn.rect);
                 if drawn.back {
                     actions.push(Action::ClosePage(tab));
+                }
+                // The keyboard is the page's (`worker_page::keys`), so no
+                // other terminal of the split may keep it: a Ctrl+C would
+                // land there. In a split a click on the page gives it the
+                // keyboard, as a click on a terminal does.
+                if focused {
+                    page_takes_keys(ctx, self.focus_terminal, overlay);
+                    self.focus_terminal = false;
+                } else if drawn.pressed {
+                    actions.push(Action::Select(tab));
                 }
                 if primary {
                     self.header_close = None;
@@ -8547,6 +8573,17 @@ impl App {
         }
     }
 
+    /// Whether an overlay that reads keys of its own is open over the
+    /// terminals of the window being drawn.
+    pub fn overlay_up(&self) -> bool {
+        self.overlay_here()
+            && (self.palette.is_some()
+                || self.session_picker.is_some()
+                || self.keys_overlay.is_some()
+                || self.stop_confirm.is_some()
+                || self.rename.is_some())
+    }
+
     /// Whether the window being drawn is the one showing the open overlay.
     pub fn overlay_here(&self) -> bool {
         self.overlay_owner == self.current_window
@@ -8852,6 +8889,24 @@ impl App {
 /// `overlay` reading keys of its own is open.
 fn terminal_lost_keys(ctx: &egui::Context, id: egui::Id, overlay: bool) -> bool {
     !overlay && !ctx.text_edit_focused() && !ctx.memory(|m| m.has_focus(id))
+}
+
+/// A worker page is up in the focused terminal's place: whatever egui
+/// widget still has the keyboard lets go of it, on the terms a terminal
+/// takes it back on ([`terminal_lost_keys`]), or at once when `wanted`.
+fn page_takes_keys(ctx: &egui::Context, wanted: bool, overlay: bool) {
+    if let Some(id) = ctx.memory(|m| m.focused())
+        && (wanted || !(overlay || ctx.text_edit_focused()))
+    {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+}
+
+/// Whether a parked agent tab resumes by being on screen: with
+/// `behavior.resume = "focus"`, unless a keyboard walk is over it, it is
+/// starting already, or it was stopped or parked on screen (`held`).
+fn resumes_when_shown(resume: config::Resume, walking: bool, starting: bool, held: bool) -> bool {
+    resume == config::Resume::Focus && !walking && !starting && !held
 }
 
 /// Frames drawn per second, logged every ten seconds at debug level
@@ -10098,6 +10153,59 @@ mod tests {
         assert!(ctx.text_edit_focused());
         // An overlay reading its own keys: left alone.
         assert!(!terminal_lost_keys(&ctx, egui::Id::unique("term"), true));
+    }
+
+    /// giverny#591: with a worker page in the focused terminal's place, the
+    /// other terminal of the split lets go of the keyboard, so a Ctrl+C
+    /// does not land there; a text field or an overlay keeps it.
+    #[test]
+    fn a_worker_page_takes_the_keyboard_from_the_split() {
+        let ctx = egui::Context::default();
+        let other = std::cell::Cell::new(egui::Id::NULL);
+        let mut text = String::new();
+        // A frame: the other terminal (`grab`: it has just been clicked),
+        // maybe a focused text field, and maybe the page.
+        let mut frame = |grab: bool, field: bool, page: Option<(bool, bool)>| {
+            let _ = ctx.run_frame(egui::RawInput::default(), |ui| {
+                let (_, term) =
+                    ui.allocate_exact_size(egui::vec2(100.0, 100.0), egui::Sense::click_and_drag());
+                other.set(term.id);
+                if grab {
+                    term.request_focus();
+                }
+                if field {
+                    ui.add(egui::TextEdit::singleline(&mut text))
+                        .request_focus();
+                }
+                if let Some((wanted, overlay)) = page {
+                    page_takes_keys(ui.ctx(), wanted, overlay);
+                }
+            });
+            ctx.memory(|m| m.has_focus(other.get()))
+        };
+        assert!(frame(true, false, None));
+        assert!(frame(false, false, None), "it keeps the keyboard by itself");
+        assert!(frame(false, false, Some((false, true))), "an overlay is up");
+        assert!(!frame(false, false, Some((false, false))));
+        assert!(!frame(false, false, None));
+        // A text field is left alone, until the tab is chosen again.
+        frame(false, true, None);
+        frame(false, true, Some((false, false)));
+        assert!(ctx.text_edit_focused());
+        frame(false, true, Some((true, false)));
+        assert!(!ctx.text_edit_focused());
+    }
+
+    /// giverny#591: a tab stopped on screen stays stopped with
+    /// `behavior.resume = "focus"`; one merely shown resumes.
+    #[test]
+    fn a_tab_stopped_on_screen_does_not_resume_by_being_there() {
+        use config::Resume;
+        assert!(resumes_when_shown(Resume::Focus, false, false, false));
+        assert!(!resumes_when_shown(Resume::Focus, false, false, true));
+        assert!(!resumes_when_shown(Resume::Focus, true, false, false));
+        assert!(!resumes_when_shown(Resume::Focus, false, true, false));
+        assert!(!resumes_when_shown(Resume::Click, false, false, false));
     }
 
     #[test]
