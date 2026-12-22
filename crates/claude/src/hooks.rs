@@ -68,6 +68,12 @@ pub struct RelayMsg {
     /// parked on that job (giverny#242).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<String>,
+    /// `$GIVERNY_INSTANCE`: the Giverny whose tab the hook ran in
+    /// ([`instance_of`]). Tab ids repeat between Givernys, so the app drops
+    /// a message naming another ([`RelayMsg::is_for`], giverny#576). None
+    /// from an older relay, a tab an older build opened, or a job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
     /// `$CLAUDE_CONFIG_DIR` — which account profile the session runs under.
     pub config_dir: Option<String>,
     /// The raw hook payload.
@@ -78,7 +84,30 @@ fn claude_provider() -> String {
     "claude".into()
 }
 
+/// The Giverny a tab belongs to, exported to its shell ([`instance_of`]).
+pub const INSTANCE_ENV: &str = "GIVERNY_INSTANCE";
+
+/// A Giverny's identity: the state folder its spool sits in, as that
+/// Giverny spells it. One per state folder and not per process, because a
+/// restarted Giverny still owns its tabs and what their hooks spooled while
+/// it was closed.
+pub fn instance_of(spool: &Path) -> String {
+    let dir = spool.parent().unwrap_or(spool);
+    std::path::absolute(dir)
+        .unwrap_or_else(|_| dir.to_path_buf())
+        .display()
+        .to_string()
+}
+
 impl RelayMsg {
+    /// Is this message for the Giverny `instance`? One that names no
+    /// Giverny is, as before there were names.
+    pub fn is_for(&self, instance: &str) -> bool {
+        self.instance
+            .as_deref()
+            .is_none_or(|from| Path::new(from) == Path::new(instance))
+    }
+
     pub fn hook_event(&self) -> Option<&str> {
         self.event.get("hook_event_name").and_then(|v| v.as_str())
     }
@@ -344,9 +373,10 @@ impl Target {
 
     /// A message to the app addressed to this target.
     pub fn msg(self, config_dir: Option<String>, event: serde_json::Value) -> RelayMsg {
-        let (tab_id, job) = match self {
-            Target::Tab(tab) => (Some(tab), None),
-            Target::Job(job) => (None, Some(job)),
+        // A job's inherited instance is the daemon's, like its tab id.
+        let (tab_id, job, instance) = match self {
+            Target::Tab(tab) => (Some(tab), None, crate::lineage::giverny_var(INSTANCE_ENV)),
+            Target::Job(job) => (None, Some(job), None),
         };
         RelayMsg {
             provider: claude_provider(),
@@ -354,6 +384,7 @@ impl Target {
             emitted_at: None,
             tab_id,
             job,
+            instance,
             config_dir,
             event,
         }
@@ -510,16 +541,15 @@ pub fn send_clear_done(spool: &Path, session: Option<&str>, at_ms: u64) -> bool 
 /// Drain and clear the spool file, returning whatever it held.
 #[cfg(unix)]
 fn drain_spool(spool: &Path) -> Vec<RelayMsg> {
-    let mut out = Vec::new();
-    if let Ok(content) = std::fs::read_to_string(spool) {
-        for line in content.lines() {
-            if let Ok(msg) = serde_json::from_str::<RelayMsg>(line) {
-                out.push(msg);
-            }
-        }
-        let _ = std::fs::remove_file(spool);
-    }
-    out
+    let Ok(content) = std::fs::read_to_string(spool) else {
+        return Vec::new();
+    };
+    let _ = std::fs::remove_file(spool);
+    let instance = instance_of(spool);
+    content
+        .lines()
+        .filter_map(|line| parse_msg(line, &instance))
+        .collect()
 }
 
 /// How long a spool moved aside is read on after it last grew: a relay that
@@ -664,11 +694,26 @@ impl Taken {
     }
 }
 
-/// The messages among `lines`.
-fn parse_lines(lines: Vec<String>) -> Vec<RelayMsg> {
+/// The message `line` holds for the Giverny `instance`: none when it does
+/// not parse, or comes from another Giverny's tab (giverny#576).
+fn parse_msg(line: &str, instance: &str) -> Option<RelayMsg> {
+    let msg = serde_json::from_str::<RelayMsg>(line).ok()?;
+    if !msg.is_for(instance) {
+        tracing::debug!(
+            "hook dropped: {:?} of {:?} is another Giverny's",
+            msg.tab_id,
+            msg.instance
+        );
+        return None;
+    }
+    Some(msg)
+}
+
+/// The messages among `lines` for the Giverny `instance`.
+fn parse_lines(lines: Vec<String>, instance: &str) -> Vec<RelayMsg> {
     lines
         .iter()
-        .filter_map(|l| serde_json::from_str::<RelayMsg>(l).ok())
+        .filter_map(|l| parse_msg(l, instance))
         .collect()
 }
 
@@ -681,14 +726,15 @@ pub fn spawn_spool_watcher(
     wake: impl Fn() + Send + 'static,
 ) -> anyhow::Result<(crossbeam_channel::Receiver<RelayMsg>, Vec<RelayMsg>)> {
     let mut taker = SpoolTaker::new(spool);
-    let spooled = parse_lines(taker.take());
+    let instance = instance_of(spool);
+    let spooled = parse_lines(taker.take(), &instance);
     let (tx, rx) = crossbeam_channel::unbounded();
     std::thread::Builder::new()
         .name("giverny hook spool".into())
         .spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_millis(400));
-                let batch = parse_lines(taker.take());
+                let batch = parse_lines(taker.take(), &instance);
                 if batch.is_empty() {
                     continue;
                 }
@@ -722,6 +768,7 @@ pub fn spawn_listener(
     use std::os::unix::net::UnixListener;
 
     let spooled = drain_spool(spool);
+    let instance = instance_of(spool);
 
     let path = socket_path();
     // A socket that still accepts connections belongs to a live instance —
@@ -749,7 +796,7 @@ pub fn spawn_listener(
                         }
                         continue;
                     }
-                    if let Ok(msg) = serde_json::from_str::<RelayMsg>(&line) {
+                    if let Some(msg) = parse_msg(&line, &instance) {
                         let _ = tx.send(msg);
                         wake();
                     }
@@ -1189,6 +1236,7 @@ pub fn run_statusline(spool: &Path) {
             emitted_at: None,
             tab_id: crate::lineage::giverny_var("GIVERNY_TAB_ID"),
             job: None,
+            instance: crate::lineage::giverny_var(INSTANCE_ENV),
             config_dir: account_dir(),
             event: serde_json::Value::Object(event),
         },
@@ -2245,6 +2293,7 @@ mod tests {
             emitted_at: None,
             tab_id: Some("giverny-1".into()),
             job: None,
+            instance: None,
             config_dir: None,
             event,
         };
@@ -2820,6 +2869,92 @@ mod tests {
             .expect("watcher delivers appended lines");
         assert_eq!(msg.hook_event(), Some("Stop"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// giverny#576: a tab id means a tab only within one Giverny, so a
+    /// message naming another is dropped however it arrives; one naming none
+    /// (an older relay, a tab an older build opened, a job) is taken.
+    #[test]
+    fn a_message_from_another_givernys_tab_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("giverny-inst-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spool = dir.join("hook-spool.jsonl");
+        let line = |instance: Option<&str>, sid: &str, provider: &str| {
+            let mut v = serde_json::json!({
+                "provider": provider, "tab_id": "giverny-2", "config_dir": null,
+                "event": {"hook_event_name": "SessionStart", "session_id": sid},
+            });
+            if let Some(i) = instance {
+                v["instance"] = i.into();
+            }
+            v.to_string()
+        };
+        // What the tab was told before a restart is what the app calls
+        // itself after it.
+        let own = instance_of(&spool);
+        let lines = [
+            line(Some(&own), "own", "claude"),
+            line(Some("/elsewhere/giverny/state"), "foreign", "claude"),
+            line(None, "old", "claude"),
+            line(Some(&own), "own-codex", "codex"),
+            line(Some("/elsewhere/giverny/state"), "foreign-codex", "codex"),
+        ]
+        .map(|l| l + "\n")
+        .concat();
+        let sids = |msgs: Vec<RelayMsg>| -> Vec<String> {
+            msgs.iter()
+                .map(|m| m.session_id().unwrap().to_string())
+                .collect()
+        };
+        let want = ["own", "old", "own-codex"];
+
+        std::fs::write(&spool, &lines).unwrap();
+        let (rx, spooled) = spawn_spool_watcher(&spool, || {}).unwrap();
+        assert_eq!(sids(spooled), want, "spooled while closed");
+        std::fs::write(&spool, &lines).unwrap();
+        let live = (0..want.len())
+            .map(|_| rx.recv_timeout(Duration::from_secs(3)).unwrap())
+            .collect();
+        assert_eq!(sids(live), want, "spooled while open");
+        drop(rx);
+
+        #[cfg(unix)]
+        {
+            let spool = dir.join("unix").join("hook-spool.jsonl");
+            std::fs::create_dir_all(spool.parent().unwrap()).unwrap();
+            let own = instance_of(&spool);
+            std::fs::write(
+                &spool,
+                format!(
+                    "{}\n{}\n",
+                    line(Some("/elsewhere/giverny/state"), "foreign", "claude"),
+                    line(Some(&own), "own", "claude")
+                ),
+            )
+            .unwrap();
+            assert_eq!(sids(drain_spool(&spool)), ["own"]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The identity is the state folder's, spelled loosely, and a Windows
+    /// one crosses into WSL and back as it is.
+    #[test]
+    fn an_instance_is_its_state_folder() {
+        let msg = |instance: &str| RelayMsg {
+            instance: Some(instance.into()),
+            ..serde_json::from_str(r#"{"tab_id":"giverny-1","config_dir":null,"event":{}}"#)
+                .unwrap()
+        };
+        let base = std::env::temp_dir().join("gv-a");
+        let of = |b: &Path| instance_of(&b.join("state").join("hook-spool.jsonl"));
+        assert!(msg(&of(&base)).is_for(&of(&base)));
+        assert!(msg(&format!("{}/", of(&base))).is_for(&of(&base)));
+        assert!(!msg(&of(&base)).is_for(&of(&std::env::temp_dir().join("gv-b"))));
+        let win = r"C:\Users\x\AppData\Roaming\giverny\state";
+        assert!(msg(win).is_for(win));
+        assert!(!msg(win).is_for(&of(&base)));
     }
 
     /// A statusline of the user's whose path only mentions giverny is still

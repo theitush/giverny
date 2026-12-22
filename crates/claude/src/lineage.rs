@@ -164,6 +164,53 @@ pub fn app_listening() -> bool {
     }
 }
 
+/// What a Giverny tells its tabs about themselves. A Giverny started from
+/// inside another's tab inherits all of it, and none of it is about the new
+/// one or its tabs.
+const TAB_VARS: &[&str] = &[
+    "GIVERNY_TAB_ID",
+    "GIVERNY_NONCE",
+    APP_PID_ENV,
+    crate::hooks::INSTANCE_ENV,
+    crate::hooks::SPOOL_ENV,
+    crate::feed::DIR_ENV,
+    "GIVERNY_PROFILE_DIR",
+    crate::names::CATEGORY_ENV,
+    // The background job that tab's claude is, which would make every
+    // session of the new Giverny's tabs one started inside that job.
+    JOB_DIR_ENV,
+];
+
+/// What a Giverny opening its window changes in the environment `get`
+/// reads, so its tabs get its own values and not those of the Giverny whose
+/// tab it was started from (giverny#576): each variable with its new value,
+/// `None` to remove it. Empty outside a Giverny tab, where a variable such
+/// as `GIVERNY_FEED_DIR` was set by the person on purpose.
+///
+/// The names leave `WSLENV` too: listed with nothing behind them they
+/// would arrive empty, and an old entry's flags win over ours.
+pub fn shed_tab_env(get: &dyn Fn(&str) -> Option<String>) -> Vec<(&'static str, Option<String>)> {
+    if get("GIVERNY_TAB_ID").is_none() {
+        return Vec::new();
+    }
+    let mut out: Vec<(&'static str, Option<String>)> = TAB_VARS
+        .iter()
+        .filter(|name| get(name).is_some())
+        .map(|name| (*name, None))
+        .collect();
+    if let Some(shared) = get("WSLENV") {
+        let kept: Vec<&str> = shared
+            .split(':')
+            .filter(|e| !TAB_VARS.contains(&e.split('/').next().unwrap_or(e)))
+            .collect();
+        let kept = kept.join(":");
+        if kept != shared {
+            out.push(("WSLENV", (!kept.is_empty()).then_some(kept)));
+        }
+    }
+    out
+}
+
 /// The account a background job runs under: its directory is
 /// `<config>/jobs/<id>`.
 pub fn job_account_in(get: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
@@ -376,6 +423,45 @@ mod tests {
             (400, 320, false),
         ];
         assert_eq!(walk(&tree, 400, APP), Lineage::Nested);
+    }
+
+    /// giverny#576: a Giverny started from another's tab keeps nothing that
+    /// tab was told; outside a tab what the person set stands.
+    #[test]
+    fn a_giverny_started_in_a_tab_sheds_that_tabs_env() {
+        let tab: std::collections::HashMap<&str, &str> = [
+            ("GIVERNY_TAB_ID", "giverny-2"),
+            ("GIVERNY_INSTANCE", r"C:\x\giverny\state"),
+            (
+                "GIVERNY_HOOK_SPOOL",
+                "/mnt/c/x/giverny/state/hook-spool.jsonl",
+            ),
+            ("GIVERNY_FEED_DIR", "/mnt/c/x/giverny/feeds"),
+            ("GIVERNY_PROFILE_DIR", r"\\wsl.localhost\U\home\x\.claude"),
+            ("CLAUDE_JOB_DIR", "/home/x/.claude/jobs/abcd1234"),
+            ("GIVERNY_NO_ACCOUNT_SETUP", "1"),
+            (
+                "WSLENV",
+                "WT_SESSION:GIVERNY_HOOK_SPOOL/p:EDITOR/p:GIVERNY_TAB_ID:GIVERNY_INSTANCE",
+            ),
+        ]
+        .into();
+        let got = shed_tab_env(&|n| tab.get(n).map(|v| v.to_string()));
+        for name in [
+            "GIVERNY_TAB_ID",
+            "GIVERNY_INSTANCE",
+            "GIVERNY_HOOK_SPOOL",
+            "GIVERNY_FEED_DIR",
+            "GIVERNY_PROFILE_DIR",
+            "CLAUDE_JOB_DIR",
+        ] {
+            assert!(got.contains(&(name, None)), "{name} kept: {got:?}");
+        }
+        assert!(got.contains(&("WSLENV", Some("WT_SESSION:EDITOR/p".into()))));
+        assert_eq!(got.len(), 7, "nothing else is touched: {got:?}");
+
+        let outside = |n: &str| (n == "GIVERNY_FEED_DIR").then(|| "/tmp/feeds".to_string());
+        assert!(shed_tab_env(&outside).is_empty());
     }
 
     /// giverny#558: inside a background job the daemon's spool and feeds

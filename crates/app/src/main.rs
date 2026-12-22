@@ -560,6 +560,29 @@ fn scrub_inherited_claude_markers() {
     );
 }
 
+/// Drop what another Giverny told the tab this one was started from
+/// ([`giverny_claude::lineage::shed_tab_env`], giverny#576).
+fn shed_inherited_tab_env() {
+    let changes = giverny_claude::lineage::shed_tab_env(&|name| std::env::var(name).ok());
+    if changes.is_empty() {
+        return;
+    }
+    for (name, value) in &changes {
+        // SAFETY: single-threaded here, as in `scrub_inherited_claude_markers`.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+    let names: Vec<&str> = changes.iter().map(|(name, _)| *name).collect();
+    eprintln!(
+        "giverny: started from another Giverny's tab; not using its {}",
+        names.join(", ")
+    );
+}
+
 /// `giverny --help`, and what an unknown command prints to stderr.
 const USAGE: &str = "giverny — a native terminal built around Claude Code\n\n\
      USAGE:\n  giverny            launch the terminal\n  \
@@ -730,6 +753,8 @@ fn main() -> eframe::Result {
     // the markers gone; `relay` and `statusline` are run by Claude Code with
     // them set, on every hook and refresh, and have nothing to clean.
     scrub_inherited_claude_markers();
+    // And the tab's own variables, when that window is started from a tab.
+    shed_inherited_tab_env();
     // A console that exists only because Windows made one has nothing left
     // to show.
     release_own_console();
@@ -2169,6 +2194,12 @@ fn tab_shape(
     env.push((
         giverny_claude::feed::DIR_ENV.into(),
         giverny_claude::feed::feed_dir().display().to_string(),
+    ));
+    // Which Giverny the tab id is one of, for its hooks to say (giverny#576).
+    // A name, not a path to open, so it crosses into a distribution as it is.
+    env.push((
+        giverny_claude::hooks::INSTANCE_ENV.into(),
+        giverny_claude::hooks::instance_of(&paths.hook_spool()),
     ));
     // The rail category the tab sits in as its shell starts: a session
     // born there is named after it (giverny#434). Not a path, so it
@@ -10302,6 +10333,7 @@ mod tests {
         let env: Vec<(String, String)> = [
             ("GIVERNY_FEED_DIR", r"C:\x\feeds"),
             ("GIVERNY_HOOK_SPOOL", r"C:\x\state\hook-spool.jsonl"),
+            ("GIVERNY_INSTANCE", r"C:\x\state"),
             ("CLAUDE_CONFIG_DIR", "/home/x/.claude-work"),
             (
                 "GIVERNY_PROFILE_DIR",
@@ -10319,6 +10351,7 @@ mod tests {
             "WT_SESSION",
             "GIVERNY_FEED_DIR/p",
             "GIVERNY_HOOK_SPOOL/p",
+            "GIVERNY_INSTANCE",
             "CLAUDE_CONFIG_DIR",
             "GIVERNY_PROFILE_DIR",
             "GIVERNY_TAB_ID",
@@ -10327,6 +10360,23 @@ mod tests {
             assert!(parts.contains(&want), "{want} missing from {got}");
         }
         assert!(!got.contains("TERM"), "{got}");
+    }
+
+    /// giverny#576: every tab is told whose it is, and a restarted Giverny,
+    /// the same folder in a new process, calls itself the same.
+    #[test]
+    fn a_tab_is_told_which_giverny_it_belongs_to() {
+        let told = |base: &str| {
+            let paths = Paths::at(std::env::temp_dir().join(base));
+            let cfg = config::Config::default();
+            let env = tab_shape(&cfg, &paths, None, None, None, None).env;
+            env.into_iter()
+                .find(|(k, _)| k == giverny_claude::hooks::INSTANCE_ENV)
+                .expect("the tab is told")
+                .1
+        };
+        assert_eq!(told("gv-576-a"), told("gv-576-a"));
+        assert_ne!(told("gv-576-a"), told("gv-576-b"));
     }
 
     /// The variables a hook inside WSL needs, without dropping the ones the
