@@ -41,7 +41,7 @@ pub struct Chrome {
 
 /// WCAG contrast ratio between two colours: 1.0 for identical, 21.0 for
 /// black on white.
-fn contrast(a: Color32, b: Color32) -> f32 {
+pub(crate) fn contrast(a: Color32, b: Color32) -> f32 {
     let lum = |c: Color32| {
         let f = |v: u8| {
             let v = v as f32 / 255.0;

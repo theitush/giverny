@@ -8048,6 +8048,13 @@ impl App {
         // claude in a multiplexer or a nested shell keeps its list.
         let own_claude =
             list_hide::own_claude(self.ws.tab(tab).and_then(|t| t.foreground.as_deref()));
+        // A tab in WSL prints Linux paths: the Windows app opens and
+        // previews them across the distribution's share.
+        let elsewhere = self
+            .ws
+            .tab(tab)
+            .filter(|t| cfg!(windows) && t.wsl_distro.is_some())
+            .and_then(|t| self.local_path(t));
         if let Some(rt) = self.rt.get_mut(&tab) {
             // With the management panel on, Giverny stands in for Claude
             // Code's strip: its `main` row is not drawn, and a worker's
@@ -8064,6 +8071,7 @@ impl App {
             });
             rt.view.tail_for =
                 (pane_on && own_claude).then_some(list_hide::tail_rows as fn(&str) -> _);
+            rt.view.elsewhere = elsewhere;
             rt.view.button_labels = BACK_LABELS;
             rt.view.button_fill = self.chrome.accent;
             rt.view.hold = holding;

@@ -388,6 +388,18 @@ mod tests {
         assert_eq!(split_line("a:b"), ("a", None));
     }
 
+    /// What a WSL tab's Linux paths rest on (`TabView::elsewhere`): joined to
+    /// its directory, a rooted path stays on the distribution's share.
+    #[cfg(windows)]
+    #[test]
+    fn a_rooted_path_stays_on_the_share() {
+        let dir = std::path::Path::new(r"\\wsl.localhost\Ubuntu\home\me\proj");
+        assert_eq!(
+            dir.join("/home/me/a.png"),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\a.png")
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_windows_path_is_a_target() {
