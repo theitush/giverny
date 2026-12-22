@@ -8,6 +8,26 @@
 //! "hello" managers say to each other, and the source of truth when they
 //! talk or when a worker's commands are capped to its grant.
 //!
+//! **Memory is reserved only while a heavy command goes** (giverny#589). A
+//! worker mostly reads and thinks, so a lease counts at its expected peak
+//! only while a `run` of its task goes, or for [`FRESH_MS`] after it is
+//! granted ([`Capacity::reserved`]); otherwise it is *idle* and counts at
+//! what its commands really use, usually nothing. So:
+//! - a `claim` asks for room to *start*: it waits only on commands that go
+//!   and on fresh grants, never on idle leases, and what it is granted is
+//!   kept for that short grace, for a `run` that follows at once;
+//! - a `run` on an idle lease is admitted again, under the ledger's lock
+//!   ([`Ledger::admit_run`]), with the task's Priority, and waits in the
+//!   same queue as the claims when there is no room. The CPU never holds
+//!   it, and with nothing else reserved it always goes. A run that stops
+//!   asking (killed) is passed over after [`RUN_STALE_MS`];
+//! - a command waiting for its slot (`run --slot`) counts nothing, neither
+//!   as a holder nor in the queue; slot and memory are taken together when
+//!   its turn comes.
+//!
+//! What a task runs without `run` is seen only in the slice's measured use
+//! ([`MemUse::other_mb`]).
+//!
 //! **Reserve RAM; CPU is shared and measured** (giverny#387). A lease holds
 //! memory (and GPUs, VRAM, slots), never cores: running out of memory kills
 //! a command, running out of CPU only slows everyone, and the kernel
@@ -42,8 +62,8 @@
 //!   load that is not the workers'; a third worker waits only while two
 //!   already fill the CPU ([`CpuBusy`]);
 //! - its memory fits by **expected peaks**, not by the sum of leases
-//!   (giverny#281): every task, running or about to, counts at its expected
-//!   peak — the high end of its kind's measured history (p90, as `claim`
+//!   (giverny#281): every task with a command going, or about to, counts at
+//!   its expected peak — the high end of its kind's measured history (p90, as `claim`
 //!   summarises it, [`crate::manage_history::expected_peak_mb`]) but never
 //!   above what its lease lets a `run` use, twice its RAM (the scope's
 //!   `MemoryHigh`, [`lease_bound_mb`], giverny#455) where `run` holds it
@@ -75,6 +95,13 @@
 //! write, whoever makes it, grants each waiter that fits for its own
 //! manager to take up, and a grant left untaken lapses
 //! ([`Ledger::advance`]).
+//!
+//! A waiting `run` is in line too, under an id of its own, beside its task's
+//! lease. No one grants it from outside: room is set aside for it until it
+//! asks again, seconds later. A backfill by its own expected end goes past a
+//! waiter only in that one's first [`BACKFILL_MS`]: holders now free their
+//! memory when a command ends, sooner than their task's ETA says, and a
+//! stream of small tasks must not hold back the one waiting for it.
 //!
 //! **Leases are protections.** Since giverny#262 the kernel holds the one
 //! ceiling (the slice's `MemoryMax`) and a lease's RAM is its commands'
@@ -127,6 +154,14 @@ pub const FRESH_MS: u64 = 2 * 60 * 1000;
 /// not beaten for this long (giverny#429): its waiters leave the queue and
 /// a grant it never took up is dropped, not put back in line.
 pub const GONE_MS: u64 = 5 * 60 * 1000;
+
+/// A waiting `run` that has not asked for this long is gone (killed, or its
+/// Bash call timed out): it is passed over, its place kept for the same
+/// command run again for [`Capacity::uncollected_ms`] (giverny#589).
+pub const RUN_STALE_MS: u64 = 60 * 1000;
+/// A request waiting longer than this is no longer passed on the strength
+/// of a backfill's own expected end ([`Ledger::fit_behind`]).
+pub const BACKFILL_MS: u64 = 10 * 60 * 1000;
 
 /// Exit codes of `giverny manage claim`.
 pub mod exit {
@@ -309,8 +344,17 @@ pub struct Lease {
     /// gave one; else it counts at `ram_mb` (or the default lease).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_mb: Option<u64>,
+    /// The task's Priority as claimed: its waiting `run`s queue with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    /// When memory was last reserved for it: its grant, or the admission of
+    /// its latest `run` ([`Ledger::admit_run`]).
     #[serde(with = "ts")]
     pub granted_at: u64,
+    /// The `run` that `granted_at` stands for has ended (or waits for its
+    /// slot), so the grace after it is over (giverny#589).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle: bool,
     #[serde(with = "ts")]
     pub heartbeat_at: u64,
     /// Granted on another session's ledger call (giverny#429) and not yet
@@ -356,9 +400,73 @@ pub struct Waiter {
     pub queued_at: u64,
     #[serde(with = "ts")]
     pub heartbeat_at: u64,
-    /// Its grant lapsed untaken: dormant until its manager claims again.
+    /// Its grant lapsed untaken: dormant until its manager claims again. On
+    /// a `run`, it stopped asking ([`RUN_STALE_MS`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lapsed: Option<Lapsed>,
+    /// A `giverny manage run` waiting for its turn ([`Ledger::admit_run`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunWait>,
+}
+
+/// What a waiting `run` said when it last asked (giverny#589).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunWait {
+    #[serde(with = "ts")]
+    pub polled_at: u64,
+    /// The slot it waits for: until that is free it reserves no memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_slot: Option<String>,
+}
+
+impl Waiter {
+    /// A `run` in line, not a claim: told by its id, which a Giverny from
+    /// before giverny#589 keeps when it rewrites the ledger without `run`.
+    pub fn is_run(&self) -> bool {
+        self.id != lease_id(&self.session, &self.task)
+    }
+
+    fn is_of(&self, session: &str, task: &str) -> bool {
+        self.session == session && self.task == task
+    }
+}
+
+/// What a `run` asks the ledger ([`Ledger::admit_run`]).
+#[derive(Debug, Clone)]
+pub struct RunAsk<'a> {
+    pub session: &'a str,
+    pub task: &'a str,
+    pub repo: Option<&'a str>,
+    /// What tells this `run` from the task's others (its pid).
+    pub run: &'a str,
+    /// The claim to make when the task holds no lease; its slots are the
+    /// command's own either way.
+    pub req: &'a Request,
+    /// `--ram` was given: else a claim already in line for the task says.
+    pub ram_given: bool,
+    /// A slot it needs that another command has now.
+    pub busy_slot: Option<&'a str>,
+    /// When it first asked.
+    pub queued_at: u64,
+}
+
+/// The answer to a [`RunAsk`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum RunAnswer {
+    /// Go: its memory is reserved. `claimed` when it had no lease and got
+    /// this one, as `claim` would have said it.
+    Go {
+        lease: Lease,
+        claimed: Option<Box<Outcome>>,
+    },
+    /// Wait: always [`Outcome::Queued`]. `slot` when it is only its slot's
+    /// turn it waits for.
+    Wait {
+        outcome: Outcome,
+        slot: Option<String>,
+    },
+    /// Larger than the limits allow.
+    Refused(String),
 }
 
 /// The ledger file.
@@ -444,11 +552,22 @@ impl Capacity {
         self.default_lease.uncollected_min.max(1) * 60 * 1000
     }
 
-    /// What admission counts `l` at: its expected peak, never above what
+    /// Does `l` hold memory for a command (giverny#589): one of its `run`s
+    /// goes, or it was granted (or its `run` admitted) in the last
+    /// [`FRESH_MS`] and that has not ended?
+    pub fn reserved(&self, l: &Lease) -> bool {
+        self.cpu.running.contains(&l.id) || l.fresh(self.cpu.at_ms)
+    }
+
+    /// What admission counts `l` at. Idle ([`Capacity::reserved`]): what it
+    /// uses now. Else its expected peak, never above what
     /// its commands can reach ([`RunBounds::bound`], giverny#455/#456) —
     /// else its RAM, else the default lease — or what it uses now when that
     /// is more.
     pub fn counted_mb(&self, l: &Lease) -> u64 {
+        if !self.reserved(l) {
+            return self.mem_use.of(&l.id);
+        }
         let bound = self.run_bounds.bound(Some(&l.id), l.ram_mb);
         expected_within(l.peak_mb, bound, l.ram_mb, self.default_lease.ram.0)
             .max(self.mem_use.of(&l.id))
@@ -889,7 +1008,7 @@ pub struct Free {
     /// RAM grantable by `MemAvailable` alone, when known: less the
     /// headroom and what the running tasks may still grow by.
     pub mem_room_mb: Option<u64>,
-    /// What every lease counts at, summed ([`Capacity::counted_mb`]).
+    /// What every lease counts at (idle ones at their use), summed ([`Capacity::counted_mb`]).
     pub counted_mb: u64,
 }
 
@@ -1016,7 +1135,29 @@ impl Ledger {
             self.leases.drain(..).partition(|l| live(l.heartbeat_at));
         self.leases = keep;
         self.queue.retain(|w| live(w.heartbeat_at));
+        self.mend();
         gone
+    }
+
+    /// Undo what a Giverny from before giverny#589 does with a waiting
+    /// `run`: it takes it for a claim and may grant its task a second lease.
+    /// That grant is the room the `run` waited for, so it goes to the lease
+    /// the task has. A claim in line for a task that holds a lease is moot.
+    fn mend(&mut self) {
+        let mut kept: Vec<Lease> = Vec::with_capacity(self.leases.len());
+        for l in self.leases.drain(..) {
+            match kept.iter_mut().find(|k| k.id == l.id) {
+                Some(k) => {
+                    k.granted_at = k.granted_at.max(l.granted_at);
+                    k.idle = false;
+                }
+                None => kept.push(l),
+            }
+        }
+        self.leases = kept;
+        let leases = &self.leases;
+        self.queue
+            .retain(|w| w.is_run() || !leases.iter().any(|l| l.id == w.id));
     }
 
     /// Refresh `session`'s leases and queued requests. True when anything
@@ -1068,15 +1209,9 @@ impl Ledger {
 
     /// The leases building now or about to (giverny#387): a `run` command
     /// going, or granted in the last [`FRESH_MS`] — its build not started,
-    /// so no measure sees it yet.
+    /// so no measure sees it yet ([`Capacity::reserved`]).
     pub fn builders(&self, cap: &Capacity) -> Vec<&Lease> {
-        self.leases
-            .iter()
-            .filter(|l| {
-                cap.cpu.running.contains(&l.id)
-                    || cap.cpu.at_ms.saturating_sub(l.granted_at) < FRESH_MS
-            })
-            .collect()
+        self.leases.iter().filter(|l| cap.reserved(l)).collect()
     }
 
     /// Is the CPU too busy for one more worker? Saturated over about the
@@ -1153,9 +1288,15 @@ impl Ledger {
     /// short (`"cpu"` — the CPU is busy, [`Ledger::cpu_busy`] — `"ram"`,
     /// `"gpu"`, `"slot <name>"`).
     pub fn try_fit(&self, cap: &Capacity, req: &Request) -> Result<Fit, Vec<String>> {
+        self.fit(cap, req, true)
+    }
+
+    /// [`Ledger::try_fit`]; `new_task` false for a `run` on a lease its task
+    /// holds, which a busy CPU never holds back.
+    fn fit(&self, cap: &Capacity, req: &Request, new_task: bool) -> Result<Fit, Vec<String>> {
         let free = self.free(cap);
         let mut short = Vec::new();
-        if self.cpu_busy(cap) {
+        if new_task && self.cpu_busy(cap) {
             short.push("cpu".to_string());
         }
         // The lease's RAM is the commands' protection; what must fit is
@@ -1210,12 +1351,28 @@ impl Ledger {
 
     /// This ledger with what the queued requests in `ahead` ask for set
     /// aside, as if granted: a later request may go first only with what
-    /// is left after them, so nothing ahead of it is pushed back.
+    /// is left after them, so nothing ahead of it is pushed back. One that
+    /// waits for a slot keeps its turn at that slot and no memory
+    /// (giverny#589).
     pub fn with_reserved(&self, cap: &Capacity, ahead: &[Waiter]) -> Ledger {
         let mut v = self.clone();
         v.queue.clear();
         for w in ahead {
             let r = &w.request;
+            let on_slot = v.waits_on_slot(w);
+            // A `run` on a lease its task holds: that lease, reserved again.
+            if let Some(l) = v
+                .leases
+                .iter_mut()
+                .find(|l| w.is_run() && w.is_of(&l.session, &l.task))
+            {
+                l.slots.extend(r.slots.iter().cloned());
+                if !on_slot {
+                    l.granted_at = cap.cpu.at_ms;
+                    l.idle = false;
+                }
+                continue;
+            }
             let gpus = v
                 .try_fit(
                     cap,
@@ -1236,7 +1393,13 @@ impl Ledger {
                 gpus,
                 vram_mb: r.vram_mb,
                 slots: r.slots.clone(),
-                peak_mb: Some(Ledger::counted_for(cap, r, r.ram_mb)),
+                peak_mb: Some(if on_slot {
+                    0
+                } else {
+                    Ledger::counted_for(cap, r, r.ram_mb)
+                }),
+                priority: None,
+                idle: false,
                 // About to start: it counts as building, as a fresh grant.
                 granted_at: cap.cpu.at_ms,
                 heartbeat_at: w.heartbeat_at,
@@ -1244,6 +1407,27 @@ impl Ledger {
             });
         }
         v
+    }
+
+    /// Does `w` wait for a slot — it said so, or another task's lease has
+    /// one it asks for?
+    fn waits_on_slot(&self, w: &Waiter) -> bool {
+        w.run.as_ref().is_some_and(|r| r.on_slot.is_some())
+            || self
+                .slot_held(&w.session, &w.task, &w.request.slots)
+                .is_some()
+    }
+
+    /// The first of `slots` a lease of another task than this one holds.
+    fn slot_held(&self, session: &str, task: &str, slots: &[String]) -> Option<String> {
+        slots
+            .iter()
+            .find(|s| {
+                self.leases
+                    .iter()
+                    .any(|l| !(l.session == session && l.task == task) && l.slots.contains(s))
+            })
+            .cloned()
     }
 
     /// Why `req` can never fit under the limits, if it cannot.
@@ -1319,12 +1503,19 @@ impl Ledger {
                 Outcome::Granted(lease)
             };
         }
-        if let Some(l) = self.lease(session, task) {
+        if let Some(l) = self
+            .leases
+            .iter_mut()
+            .find(|l| l.session == session && l.task == task)
+        {
+            // A Priority given now is its `run`s' from here on.
+            if req.priority.is_some() {
+                l.priority = req.priority.clone();
+            }
             return Outcome::Held(l.clone());
         }
         if let Some(why) = Ledger::never_fits(cap, req) {
-            self.queue
-                .retain(|w| !(w.session == session && w.task == task));
+            self.queue.retain(|w| !w.is_of(session, task));
             self.advance(cap, now, left, None);
             return Outcome::Refused(why);
         }
@@ -1347,73 +1538,276 @@ impl Ledger {
                 queued_at: now,
                 heartbeat_at: now,
                 lapsed: None,
+                run: None,
             }),
         }
         // Everyone else in line that fits goes first, whether or not its
         // manager is polling: the queue moves on anyone's call.
         self.advance(cap, now, left, Some(&id));
-        let order = self.ordered_queue();
-        let position = order.iter().position(|w| w.id == id).unwrap_or(0);
-        let ahead: Vec<Waiter> = order[..position]
-            .iter()
-            .filter(|w| w.lapsed.is_none())
-            .map(|w| (*w).clone())
-            .collect();
+        let (position, ahead) = self.place(&id);
         let (fit, past) = self.fit_behind(cap, &ahead, session, task, req, now, left);
         match fit {
             Ok(fit) => {
                 self.queue.retain(|w| w.id != id);
                 let lease = Ledger::lease_for(session, task, repo, req, fit, now);
                 self.leases.push(lease.clone());
-                if let Some(past) = past {
-                    Outcome::Backfilled {
-                        lease,
-                        wanted_mb: req.ram_mb,
-                        past,
-                    }
-                } else if lease.ram_mb < req.ram_mb {
-                    Outcome::GrantedSmaller {
-                        lease,
-                        wanted_mb: req.ram_mb,
-                    }
-                } else {
-                    Outcome::Granted(lease)
-                }
+                granted(lease, req.ram_mb, past)
             }
-            fit => {
-                let short = fit.err().unwrap_or_default();
-                let building: HashSet<String> =
-                    self.builders(cap).iter().map(|l| l.id.clone()).collect();
-                let is_building = |l: &Lease| building.contains(&l.id);
-                let blockers: Vec<Lease> = self
+            Err(short) => self.queued(cap, session, task, req, position, ahead, short, past),
+        }
+    }
+
+    /// Where the waiter `id` stands (0-based) and the live ones before it.
+    fn place(&self, id: &str) -> (usize, Vec<Waiter>) {
+        let order = self.ordered_queue();
+        let position = order.iter().position(|w| w.id == id).unwrap_or(0);
+        let ahead = order[..position]
+            .iter()
+            .filter(|w| w.lapsed.is_none())
+            .map(|w| (*w).clone())
+            .collect();
+        (position, ahead)
+    }
+
+    /// The [`Outcome::Queued`] of a request `short` of something: who holds
+    /// that, idle leases left out of a memory shortage, and what it is
+    /// behind (`past`, the waiter a backfill would have delayed).
+    #[allow(clippy::too_many_arguments)]
+    fn queued(
+        &self,
+        cap: &Capacity,
+        session: &str,
+        task: &str,
+        req: &Request,
+        position: usize,
+        ahead: Vec<Waiter>,
+        short: Vec<String>,
+        past: Option<String>,
+    ) -> Outcome {
+        let building: HashSet<String> = self.builders(cap).iter().map(|l| l.id.clone()).collect();
+        let is_building = |l: &Lease| building.contains(&l.id);
+        let (ram, rest): (Vec<String>, Vec<String>) =
+            short.iter().cloned().partition(|s| s == "ram");
+        let blockers: Vec<Lease> = self
+            .leases
+            .iter()
+            .filter(|l| {
+                (!ram.is_empty() && cap.counted_mb(l) > 0) || blocks(l, req, &rest, &is_building)
+            })
+            .cloned()
+            .collect();
+        // Fitting now, it waits only on the queue: on the one it would
+        // delay, else on whoever ahead wants what it would take.
+        let only_queue = self
+            .fit(cap, req, self.lease(session, task).is_none())
+            .is_ok();
+        let behind = past.or_else(|| in_the_way(&blockers, &ahead, req, &short, &is_building));
+        let cpu = short.iter().any(|s| s == "cpu").then(|| {
+            format!(
+                "CPU busy: {}, {} tasks building",
+                cap.cpu.describe(cap.limits.cpu_cores),
+                building.len()
+            )
+        });
+        Outcome::Queued {
+            position: position + 1,
+            blockers,
+            ahead,
+            short,
+            behind,
+            only_queue,
+            request: req.clone(),
+            cpu,
+        }
+    }
+
+    /// May this `run` start now (giverny#589)? Called under the ledger's
+    /// lock with a slot it found taken; it goes only with its slots and its
+    /// memory together, so nothing holds one while it waits for the other.
+    ///
+    /// - Its slot first: while another command has it, another task's lease
+    ///   holds it, or a request ahead wants it, it waits reserving nothing —
+    ///   its own lease's grace ends too.
+    /// - A lease reserved already (granted a moment ago, or another `run` of
+    ///   it goes) covers it. An idle one must fit as a claim must, behind
+    ///   those ahead ([`Ledger::fit_behind`]) — or alone: with nothing else
+    ///   reserved and no one ahead, waiting would free nothing.
+    /// - No lease: it claims one ([`RunAsk::req`]), taking up the place of a
+    ///   claim in line for the task.
+    ///
+    /// Waiting, it stands in the queue under an id of its own; asked again
+    /// within [`RUN_STALE_MS`] it keeps its place, and the same task's next
+    /// `run` takes over the place of one that stopped asking.
+    pub fn admit_run(
+        &mut self,
+        cap: &Capacity,
+        ask: &RunAsk,
+        now: u64,
+        left: &dyn Fn(&str, &str) -> Option<i64>,
+    ) -> RunAnswer {
+        let (session, task) = (ask.session, ask.task);
+        self.expire(now);
+        self.heartbeat(session, now);
+        self.collect(session, task, now);
+        let lid = lease_id(session, task);
+        let id = format!("{lid}#run{}", ask.run);
+        let held = self.lease(session, task).cloned();
+        // A place kept for it: its task's queued claim, or an earlier `run`
+        // that stopped asking.
+        let mut queued_at = ask.queued_at;
+        let mut claimed = None;
+        self.queue.retain(|w| {
+            let kept = w.is_of(session, task)
+                && w.id != id
+                && (w.id == lid || (w.is_run() && w.lapsed.is_some()));
+            if kept {
+                queued_at = queued_at.min(w.queued_at);
+                claimed = Some(w.request.clone());
+            }
+            !kept
+        });
+        // What it asked before, taken over from such a place, stands.
+        let before = self.queue.iter().find(|w| w.id == id);
+        queued_at = before.map_or(queued_at, |w| queued_at.min(w.queued_at));
+        let mut req = match &held {
+            Some(l) => Request {
+                ram_mb: l.ram_mb,
+                peak_mb: l.peak_mb,
+                priority: ask.req.priority.clone().or(l.priority.clone()),
+                slots: ask.req.slots.clone(),
+                ..Default::default()
+            },
+            None => {
+                let earlier = claimed
+                    .or_else(|| before.map(|w| w.request.clone()))
+                    .filter(|_| !ask.ram_given);
+                let mut r = earlier.unwrap_or_else(|| ask.req.clone());
+                r.priority = ask.req.priority.clone().or(r.priority);
+                r.slots.extend(ask.req.slots.iter().cloned());
+                r
+            }
+        };
+        req.slots.sort();
+        req.slots.dedup();
+        if let Some(l) = &held {
+            req.slots.retain(|s| !l.slots.contains(s));
+        } else if let Some(why) = Ledger::never_fits(cap, &req) {
+            self.queue.retain(|w| w.id != id);
+            self.advance(cap, now, left, None);
+            return RunAnswer::Refused(why);
+        }
+        let me = Waiter {
+            id: id.clone(),
+            session: session.into(),
+            task: task.into(),
+            repo: ask.repo.map(String::from),
+            request: req.clone(),
+            queued_at,
+            heartbeat_at: now,
+            lapsed: None,
+            run: Some(RunWait {
+                polled_at: now,
+                on_slot: ask.busy_slot.map(String::from),
+            }),
+        };
+        // In its own spot: the ledger keeps whole seconds, and two that
+        // asked in one must not trade places at every ask.
+        match self.queue.iter_mut().find(|w| w.id == id) {
+            Some(w) => *w = me,
+            None => self.queue.push(me),
+        }
+        self.advance(cap, now, left, Some(&id));
+        let (position, ahead) = self.place(&id);
+        let slot = ask
+            .busy_slot
+            .map(String::from)
+            .or_else(|| self.slot_held(session, task, &req.slots))
+            .or_else(|| {
+                let wanted = |s: &&String| ahead.iter().any(|w| w.request.slots.contains(s));
+                req.slots.iter().find(wanted).cloned()
+            });
+        if let Some(slot) = slot {
+            if let Some(w) = self.queue.iter_mut().find(|w| w.id == id)
+                && let Some(r) = &mut w.run
+            {
+                r.on_slot = Some(slot.clone());
+            }
+            if let Some(l) = self.leases.iter_mut().find(|l| l.id == lid) {
+                l.idle = true;
+            }
+            let short = vec![format!("slot {slot}")];
+            let outcome = self.queued(cap, session, task, &req, position, ahead, short, None);
+            return RunAnswer::Wait {
+                outcome,
+                slot: Some(slot),
+            };
+        }
+        let Some(own) = held else {
+            let (fit, past) = self.fit_behind(cap, &ahead, session, task, &req, now, left);
+            return match fit {
+                Ok(fit) => {
+                    self.queue.retain(|w| w.id != id);
+                    let lease = Ledger::lease_for(session, task, ask.repo, &req, fit, now);
+                    self.leases.push(lease.clone());
+                    RunAnswer::Go {
+                        claimed: Some(Box::new(granted(lease.clone(), req.ram_mb, past))),
+                        lease,
+                    }
+                }
+                Err(short) => RunAnswer::Wait {
+                    outcome: self.queued(cap, session, task, &req, position, ahead, short, past),
+                    slot: None,
+                },
+            };
+        };
+        if !cap.reserved(&own) {
+            let (fit, past) = self.fit_behind(cap, &ahead, session, task, &req, now, left);
+            let alone = ahead.iter().all(|w| self.waits_on_slot(w))
+                && self
                     .leases
                     .iter()
-                    .filter(|l| blocks(l, req, &short, &is_building))
-                    .cloned()
-                    .collect();
-                // Fitting now, it waits only on the queue: on the one it
-                // would delay, else on whoever ahead wants what it would take.
-                let only_queue = self.try_fit(cap, req).is_ok();
-                let behind =
-                    past.or_else(|| in_the_way(&blockers, &ahead, req, &short, &is_building));
-                let cpu = short.iter().any(|s| s == "cpu").then(|| {
-                    format!(
-                        "CPU busy: {}, {} tasks building",
-                        cap.cpu.describe(cap.limits.cpu_cores),
-                        building.len()
-                    )
-                });
-                Outcome::Queued {
-                    position: position + 1,
-                    blockers,
-                    ahead,
-                    short,
-                    behind,
-                    only_queue,
-                    request: req.clone(),
-                    cpu,
-                }
+                    .all(|l| l.id == lid || cap.counted_mb(l) == 0);
+            if let Err(short) = fit
+                && !alone
+            {
+                return RunAnswer::Wait {
+                    outcome: self.queued(cap, session, task, &req, position, ahead, short, past),
+                    slot: None,
+                };
             }
+        }
+        self.queue.retain(|w| w.id != id);
+        let mut lease = own;
+        if let Some(l) = self.leases.iter_mut().find(|l| l.id == lid) {
+            // The ledger keeps whole seconds. Unlike the stamp of any `run`
+            // of it still going, so that one's end does not end this one's
+            // reservation ([`Ledger::run_ended`]).
+            let stamp = now / 1000 * 1000;
+            l.granted_at = if l.idle {
+                stamp
+            } else {
+                stamp.max(l.granted_at / 1000 * 1000 + 1000)
+            };
+            l.idle = false;
+            lease = l.clone();
+        }
+        RunAnswer::Go {
+            lease,
+            claimed: None,
+        }
+    }
+
+    /// The `run` admitted at `granted_at` ([`Ledger::admit_run`]) has ended:
+    /// its lease is idle, unless a later one was admitted since. (One
+    /// admitted earlier and still going keeps it reserved, by its record.)
+    pub fn run_ended(&mut self, session: &str, task: &str, granted_at: u64) {
+        if let Some(l) = self
+            .leases
+            .iter_mut()
+            .find(|l| l.session == session && l.task == task)
+            && l.granted_at / 1000 == granted_at / 1000
+        {
+            l.idle = true;
         }
     }
 
@@ -1436,7 +1830,9 @@ impl Ledger {
             vram_mb: if req.gpu > 0 { req.vram_mb } else { 0 },
             slots: req.slots.clone(),
             peak_mb: req.peak_mb.map(|_| fit.counted_mb),
+            priority: req.priority.clone(),
             granted_at: now,
+            idle: false,
             heartbeat_at: now,
             uncollected: None,
         }
@@ -1444,7 +1840,9 @@ impl Ledger {
 
     /// Take up `session`'s grant for `task` that was made on another
     /// session's call (giverny#429): its manager has claimed, started or
-    /// run it. The grant then dates from `now`, as a fresh one would.
+    /// run it. The grant then dates from `now`, as a fresh one would —
+    /// unless its grace is over (giverny#589): its memory may be another's
+    /// by now, so it is an idle lease, and its `run` asks for room.
     /// True when there was such a grant.
     pub fn collect(&mut self, session: &str, task: &str, now: u64) -> bool {
         match self
@@ -1454,7 +1852,9 @@ impl Ledger {
         {
             Some(l) => {
                 l.uncollected = None;
-                l.granted_at = now;
+                if l.fresh(now) {
+                    l.granted_at = now;
+                }
                 l.heartbeat_at = l.heartbeat_at.max(now);
                 true
             }
@@ -1479,6 +1879,11 @@ impl Ledger {
     ///    session's, marked [`Uncollected`] until that manager's next
     ///    `claim` (answered *granted*), `start` or `run`; its hook tells it
     ///    on its next tool call ([`news`]).
+    ///
+    /// A waiting `run` is not granted here: it asks again within seconds, and
+    /// room is set aside for it until then. One that stopped asking
+    /// ([`RUN_STALE_MS`]) lapses, and after [`Capacity::uncollected_ms`]
+    /// loses its place (giverny#589).
     ///
     /// `skip` is a waiter left for its caller to weigh (the claimant's
     /// own, so its answer can say what it says).
@@ -1514,6 +1919,7 @@ impl Ledger {
                     at: now,
                     told: false,
                 }),
+                run: None,
             };
             out.lapsed.push(w.task.clone());
             self.queue.retain(|x| x.id != w.id);
@@ -1526,10 +1932,32 @@ impl Ledger {
             }
             !gone
         });
+        for w in self.queue.iter_mut().filter(|w| w.is_run()) {
+            // An older Giverny rewrote the ledger without it: from now.
+            let r = w.run.get_or_insert(RunWait {
+                polled_at: now,
+                on_slot: None,
+            });
+            if w.lapsed.is_none() && now.saturating_sub(r.polled_at) >= RUN_STALE_MS {
+                w.lapsed = Some(Lapsed {
+                    at: now,
+                    told: true,
+                });
+                out.lapsed.push(w.task.clone());
+            }
+        }
+        self.queue.retain(|w| {
+            let quiet = |r: &RunWait| now.saturating_sub(r.polled_at) >= hold;
+            let gone = w.is_run() && w.run.as_ref().is_some_and(quiet);
+            if gone {
+                out.dropped.push(w.id.clone());
+            }
+            !gone
+        });
         let order: Vec<String> = self
             .ordered_queue()
             .iter()
-            .filter(|w| w.lapsed.is_none() && skip != Some(w.id.as_str()))
+            .filter(|w| w.lapsed.is_none() && !w.is_run() && skip != Some(w.id.as_str()))
             .map(|w| w.id.clone())
             .collect();
         for id in order {
@@ -1582,6 +2010,11 @@ impl Ledger {
     ///   or what is surely free at the shadow (only known ends count)
     ///   still covers them all with `req` holding its share.
     ///
+    /// The first of those holds only while the waiter has waited less than
+    /// [`BACKFILL_MS`] (giverny#589): a holder frees its memory when its
+    /// command ends, sooner than its task's ETA. A waiter ahead that waits
+    /// for a slot needs no memory yet, so nothing it could be delayed by.
+    ///
     /// Free memory only grows as holders end, so a waiter's real start is no
     /// sooner than its shadow and finds at least that much free: a backfill
     /// never pushes it back, by the estimates. Nothing jumps a waiter that
@@ -1600,7 +2033,9 @@ impl Ledger {
         now: u64,
         left: &dyn Fn(&str, &str) -> Option<i64>,
     ) -> (Result<Fit, Vec<String>>, Option<String>) {
-        let all = self.with_reserved(cap, ahead).try_fit(cap, req);
+        let new_task = |s: &str, t: &str| self.lease(s, t).is_none();
+        let own_new = new_task(session, task);
+        let all = self.with_reserved(cap, ahead).fit(cap, req, own_new);
         if all.is_ok() {
             return (all, None);
         }
@@ -1609,7 +2044,10 @@ impl Ledger {
         let mut v = self.with_reserved(cap, &[]);
         let mut blocked: Vec<&Waiter> = Vec::new();
         for w in ahead {
-            if v.try_fit(cap, &w.request).is_ok() {
+            if v.waits_on_slot(w)
+                || v.fit(cap, &w.request, new_task(&w.session, &w.task))
+                    .is_ok()
+            {
                 v = v.with_reserved(cap, std::slice::from_ref(w));
             } else {
                 blocked.push(w);
@@ -1618,7 +2056,7 @@ impl Ledger {
         let Some(head) = blocked.first() else {
             return (all, None);
         };
-        let Ok(fit) = v.try_fit(cap, req) else {
+        let Ok(fit) = v.fit(cap, req, own_new) else {
             return (all, None);
         };
         let free_now = v.free(cap).ram_mb;
@@ -1662,7 +2100,8 @@ impl Ledger {
                     .filter(|(end, _)| end.is_some_and(|e| e <= shadow))
                     .map(|&(_, mb)| mb)
                     .sum::<u64>();
-            let done_first = own_end.is_some_and(|e| e <= shadow);
+            let done_first = own_end.is_some_and(|e| e <= shadow)
+                && now.saturating_sub(w.queued_at) < BACKFILL_MS;
             if !done_first && sure < need + fit.counted_mb {
                 return (all, Some(w.task.clone()));
             }
@@ -1720,13 +2159,26 @@ impl Ledger {
     /// The lease released, if there was one.
     pub fn release(&mut self, session: &str, task: &str, now: u64) -> Option<Lease> {
         self.expire(now);
-        let id = lease_id(session, task);
-        self.queue.retain(|w| w.id != id);
+        self.queue.retain(|w| !w.is_of(session, task));
         let at = self
             .leases
             .iter()
             .position(|l| l.session == session && l.task == task)?;
         Some(self.leases.remove(at))
+    }
+}
+
+/// A grant's answer: past the waiter it was backfilled ahead of, smaller
+/// than the `wanted_mb` asked, or plain.
+fn granted(lease: Lease, wanted_mb: u64, past: Option<String>) -> Outcome {
+    match past {
+        Some(past) => Outcome::Backfilled {
+            lease,
+            wanted_mb,
+            past,
+        },
+        None if lease.ram_mb < wanted_mb => Outcome::GrantedSmaller { lease, wanted_mb },
+        None => Outcome::Granted(lease),
     }
 }
 
@@ -1748,8 +2200,9 @@ pub fn in_the_way<'a>(
         short.iter().any(|s| match s.as_str() {
             // Every request waits on a busy CPU.
             "cpu" => true,
-            // Every request is set aside at some memory.
-            "ram" => true,
+            // Every request is set aside at some memory, but a `run` that
+            // waits for its slot.
+            "ram" => w.run.as_ref().is_none_or(|r| r.on_slot.is_none()),
             "gpu" => r.gpu > 0,
             s => s
                 .strip_prefix("slot ")
@@ -1796,7 +2249,8 @@ pub fn short_need(short: &[String], ram_mb: u64, vram_mb: u64) -> String {
 fn blocks(l: &Lease, req: &Request, short: &[String], building: &dyn Fn(&Lease) -> bool) -> bool {
     short.iter().any(|s| match s.as_str() {
         "cpu" => building(l),
-        // Every lease counts at some memory (its peak, RAM or the default).
+        // Every lease with a command going counts at some memory (its peak,
+        // RAM or the default); the caller leaves the idle ones out.
         "ram" => true,
         "gpu" => !l.gpus.is_empty(),
         s => s.strip_prefix("slot ").is_some_and(|slot| {
@@ -1826,6 +2280,12 @@ pub fn describe_held(ram_mb: u64, gpus: &[u32], vram_mb: u64, slots: &[String]) 
 }
 
 impl Lease {
+    /// Granted, or its latest `run` admitted, in the last [`FRESH_MS`]
+    /// before `now`, and that not over.
+    fn fresh(&self, now: u64) -> bool {
+        !self.idle && now.saturating_sub(self.granted_at) < FRESH_MS
+    }
+
     pub fn describe(&self) -> String {
         describe_held(self.ram_mb, &self.gpus, self.vram_mb, &self.slots)
     }
@@ -1925,6 +2385,16 @@ pub fn waiting(l: &Lease) -> &'static str {
 
 /// The line `claim` prints.
 pub fn outcome_line(task: &str, o: &Outcome, eta: &dyn Fn(&str, &str) -> Option<i64>) -> String {
+    let mut s = outcome_words(task, o, eta);
+    if matches!(o, Outcome::Queued { .. }) {
+        s.push_str("; re-run the same claim to keep the place and take it when free");
+    }
+    s
+}
+
+/// [`outcome_line`] without what a queued claim should do next: what a
+/// waiting `run` says of itself.
+pub fn outcome_words(task: &str, o: &Outcome, eta: &dyn Fn(&str, &str) -> Option<i64>) -> String {
     let holder = |l: &Lease| {
         let left = eta(&l.session, &l.task)
             .map(|s| format!("; ~{}", feed::fmt_span(s.max(0))))
@@ -2024,7 +2494,6 @@ pub fn outcome_line(task: &str, o: &Outcome, eta: &dyn Fn(&str, &str) -> Option<
             if let Some(c) = cpu {
                 s.push_str(&format!("; {c}"));
             }
-            s.push_str("; re-run the same claim to keep the place and take it when free");
             s
         }
         Outcome::Refused(why) => format!("refused {task}: {why}"),
@@ -2273,6 +2742,38 @@ pub fn collect_at(path: &Path, session: &str, task: &str, now: u64) -> Result<bo
     with_ledger(path, now, |l| l.collect(session, task, now))
 }
 
+/// The `run` of `session`'s `task` admitted at `granted_at` has ended, in the
+/// ledger at `path` ([`Ledger::run_ended`]), and the queue moves on into
+/// what it freed.
+pub fn run_ended_at(
+    path: &Path,
+    feed_dir: Option<&Path>,
+    session: &str,
+    task: &str,
+    granted_at: u64,
+    now: u64,
+    cap: Option<&Capacity>,
+) -> Result<(), String> {
+    with_ledger(path, now, |l| {
+        l.run_ended(session, task, granted_at);
+        advance_in(l, path, feed_dir, cap, now);
+    })
+}
+
+/// The tasks of `session` with a `run` waiting for its turn, by the ledger
+/// at `path`: a wait, neither work nor a hang (giverny#589).
+pub fn waiting_runs(path: &Path, session: &str, now: u64) -> HashSet<String> {
+    crate::manage_inbox::read_ledger(path, now)
+        .map(|l| {
+            l.queue
+                .into_iter()
+                .filter(|w| w.is_run() && w.lapsed.is_none() && w.session == session)
+                .map(|w| w.task)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// What the ledger did for `session` while its manager was not looking
 /// (giverny#429), told once on its hook: a queued claim granted on another
 /// session's call, or such a grant that lapsed untaken.
@@ -2298,7 +2799,11 @@ pub fn news(path: &Path, session: &str, now: u64) -> Option<String> {
                 u.told = true;
                 let ago = feed::fmt_span((now.saturating_sub(x.granted_at) / 1000) as i64);
                 lines.push(format!(
-                    "Giverny: the ledger granted your queued claim for {} ({}) {ago} ago, on                      another session's call. Start its worker now; `giverny-manage claim {}`                      takes it up (exit 0), as do `start` and `run`. Untaken for {hold_min}m,                      it lapses and the queue moves past it.",
+                    "Giverny: the ledger granted your queued claim for {} ({}) {ago} ago, on \
+                     another session's call. Start its worker now; `giverny-manage claim {}` \
+                     takes it up (exit 0), as do `start` and `run`. Untaken for {hold_min}m, \
+                     it lapses and the queue moves past it. If its worker runs already, nothing \
+                     to do: its next `run` takes it up.",
                     x.task,
                     x.describe(),
                     x.task,
@@ -2309,7 +2814,9 @@ pub fn news(path: &Path, session: &str, now: u64) -> Option<String> {
             if let Some(x) = w.lapsed.as_mut().filter(|x| !x.told) {
                 x.told = true;
                 lines.push(format!(
-                    "Giverny: your grant for {} ({}) lapsed untaken after {hold_min}m and was                      given back; it keeps its place in the queue but waits for you: re-run                      `giverny-manage claim {}` when you can start it.",
+                    "Giverny: your grant for {} ({}) lapsed untaken after {hold_min}m and was \
+                     given back; it keeps its place in the queue but waits for you: re-run \
+                     `giverny-manage claim {}` when you can start it.",
                     w.task,
                     w.request.describe(),
                     w.task,
@@ -2430,8 +2937,8 @@ pub fn report(
         ram_headroom(m),
     ));
     out.push_str(&format!(
-        "memory    {} counted of {}: the leases at their expected peaks (or use, \
-         or lease), {} for the claudes{}, {} headroom\n",
+        "memory    {} counted of {}: the leases with a command going (or just granted) at \
+         their expected peaks, idle ones at their use, {} for the claudes{}, {} headroom\n",
         Mem(free.counted_mb),
         lim.ram,
         Mem(cap
@@ -2481,6 +2988,7 @@ pub fn report(
             let counts = cap.counted_mb(x);
             let cpu_using = cap.cpu_use.of(&x.id);
             let mem = match (cpu_using > 0, using > 0) {
+                (false, false) if !cap.reserved(x) => "  idle, counts 0".to_string(),
                 (false, false) => format!("  counts {}", Mem(counts)),
                 (c, m) => format!(
                     "  counts {}, using {}",
@@ -2530,13 +3038,21 @@ pub fn report(
                     .as_deref()
                     .map(|p| format!(", {p}"))
                     .unwrap_or_default(),
-                w.lapsed
-                    .as_ref()
-                    .map(|x| format!(
+                match (&w.lapsed, &w.run) {
+                    (Some(_), Some(r)) => format!(
+                        ", its `run` stopped asking {} ago: the place is kept for it to run again",
+                        ago(r.polled_at)
+                    ),
+                    (Some(x), None) => format!(
                         ", its grant lapsed {} ago untaken: waits for its manager to claim again",
                         ago(x.at)
-                    ))
-                    .unwrap_or_default()
+                    ),
+                    (None, Some(r)) => match &r.on_slot {
+                        Some(s) => format!(", a `run` waiting for slot {s}: counts 0 until then"),
+                        None => ", a `run` waiting for room".to_string(),
+                    },
+                    (None, None) => String::new(),
+                }
             ));
         }
     }
@@ -2770,5 +3286,305 @@ mod tests {
         assert!(matches!(q, Outcome::Queued { position: 1, .. }), "{q:?}");
         let order: Vec<&str> = l.ordered_queue().iter().map(|w| w.task.as_str()).collect();
         assert_eq!(order, ["urgent", "early"]);
+    }
+
+    // ---------------------------------------------- idle leases (giverny#589)
+
+    /// [`cap`] as measured at `now`, with these leases' commands going.
+    fn cap_at(now: u64, running: &[&str]) -> Capacity {
+        let mut c = cap();
+        c.cpu.at_ms = now;
+        c.cpu.running = running.iter().map(|s| s.to_string()).collect();
+        c
+    }
+
+    /// `task`'s `run` in session `s`, needing `slots`, one of them taken.
+    fn ask_run(
+        l: &mut Ledger,
+        c: &Capacity,
+        (s, task): (&str, &str),
+        slots: &[&str],
+        busy: Option<&str>,
+        now: u64,
+    ) -> RunAnswer {
+        let req = Request {
+            slots: slots.iter().map(|s| s.to_string()).collect(),
+            ..req(3)
+        };
+        let ask = RunAsk {
+            session: s,
+            task,
+            repo: None,
+            run: "1",
+            req: &req,
+            ram_given: false,
+            busy_slot: busy,
+            queued_at: now,
+        };
+        l.admit_run(c, &ask, now, &|_, _| None)
+    }
+
+    fn goes(a: &RunAnswer) -> bool {
+        matches!(a, RunAnswer::Go { .. })
+    }
+
+    /// Three tasks holding 10 G each, all idle at `T0 + 10 min`.
+    fn three_idle() -> Ledger {
+        let mut l = Ledger::default();
+        for (k, t) in ["x", "y", "z"].iter().enumerate() {
+            let at = T0 + k as u64 * 3 * MIN;
+            let a = l.claim(&cap_at(at, &[]), "a", t, None, &req(10), at);
+            assert!(matches!(a, Outcome::Granted(_)), "beside idle ones: {a:?}");
+        }
+        l
+    }
+
+    #[test]
+    fn an_idle_lease_counts_nothing_and_its_run_waits_for_room() {
+        let mut l = three_idle();
+        let now = T0 + 10 * MIN;
+        assert_eq!(l.free(&cap_at(now, &[])).counted_mb, 0);
+        // x's command goes; y's finds no room and waits, behind x alone.
+        let RunAnswer::Go { lease, claimed } =
+            ask_run(&mut l, &cap_at(now, &[]), ("a", "x"), &[], None, now)
+        else {
+            panic!("room for x")
+        };
+        assert_eq!(claimed, None);
+        let going = cap_at(now + MIN, &["a:x"]);
+        let y = ask_run(&mut l, &going, ("a", "y"), &[], None, now + MIN);
+        let RunAnswer::Wait {
+            outcome,
+            slot: None,
+        } = &y
+        else {
+            panic!("{y:?}")
+        };
+        let words = outcome_words("y", outcome, &|_, _| None);
+        assert_eq!(words, "queued #1 for 10G behind x (10G)");
+        // A second command of x's is under the reservation it has.
+        assert!(goes(&ask_run(
+            &mut l,
+            &going,
+            ("a", "x"),
+            &[],
+            None,
+            now + MIN
+        )));
+        // The first one's end leaves the second's reservation be.
+        l.run_ended("a", "x", lease.granted_at);
+        let gone = cap_at(now + MIN, &[]);
+        assert_eq!(l.free(&gone).counted_mb, 10 * 1024);
+        let second = l.lease("a", "x").unwrap().granted_at;
+        l.run_ended("a", "x", second);
+        assert_eq!(l.free(&gone).counted_mb, 0, "at once, no grace");
+        assert!(goes(&ask_run(
+            &mut l,
+            &gone,
+            ("a", "y"),
+            &[],
+            None,
+            now + MIN
+        )));
+        assert!(l.queue.is_empty());
+    }
+
+    /// Two commands of two sessions measure the same empty machine; the
+    /// second to take the lock sees the first's admission in the ledger.
+    #[test]
+    fn two_runs_for_the_last_room_are_not_both_let_go() {
+        let mut l = three_idle();
+        let now = T0 + 10 * MIN;
+        let stale = cap_at(now, &[]);
+        assert!(goes(&ask_run(
+            &mut l,
+            &stale,
+            ("a", "x"),
+            &[],
+            None,
+            now + 900
+        )));
+        assert!(!goes(&ask_run(
+            &mut l,
+            &stale,
+            ("a", "y"),
+            &[],
+            None,
+            now + 950
+        )));
+        // So does a grant taken up late: its grace is over, its room gone.
+        let mut l = three_idle();
+        l.leases[2].uncollected = Some(Uncollected {
+            queued_at: T0,
+            request: req(10),
+            told: false,
+        });
+        assert!(goes(&ask_run(&mut l, &stale, ("a", "x"), &[], None, now)));
+        assert!(l.collect("a", "z", now));
+        assert!(!goes(&ask_run(&mut l, &stale, ("a", "z"), &[], None, now)));
+    }
+
+    /// A stream of small claims, each short enough to end before the holder
+    /// is expected to, passes a waiting run for a while, never for good; and
+    /// Priority orders runs and claims in the one queue.
+    #[test]
+    fn a_waiting_run_is_not_starved_by_new_claims() {
+        let mut l = three_idle();
+        let now = T0 + 10 * MIN;
+        assert!(goes(&ask_run(
+            &mut l,
+            &cap_at(now, &[]),
+            ("a", "x"),
+            &[],
+            None,
+            now
+        )));
+        let left = |_: &str, t: &str| Some(if t == "x" { 90 * 60 } else { 60 });
+        let mut late = 0;
+        for k in 0..30 {
+            let at = now + k * MIN / 2;
+            let c = cap_at(at, &["a:x"]);
+            assert!(!goes(&ask_run(&mut l, &c, ("a", "y"), &[], None, at)));
+            let o = l.claim_timed(&c, "b", &format!("s{k}"), None, &req(2), at, &left);
+            if matches!(o, Outcome::Backfilled { .. }) {
+                assert!(at < now + BACKFILL_MS, "still passed after {k} asks");
+                late = k;
+            }
+        }
+        assert!(late > 0, "a backfill is let past at first");
+        // x ends with claims still in line behind y: y is next.
+        let at = now + 15 * MIN;
+        l.run_ended("a", "x", l.lease("a", "x").unwrap().granted_at);
+        let c = cap_at(at, &[]);
+        l.advance(&c, at, &left, None);
+        assert!(goes(&ask_run(&mut l, &c, ("a", "y"), &[], None, at)));
+
+        // A high task's run goes before an earlier one without a Priority.
+        let mut l = three_idle();
+        l.leases[2].priority = Some("high".into());
+        let c = cap_at(now, &["a:x"]);
+        assert!(!goes(&ask_run(&mut l, &c, ("a", "y"), &[], None, now)));
+        assert!(!goes(&ask_run(&mut l, &c, ("a", "z"), &[], None, now)));
+        let c = cap_at(now, &[]);
+        assert!(!goes(&ask_run(&mut l, &c, ("a", "y"), &[], None, now)));
+        assert!(goes(&ask_run(&mut l, &c, ("a", "z"), &[], None, now)));
+    }
+
+    #[test]
+    fn a_run_waiting_for_its_slot_reserves_nothing() {
+        let mut l = three_idle();
+        let now = T0 + 10 * MIN;
+        let c = cap_at(now, &[]);
+        // Even on a lease granted a moment ago.
+        l.leases[0].granted_at = now;
+        let folder = ["cargo:/t"];
+        let a = ask_run(&mut l, &c, ("a", "x"), &folder, Some("cargo:/t"), now);
+        assert!(
+            matches!(&a, RunAnswer::Wait { slot: Some(s), .. } if s == "cargo:/t"),
+            "{a:?}"
+        );
+        assert_eq!(l.free(&c).counted_mb, 0, "not as a holder");
+        let o = l.claim(&c, "b", "new", None, &req(12), now);
+        assert!(matches!(o, Outcome::Granted(_)), "nor in the queue: {o:?}");
+        // The folder is free, but x is ahead of y for it.
+        let y = ask_run(&mut l, &c, ("a", "y"), &folder, None, now);
+        assert!(matches!(&y, RunAnswer::Wait { slot: Some(_), .. }), "{y:?}");
+        // Its turn, but no memory: it waits for that, and room is kept.
+        let x = ask_run(&mut l, &c, ("a", "x"), &folder, None, now);
+        assert!(matches!(&x, RunAnswer::Wait { slot: None, .. }), "{x:?}");
+        l.release("b", "new", now);
+        let o = l.claim(&c, "b", "new", None, &req(12), now);
+        assert!(matches!(o, Outcome::Queued { .. }), "{o:?}");
+        assert!(goes(&ask_run(&mut l, &c, ("a", "x"), &folder, None, now)));
+    }
+
+    /// A run killed while it waits is passed over, its place kept for the
+    /// same task's next run, then dropped; so is one of a dead session.
+    #[test]
+    fn a_run_that_stops_asking_lapses_and_its_next_run_has_its_place() {
+        let mut l = three_idle();
+        let now = T0 + 10 * MIN;
+        let c = cap_at(now, &["a:x"]);
+        assert!(!goes(&ask_run(&mut l, &c, ("a", "y"), &[], None, now)));
+        let at = now + 2 * MIN;
+        let c = cap_at(at, &["a:x"]);
+        let z = ask_run(&mut l, &c, ("a", "z"), &[], None, at);
+        assert!(!goes(&z));
+        let free = cap_at(at, &[]);
+        l.queue[0].id = "a:y#run-killed".into();
+        // Run again, y is ahead of z still.
+        assert!(!goes(&ask_run(&mut l, &c, ("a", "y"), &[], None, at)));
+        assert!(l.queue.iter().filter(|w| w.task == "y").count() == 1);
+        assert!(!goes(&ask_run(&mut l, &free, ("a", "z"), &[], None, at)));
+        assert!(goes(&ask_run(&mut l, &free, ("a", "y"), &[], None, at)));
+        // z never asks again: nothing is set aside for it, then it is gone.
+        l.run_ended("a", "y", l.lease("a", "y").unwrap().granted_at);
+        let at = at + RUN_STALE_MS;
+        let o = l.claim(&cap_at(at, &[]), "b", "big", None, &req(12), at);
+        assert!(matches!(o, Outcome::Granted(_)), "{o:?}");
+        let at = at + 10 * MIN;
+        l.advance(&cap_at(at, &[]), at, &|_, _| None, None);
+        assert!(l.queue.is_empty());
+    }
+
+    /// With nothing else reserved a run goes though its peak does not fit
+    /// (the claudes grew since its claim): waiting would free nothing.
+    #[test]
+    fn a_run_alone_always_goes_and_a_queued_claim_passes_its_place_on() {
+        let mut l = three_idle();
+        let now = T0 + 10 * MIN;
+        let mut c = cap_at(now, &[]);
+        c.mem_use.other_mb = 8 * 1024;
+        assert!(goes(&ask_run(&mut l, &c, ("a", "x"), &[], None, now)));
+        assert!(!goes(&ask_run(&mut l, &c, ("a", "y"), &[], None, now)));
+
+        // A worker started on a queued claim: its run asks what that asked.
+        let mut l = three_idle();
+        let c = cap_at(now, &["a:x"]);
+        let o = l.claim(&c, "b", "w", None, &req(7), now);
+        assert!(matches!(o, Outcome::Queued { .. }), "{o:?}");
+        assert!(!goes(&ask_run(&mut l, &c, ("b", "w"), &[], None, now)));
+        assert_eq!(l.queue.len(), 1);
+        let a = ask_run(&mut l, &cap_at(now, &[]), ("b", "w"), &[], None, now);
+        let RunAnswer::Go {
+            lease,
+            claimed: Some(_),
+        } = &a
+        else {
+            panic!("{a:?}")
+        };
+        assert_eq!(lease.ram_mb, 7 * 1024);
+    }
+
+    /// A Giverny from before giverny#589 reads this ledger, drops what it
+    /// does not know when it writes, and may take a waiting run for a claim.
+    #[test]
+    fn an_older_giverny_on_the_same_ledger_costs_no_double_grant() {
+        let mut l = three_idle();
+        let now = T0 + 10 * MIN;
+        let c = cap_at(now, &["a:x"]);
+        assert!(!goes(&ask_run(&mut l, &c, ("a", "y"), &[], None, now)));
+        l.run_ended("a", "z", l.lease("a", "z").unwrap().granted_at);
+        let mut v = serde_json::to_value(&l).unwrap();
+        for x in v["leases"].as_array_mut().unwrap() {
+            x.as_object_mut().unwrap().remove("idle");
+            x.as_object_mut().unwrap().remove("priority");
+        }
+        for w in v["queue"].as_array_mut().unwrap() {
+            assert!(w.get("ram_mb").is_some() && w.get("queued_at").is_some());
+            w.as_object_mut().unwrap().remove("run");
+        }
+        // It grants the run "a lease".
+        let mut twice = v["leases"][1].clone();
+        twice["granted_at"] = json!(manage::stamp(now));
+        v["leases"].as_array_mut().unwrap().push(twice);
+        let mut l = Ledger::parse(v.to_string().as_bytes()).unwrap();
+        assert!(l.queue[0].is_run());
+        l.expire(now);
+        assert_eq!(l.leases.len(), 3);
+        let c = cap_at(now, &[]);
+        assert_eq!(l.free(&c).counted_mb, 10 * 1024, "y's room, once");
+        assert!(!goes(&ask_run(&mut l, &c, ("a", "x"), &[], None, now)));
+        assert!(goes(&ask_run(&mut l, &c, ("a", "y"), &[], None, now)));
     }
 }

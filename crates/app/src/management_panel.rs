@@ -1180,11 +1180,11 @@ pub fn with_workers(
 /// to rows. A row's lease is the ledger's entry for its key
 /// under any of `sessions` (the feed's and the tab's ids); a row with none
 /// holds nothing. A queued row's place is its place now. It is short of
-/// what its copy says (its last claim), and waits behind whoever is in the
-/// way of that now ([`resources::in_the_way`]). A copy that says nothing
-/// short (from before giverny#333) waits behind the task it named while
-/// that one still holds or waits ahead, else whoever holds a slot it asks
-/// for, else the request queued before it.
+/// what its copy says (its last claim), and waits behind the task that named
+/// while that one still holds or waits ahead, else whoever is in the way of
+/// it now ([`resources::in_the_way`]). A copy that says nothing short (from
+/// before giverny#333) then waits behind whoever holds a slot it asks for,
+/// else the request queued before it.
 pub fn with_ledger(feed: &Feed, sessions: &[&str], ledger: &Ledger) -> Feed {
     let mut f = feed.clone();
     let mine = |s: &str| sessions.contains(&s);
@@ -1232,13 +1232,18 @@ pub fn with_ledger(feed: &Feed, sessions: &[&str], ledger: &Ledger) -> Feed {
                 .filter(|c| c.state == LeaseState::Queued)
                 .map(|c| c.short.clone())
                 .unwrap_or_default();
-            let behind = if short.is_empty() {
-                let still = |t: &str| {
-                    ledger.leases.iter().any(|l| l.task == t) || ahead.iter().any(|a| a.task == t)
-                };
-                copy.as_ref()
-                    .and_then(|c| c.behind.clone())
-                    .filter(|b| still(b))
+            // Whom its last claim named, while that one still holds or waits
+            // ahead: the ledger alone does not say which leases have a
+            // command going, and an idle one is in nobody's way (giverny#589).
+            let still = |t: &str| {
+                ledger.leases.iter().any(|l| l.task == t) || ahead.iter().any(|a| a.task == t)
+            };
+            let named = copy
+                .as_ref()
+                .and_then(|c| c.behind.clone())
+                .filter(|b| still(b));
+            let behind = if short.is_empty() || named.is_some() {
+                named
                     .or_else(|| {
                         ledger
                             .leases
