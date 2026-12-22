@@ -23,7 +23,6 @@ use egui::{Color32, CursorIcon, PointerButton, Response, Sense, Shape, Ui, Vec2}
 
 use crate::render::bidi::RowOrder;
 use crate::render::mesh::{self, BuildParams, Snapshot};
-use crate::render::opacity::see_through;
 use crate::widget::{RenderShared, cell_at, grid_cell};
 
 const MAGIC: &str = "giverny-screen 1";
@@ -266,7 +265,7 @@ impl FrozenView {
         }
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, see_through(shared.theme.bg, shared.opacity));
+        shared.paint_ground(&painter, rect, shared.theme.bg);
         if let Some(cached) = &self.cached {
             for mesh in &cached.meshes {
                 if !mesh.vertices.is_empty() {

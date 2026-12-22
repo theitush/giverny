@@ -3787,12 +3787,25 @@ fn kind_word(line: &Line) -> &'static str {
     }
 }
 
-fn stage_color(s: Stage) -> Color32 {
-    match s {
+/// A stage's colour on the pane's ground `bg`, `fg` being its text's. The
+/// tints were picked on near-black and near-white; on a ground that is a
+/// colour itself (infrared-two's crimson, workbench's blue) each goes toward
+/// the text until it reads. Elsewhere only a tint all but lost is moved.
+fn stage_color(s: Stage, bg: Color32, fg: Color32) -> Color32 {
+    let tint = match s {
         Stage::Running => RUNNING,
         Stage::Planned => PLANNED,
         Stage::Done => DONE,
-    }
+    };
+    let (lo, hi) = (
+        bg.r().min(bg.g()).min(bg.b()),
+        bg.r().max(bg.g()).max(bg.b()),
+    );
+    let need = if hi - lo > 30 { 5.5 } else { 3.0 };
+    (0..=10)
+        .map(|i| crate::chrome::mix(tint, fg, i as f32 / 10.0))
+        .find(|c| crate::chrome::contrast(*c, bg) >= need)
+        .unwrap_or(fg)
 }
 
 /// Cut to `max` characters, the last one an ellipsis.
@@ -4005,6 +4018,11 @@ pub fn show(
         .size_range(min_h..=max_h)
         .frame(frame)
         .show(ui, |ui| {
+            // The theme's texture runs on from the terminal into the pane.
+            let ground = ui.max_rect() + frame.inner_margin;
+            ui.painter()
+                .with_clip_rect(ground)
+                .extend(shared.texture_over(ground));
             // Measured outside the scroll area: inside it, the width shrinks
             // by the bar's lane only while the rows overflow, and the right
             // columns would jump as the pane is resized across that point.
@@ -4964,7 +4982,9 @@ fn draw_table(
 
     for (i, rect) in rects.iter().copied().enumerate() {
         let line = table.lines.get(i);
-        let color = line.map_or(chrome.dim, |l| stage_color(l.stage));
+        let color = line.map_or(chrome.dim, |l| {
+            stage_color(l.stage, shared.theme.bg, shared.theme.fg)
+        });
         if let Some(line) = line {
             // The worker whose view the terminal above shows:
             // held lit, with a bar at its left edge, as a selection.
@@ -5093,6 +5113,24 @@ struct Drew {
 mod tests {
     use super::*;
     use giverny_claude::subagents::LiveSnapshot;
+
+    /// The stages' colours read on every theme's ground, and stay as they
+    /// were on the plain ones.
+    #[test]
+    fn stage_colours_read_on_every_theme() {
+        use giverny_term::render::theme::Theme;
+        for name in Theme::NAMES {
+            let t = Theme::by_name(name);
+            for s in [Stage::Running, Stage::Planned, Stage::Done] {
+                let c = crate::chrome::contrast(stage_color(s, t.bg, t.fg), t.bg);
+                assert!(c >= 3.0, "{name}: {s:?} is {c}");
+            }
+        }
+        let ink = Theme::ink();
+        assert_eq!(stage_color(Stage::Done, ink.bg, ink.fg), DONE);
+        let red = Theme::infrared_two();
+        assert_ne!(stage_color(Stage::Running, red.bg, red.fg), RUNNING);
+    }
 
     /// giverny#568: a row's own command says what it is at the top of its
     /// page: what, when and by whom, why, and how it is doing or how it

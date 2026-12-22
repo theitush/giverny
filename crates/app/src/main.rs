@@ -22,6 +22,7 @@ mod park;
 mod paste_image;
 mod prompt_bar;
 mod prompt_copy;
+mod prompt_cut;
 mod rail;
 mod send_line;
 mod sessions_load;
@@ -1302,6 +1303,8 @@ pub struct TabRuntime {
     pub prompt_bar: prompt_bar::Owner,
     /// The prompts in view with a copy button, kept between frames.
     pub prompt_copy: prompt_copy::Cache,
+    /// Claude's input line, with a cut button while Claude is idle.
+    pub prompt_cut: prompt_cut::Cache,
 }
 
 /// How often the active tab's screen is read for a worker's view: fast
@@ -1631,6 +1634,8 @@ pub struct App {
     pub update_stalled: bool,
     /// Theme-derived colours for Giverny's own chrome.
     pub chrome: chrome::Chrome,
+    /// The same for the rail, which a theme may colour on its own.
+    pub rail_chrome: chrome::Chrome,
     pub settings: Option<settings_ui::SettingsState>,
     /// Settings → about's import from a Linux Giverny in WSL (giverny#549).
     pub wsl_import: wsl_import::Importer,
@@ -2646,6 +2651,8 @@ impl App {
         // No tab is on a worker's view yet: a status line left naming one
         // by a run that ended there names the manager again (giverny#460).
         giverny_claude::hooks::clear_viewing(&paths.hook_spool());
+        let rail_chrome = chrome::Chrome::rail(&shared.theme);
+        shared.texture = cfg.theme.texture;
 
         let mut cfg_mtime = config_mtime(&paths);
         let restored = state::load(&paths);
@@ -2875,6 +2882,7 @@ impl App {
             update_installed: false,
             update_stalled: false,
             chrome,
+            rail_chrome,
             settings: None,
             wsl_import: wsl_import::Importer::default(),
             keys_overlay: None,
@@ -3870,11 +3878,13 @@ impl App {
                     header_closed: None,
                     prompt_bar: prompt_bar::Owner::default(),
                     prompt_copy: prompt_copy::Cache::default(),
+                    prompt_cut: prompt_cut::Cache::default(),
                 });
                 entry.session = Some(session);
                 // A new session counts its changes from nothing again.
                 entry.prompt_bar = prompt_bar::Owner::default();
                 entry.prompt_copy = prompt_copy::Cache::default();
+                entry.prompt_cut = prompt_cut::Cache::default();
                 // Startup rc files may `cd` away from the spawn dir; verify
                 // and correct once the shell has settled. Not across the WSL
                 // boundary: what Windows can see of `wsl.exe` is its own
@@ -4561,6 +4571,7 @@ impl App {
         // The chrome is themed too, so the rail does not stay Monet-blue
         // around a Gruvbox grid.
         self.chrome = chrome::Chrome::from_theme(&theme);
+        self.rail_chrome = chrome::Chrome::rail(&theme);
         self.chrome.apply(ctx, &theme, self.shared.opacity);
         record_accent(&self.chrome);
     }
@@ -4570,6 +4581,7 @@ impl App {
         if cfg.theme.name != self.cfg.theme.name {
             self.adopt_theme(ctx, theme_for(&cfg.theme.name));
         }
+        self.shared.texture = cfg.theme.texture;
         if cfg.font.size != self.cfg.font.size {
             self.shared.set_font_size(cfg.font.size);
         }
@@ -8036,6 +8048,13 @@ impl App {
         // claude in a multiplexer or a nested shell keeps its list.
         let own_claude =
             list_hide::own_claude(self.ws.tab(tab).and_then(|t| t.foreground.as_deref()));
+        // A tab in WSL prints Linux paths: the Windows app opens and
+        // previews them across the distribution's share.
+        let elsewhere = self
+            .ws
+            .tab(tab)
+            .filter(|t| cfg!(windows) && t.wsl_distro.is_some())
+            .and_then(|t| self.local_path(t));
         if let Some(rt) = self.rt.get_mut(&tab) {
             // With the management panel on, Giverny stands in for Claude
             // Code's strip: its `main` row is not drawn, and a worker's
@@ -8052,6 +8071,7 @@ impl App {
             });
             rt.view.tail_for =
                 (pane_on && own_claude).then_some(list_hide::tail_rows as fn(&str) -> _);
+            rt.view.elsewhere = elsewhere;
             rt.view.button_labels = BACK_LABELS;
             rt.view.button_fill = self.chrome.accent;
             rt.view.hold = holding;
@@ -8123,9 +8143,10 @@ impl App {
                     self.session_rect = Some(ui.available_rect_before_wrap());
                 }
                 // The wheel over the closed prompt bar, and over the
-                // prompts' copy buttons, scrolls the terminal under them.
+                // prompts' copy and cut buttons, scrolls the terminal under them.
                 rt.view.wheel_through(
-                    std::iter::once(prompt_bar::layer(tab))
+                    [prompt_bar::layer(tab), prompt_cut::layer(tab)]
+                        .into_iter()
                         .chain(prompt_copy::layers(tab, rt.prompt_copy.last())),
                 );
                 rt.view.owns_keys = focused;
@@ -8287,6 +8308,46 @@ impl App {
                     }
                     None => rt.prompt_copy.clear(),
                 }
+                // A cut button on Claude's input line, only while Claude is
+                // idle: Ctrl+C clears the input then, and mid-turn it
+                // interrupts Claude instead.
+                let idle = matches!(
+                    self.claude.state_of(tab),
+                    claude_watch::ClaudeState::Idle | claude_watch::ClaudeState::DoneUnseen
+                );
+                // Not over a worker's view, whose input is the worker's, nor
+                // over a held picture, which is not the screen it would cut.
+                let cuttable = !covering && !holding && rt.shown_viewed.is_none();
+                if idle && cuttable && session.at_bottom() {
+                    let cols = usize::from(size.cols);
+                    let input = rt.prompt_cut.get(session.content_seq(), || {
+                        prompt_cut::find(&session.viewport_rows(), cols, |row| {
+                            session.faint_from(row, prompt_cut::TEXT_COLUMN)
+                        })
+                    });
+                    if let Some(input) = input
+                        && prompt_cut::show(
+                            ctx,
+                            &self.chrome,
+                            response.rect,
+                            size.cols,
+                            cell,
+                            tab,
+                            input,
+                        )
+                    {
+                        // The key a person would press, encoded as theirs is.
+                        if let Some(ctrl_c) =
+                            giverny_term::input::encode_key(Key::C, Modifiers::CTRL, session.mode())
+                        {
+                            session.note_user_input();
+                            session.write(ctrl_c);
+                        }
+                        self.focus_terminal = true;
+                    }
+                } else {
+                    rt.prompt_cut.clear();
+                }
             } else {
                 ui.centered_and_justified(|ui| {
                     ui.label("no session");
@@ -8377,7 +8438,11 @@ impl App {
                 });
         }
 
+        let opacity = self.shared.opacity;
         if !self.rail_hidden {
+            let rail_frame = egui::Frame::side_top_panel(ui.style()).fill(
+                giverny_term::render::opacity::see_through(self.rail_chrome.panel, opacity),
+            );
             egui::Panel::left(self.panel_id("rail"))
                 .resizable(true)
                 .default_size(
@@ -8386,7 +8451,16 @@ impl App {
                         .unwrap_or(240.0),
                 )
                 .size_range(RAIL_MIN..=RAIL_MAX)
+                .frame(rail_frame)
                 .show(ui, |ui| {
+                    *ui.visuals_mut() = self.rail_chrome.visuals(&self.shared.theme, opacity);
+                    if self.shared.texture
+                        && let Some(rail) = &self.shared.theme.look.rail
+                    {
+                        let all = ui.max_rect() + rail_frame.inner_margin;
+                        let painter = ui.painter().with_clip_rect(all);
+                        painter.extend(rail.texture.shapes(all, all, opacity));
+                    }
                     actions.extend(rail::show(self, ui));
                 });
         }
@@ -8401,9 +8475,13 @@ impl App {
         // A see-through window paints the area around the grid itself, so
         // that no pixel has two translucent layers on it: the panel's fill
         // under the grid's would show the desktop through both at once.
-        let opacity = self.shared.opacity;
+        // A theme's texture is painted there the same way, in one piece with
+        // the grid's.
+        let textured = self.shared.texture && !self.shared.theme.look.texture.is_none();
+        self.shared.ground = textured.then(|| ui.available_rect_before_wrap());
+        let own_backdrop = opacity < 1.0 || textured;
         let mut central = egui::CentralPanel::default();
-        if opacity < 1.0 {
+        if own_backdrop {
             central =
                 central.frame(egui::Frame::central_panel(ui.style()).fill(Color32::TRANSPARENT));
         }
@@ -8411,7 +8489,7 @@ impl App {
         let mut grid_rects: Vec<egui::Rect> = Vec::new();
         let mut solid = false;
         let panel = central.show(ui, |ui| {
-            if opacity < 1.0 {
+            if own_backdrop {
                 backdrop = Some((ui.painter().add(egui::Shape::Noop), ui.painter().clone()));
             }
             // Settings take the terminal's place, so the rail stays visible
@@ -8526,11 +8604,17 @@ impl App {
             let shape = if solid {
                 egui::Shape::rect_filled(outer, 0.0, self.chrome.panel)
             } else {
-                let fill = giverny_term::render::opacity::see_through(self.chrome.panel, opacity);
+                let fill =
+                    giverny_term::render::opacity::see_through(self.chrome.surround, opacity);
+                let margins = around(outer, &grid_rects);
                 egui::Shape::Vec(
-                    around(outer, &grid_rects)
+                    margins
                         .into_iter()
-                        .map(|r| egui::Shape::rect_filled(r, 0.0, fill))
+                        .flat_map(|r| {
+                            let mut shapes = vec![egui::Shape::rect_filled(r, 0.0, fill)];
+                            shapes.extend(self.shared.texture_over(r));
+                            shapes
+                        })
                         .collect(),
                 )
             };

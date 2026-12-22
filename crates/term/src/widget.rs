@@ -42,8 +42,15 @@ pub struct RenderShared {
     /// `window.opacity`, as far as the window can show it: 1.0 wherever
     /// the window was not made see-through.
     pub opacity: f32,
+    /// `theme.texture`: whether the theme's texture is drawn.
+    pub texture: bool,
+    /// What the texture is laid out across: the whole area around the grids,
+    /// so it runs on through margins and splits. `None`: each grid alone.
+    pub ground: Option<Rect>,
     metrics: Option<(u32, CellMetrics)>,
     pub(crate) generation: u32,
+    /// Ctrl+hover image previews, decoded once for every tab.
+    pub(crate) previews: crate::preview::Previews,
 }
 
 impl RenderShared {
@@ -59,8 +66,11 @@ impl RenderShared {
             theme,
             font_size,
             opacity: 1.0,
+            texture: true,
+            ground: None,
             metrics: None,
             generation: 0,
+            previews: crate::preview::Previews::default(),
         })
     }
 
@@ -68,6 +78,23 @@ impl RenderShared {
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = theme;
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// The terminal's empty background over `rect`: `bg` (the theme's own, or
+    /// a worker's tint of it), as solid as the window is, and the theme's
+    /// texture.
+    pub fn paint_ground(&self, painter: &egui::Painter, rect: Rect, bg: Color32) {
+        painter.rect_filled(rect, 0.0, see_through(bg, self.opacity));
+        painter.extend(self.texture_over(rect));
+    }
+
+    /// The texture alone, for the margins, which have a colour already.
+    pub fn texture_over(&self, rect: Rect) -> Vec<Shape> {
+        if !self.texture {
+            return Vec::new();
+        }
+        let area = self.ground.unwrap_or(rect);
+        self.theme.look.texture.shapes(area, rect, self.opacity)
     }
 
     pub(crate) fn metrics_for(&mut self, px: f32) -> CellMetrics {
@@ -164,6 +191,9 @@ impl RenderShared {
     }
 }
 
+/// A click target, the column it starts at, and how many it takes.
+type Found = (ClickTarget, u16, u16);
+
 /// Per-tab view state.
 pub struct TabView {
     scroll_accum: f32,
@@ -186,6 +216,17 @@ pub struct TabView {
     pub search: Option<Search>,
     /// Click target under the pointer while Ctrl is held.
     hover_target: Option<(ClickTarget, u16, u16, u16)>,
+    /// The image path under that target and its preview ticket, asked for
+    /// once per hover.
+    preview: Option<(PathBuf, u64)>,
+    /// Where the tab's program is, as this machine reaches it, when its paths
+    /// are another system's: a WSL tab's directory across
+    /// `\\wsl.localhost` in the Windows app. A path printed there is
+    /// looked for from here.
+    pub elsewhere: Option<PathBuf>,
+    /// The last cell looked at for a click target, and what was there: a
+    /// look asks the file system, across WSL's share for a tab in it.
+    looked: Option<((u16, u16, u64), Option<Found>)>,
     /// Keyboard hints (`Ctrl+Shift+E`): every URL and path on screen, labelled.
     hints: Option<Hints>,
     /// Uploaded image textures, keyed by graphics id.
@@ -364,6 +405,9 @@ impl Default for TabView {
             blink_from: None,
             search: None,
             hover_target: None,
+            preview: None,
+            elsewhere: None,
+            looked: None,
             hints: None,
             textures: std::collections::HashMap::new(),
             worker_bg: false,
@@ -531,6 +575,7 @@ impl TabView {
         self.handle_search(ui, session, rect, ppp, metrics);
         self.handle_hints(ui, session, rect, ppp, metrics);
         self.handle_click_targets(ui, session, &response, rect, ppp, metrics);
+        self.request_preview(ui, shared, session);
         // Ctrl over a path or URL makes the pointer ours: we open what is
         // under it, so the click must not also reach the program. Claude Code
         // opens hyperlinks itself (`onHyperlinkClick` → `xdg-open`), and a
@@ -736,7 +781,7 @@ impl TabView {
             return response;
         }
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, see_through(bg, shared.opacity));
+        shared.paint_ground(&painter, rect, bg);
         // Search match rows, as bands across the grid.
         let search_bands: Vec<Rect> = self
             .search
@@ -795,6 +840,7 @@ impl TabView {
         for &row in &self.marks.hidden {
             if i32::from(row) < rows_now(rect, ppp, metrics) {
                 painter.rect_filled(row_band(row), 0.0, bg);
+                painter.extend(shared.texture_over(row_band(row)));
             }
         }
         if let (Some((r, label)), Some(resp)) = (button, &button_resp) {
@@ -845,6 +891,14 @@ impl TabView {
                 Vec2::new((len as f32 * metrics.cell_w as f32) / ppp, 1.0),
             );
             painter.rect_filled(underline, 0.0, shared.theme.ansi[12]);
+            if let Some((path, ticket)) = &self.preview {
+                let anchor = Rect::from_min_size(
+                    Pos2::new(x, rect.min.y + (*line as f32 * metrics.cell_h as f32) / ppp),
+                    Vec2::new(underline.width(), metrics.cell_h as f32 / ppp),
+                );
+                shared.previews.poll(ui.ctx());
+                shared.previews.paint(ui, *ticket, path, anchor);
+            }
         }
 
         response
@@ -1646,6 +1700,28 @@ impl TabView {
         }
     }
 
+    /// Ctrl over an image path: ask for its preview when the hover starts,
+    /// and again on the next one, so a file rewritten since is seen anew.
+    fn request_preview(&mut self, ui: &Ui, shared: &mut RenderShared, session: &TermSession) {
+        let Some(path) = self
+            .hover_target
+            .as_ref()
+            .and_then(|(target, ..)| crate::preview::image_path(target))
+            // Joined to a WSL directory, `/x` keeps its share (`\\wsl.…`).
+            .map(|path| match &self.elsewhere {
+                Some(dir) => dir.join(path),
+                None => path,
+            })
+        else {
+            self.preview = None;
+            return;
+        };
+        if self.preview.as_ref().is_none_or(|(p, _)| *p != path) {
+            let ticket = shared.previews.request(ui.ctx(), &path, session.child_pid);
+            self.preview = Some((path, ticket));
+        }
+    }
+
     /// Ctrl+hover underlines paths/URLs; Ctrl+click opens them.
     fn handle_click_targets(
         &mut self,
@@ -1657,6 +1733,7 @@ impl TabView {
         m: CellMetrics,
     ) {
         self.hover_target = None;
+        let looked = self.looked.take();
         let (ctrl, pos) = ui.input(|i| {
             (
                 i.modifiers.ctrl || i.modifiers.command,
@@ -1682,8 +1759,20 @@ impl TabView {
             return;
         }
 
-        let cwd = session.proc_cwd().unwrap_or_else(|| PathBuf::from("/"));
-        let Some((target, start, len)) = session.click_target_at(line, col, &cwd) else {
+        let key = (line, col, session.content_seq());
+        let found = match looked {
+            Some((at, found)) if at == key => found,
+            _ => {
+                let cwd = self
+                    .elsewhere
+                    .clone()
+                    .or_else(|| session.proc_cwd())
+                    .unwrap_or_else(|| PathBuf::from("/"));
+                session.click_target_at(line, col, &cwd)
+            }
+        };
+        self.looked = Some((key, found.clone()));
+        let Some((target, start, len)) = found else {
             return;
         };
         self.hover_target = Some((target.clone(), line, start, len));
@@ -1749,9 +1838,32 @@ pub(crate) fn paint_row_button(
     let fill = if hot { fill } else { fill.gamma_multiply(0.85) };
     let cw_pt = shared.cell_size(painter.ctx().pixels_per_point()).x;
     painter.rect_filled(r, 3.0, bg);
-    painter.rect_filled(r.shrink2(Vec2::new(0.0, 1.0)), 4.0, fill);
+    let body = r.shrink2(Vec2::new(0.0, 1.0));
+    let round = shared.theme.look.form.round;
+    let round = round.map_or(4.0, |r| r.min(body.height() / 2.0));
+    painter.rect_filled(body, round, fill);
     let text_at = Pos2::new(r.min.x + cw_pt, r.min.y);
-    shared.paint_text(painter, text_at, label, bg);
+    shared.paint_text(painter, text_at, label, button_ink(bg, fill));
+}
+
+/// A button's label on `fill`: the background's colour, or black or white
+/// where that is too near it (workbench's orange on blue).
+fn button_ink(bg: Color32, fill: Color32) -> Color32 {
+    let light = |c: Color32| {
+        let [r, g, b, _] = egui::Rgba::from(c).to_array();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let contrast = |c: Color32| {
+        let (a, b) = (light(c), light(fill));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    };
+    if contrast(bg) >= 4.5 {
+        bg
+    } else if contrast(Color32::BLACK) >= contrast(Color32::WHITE) {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    }
 }
 
 /// Visible row count for the current geometry.

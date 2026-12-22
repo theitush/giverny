@@ -412,7 +412,7 @@ fn show_in(
             let painter = ui.painter_at(screen);
             // As see-through as a live terminal: a solid fill would read as
             // a black hole next to the others.
-            painter.rect_filled(screen, 0.0, see_through(shared.theme.bg, shared.opacity));
+            shared.paint_ground(&painter, screen, shared.theme.bg);
             painter.text(
                 screen.center(),
                 Align2::CENTER_CENTER,
@@ -555,7 +555,12 @@ fn icon_button(
     } else {
         (chrome.dim.gamma_multiply(0.5), chrome.dim)
     };
-    painter.rect_stroke(at, 6.0, Stroke::new(1.0, outline), StrokeKind::Inside);
+    painter.rect_stroke(
+        at,
+        chrome.corner(6.0, at.height()),
+        Stroke::new(chrome.form.line, outline),
+        StrokeKind::Inside,
+    );
     draw_icon(painter, at.center(), kind, icon);
     response
 }
