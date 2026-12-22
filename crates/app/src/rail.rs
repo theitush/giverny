@@ -1032,9 +1032,7 @@ pub fn show(app: &mut App, ui: &mut Ui) -> Vec<Action> {
             wslg_banner(app, ui, &mut actions);
             update_banner(app, ui, &mut actions);
             hooks_banner(app, ui, &mut actions);
-            let line = usage_panel(app, ui, dim, &mut actions);
-            settings_row(app, ui, &mut actions);
-            line
+            usage_panel(app, ui, dim, &mut actions)
         });
     // The line over the load row: the one the panel draws over itself,
     // with the same painter, stroke and span.
@@ -1234,7 +1232,8 @@ pub fn show(app: &mut App, ui: &mut Ui) -> Vec<Action> {
     actions
 }
 
-/// The two ways to read the rail, at the top of it.
+/// The two ways to read the rail, at the top of it, with the settings gear
+/// at the end of the row.
 ///
 /// A segmented pair rather than a menu: which one you are in is the thing you
 /// need to know at a glance, and switching is a click, not a decision. The
@@ -1246,8 +1245,15 @@ fn view_switch(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
     let current = app.rail_view();
 
     ui.add_space(8.0);
-    let width = ui.available_width() - 16.0;
-    let (outer, _) = ui.allocate_exact_size(Vec2::new(width + 16.0, H), Sense::hover());
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), H), Sense::hover());
+    // The rail can be laid out wider than it shows: keep the gear in sight.
+    let right = outer.max.x.min(ui.clip_rect().max.x) - 8.0;
+    let gear = Rect::from_min_max(
+        Pos2::new(right - H, outer.min.y),
+        Pos2::new(right, outer.max.y),
+    );
+    settings_button(app, ui, gear, actions);
+    let width = (gear.min.x - 6.0 - (outer.min.x + 8.0)).max(0.0);
     let track = Rect::from_min_size(
         Pos2::new(outer.min.x + 8.0, outer.min.y),
         Vec2::new(width, H),
@@ -1259,18 +1265,21 @@ fn view_switch(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
         Color32::from_rgba_unmultiplied(255, 255, 255, 10),
     );
 
-    let half = width / 2.0;
-    for (index, (view, label)) in [
-        (RailView::Categories, "categories"),
-        (RailView::Repos, "repos"),
+    let labels = ["categories", "repos"].map(|label| {
+        ui.painter()
+            .layout_no_wrap(label.into(), FontId::monospace(11.0), c.dim)
+            .size()
+            .x
+    });
+    let split = track.min.x + switch_split(width, labels);
+    let (left, right) = track.split_left_right_at_x(split);
+    for (index, (view, label, seg)) in [
+        (RailView::Categories, "categories", left),
+        (RailView::Repos, "repos", right),
     ]
     .into_iter()
     .enumerate()
     {
-        let seg = Rect::from_min_size(
-            Pos2::new(track.min.x + half * index as f32, track.min.y),
-            Vec2::new(half, H),
-        );
         let resp = ui.interact(
             seg,
             ui.scope_id().with(("rail-view", index)),
@@ -1307,6 +1316,15 @@ fn view_switch(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
         }
     }
     ui.add_space(2.0);
+}
+
+/// Where the switch's first segment ends: in the middle, or further right
+/// where half is too narrow for the longer first label, and never so far that
+/// the second has less air around its own.
+fn switch_split(width: f32, labels: [f32; 2]) -> f32 {
+    const PAD: f32 = 8.0;
+    let spare = (width - labels[0] - labels[1]).max(0.0);
+    (width / 2.0).max(labels[0] + 2.0 * PAD.min(spare / 4.0))
 }
 
 const STOP_TIP: &str =
@@ -3369,27 +3387,20 @@ fn codex_accounts(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
     }
 }
 
-/// The way into settings that needs no chord: a labelled row at the foot of
-/// the rail, where a sidebar keeps it. A bare gear in the accounts heading
-/// was missed, and read as the accounts' own settings when it was found.
-fn settings_row(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
+/// The way into settings that needs no chord: a gear at the end of the
+/// categories/repos row, drawn like the accounts refresh button. Tinted in
+/// the accent while settings are open.
+fn settings_button(app: &App, ui: &mut Ui, rect: Rect, actions: &mut Vec<Action>) {
     let c = app.chrome;
-    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
-    // The bottom panel can run wider than the rail shows: keep the button
-    // inside what is seen.
-    let right = row.max.x.min(ui.clip_rect().max.x);
-    let rect = Rect::from_min_max(
-        Pos2::new(row.min.x + 8.0, row.min.y + 6.0),
-        Pos2::new(right - 8.0, row.max.y - 6.0),
-    );
     let response = ui
         .interact(rect, ui.scope_id().with("rail-settings"), Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("settings (Ctrl+,)");
     let open = app.settings.is_some();
-    let p = ui.painter_at(rect.expand(1.0));
+    let hovered = response.hovered();
     let fill = if open {
         c.accent.gamma_multiply(0.25)
-    } else if response.hovered() {
+    } else if hovered {
         Color32::from_rgba_unmultiplied(255, 255, 255, 22)
     } else {
         Color32::from_rgba_unmultiplied(255, 255, 255, 10)
@@ -3397,9 +3408,9 @@ fn settings_row(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
     let stroke = if open {
         c.accent.gamma_multiply(0.6)
     } else {
-        c.dim
-            .gamma_multiply(if response.hovered() { 0.6 } else { 0.35 })
+        c.dim.gamma_multiply(if hovered { 0.6 } else { 0.35 })
     };
+    let p = ui.painter_at(rect.expand(1.0));
     p.rect(
         rect,
         6.0,
@@ -3407,26 +3418,11 @@ fn settings_row(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
         Stroke::new(1.0, stroke),
         egui::StrokeKind::Inside,
     );
-    let label = p.text(
-        Pos2::new(rect.min.x + 12.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        "⚙ settings",
-        FontId::monospace(11.5),
-        c.fg,
-    );
-    let hint = ui
-        .painter()
-        .layout_no_wrap("Ctrl+,".into(), FontId::monospace(9.5), c.dim);
-    if label.max.x + 12.0 + hint.size().x <= rect.max.x - 12.0 {
-        p.galley(
-            Pos2::new(
-                rect.max.x - 12.0 - hint.size().x,
-                rect.center().y - hint.size().y / 2.0,
-            ),
-            hint,
-            c.dim,
-        );
-    }
+    // Centred by its ink: the glyph is small in its line box and sits low.
+    let color = if open || hovered { c.fg } else { c.dim };
+    let galley = p.layout_no_wrap("⚙".into(), FontId::monospace(19.0), color);
+    let at = rect.center() - galley.mesh_bounds.center().to_vec2();
+    p.galley(at, galley, color);
     if response.clicked() {
         actions.push(Action::ToggleSettings);
     }
@@ -3451,7 +3447,7 @@ fn usage_panel(app: &App, ui: &mut Ui, dim: Color32, actions: &mut Vec<Action>) 
         } else {
             "⟳".to_string()
         };
-        // Drawn like the settings button at the foot of the rail: a faint
+        // Drawn like the settings gear at the top of the rail: a faint
         // see-through fill and a thin outline, not egui's dark button.
         let galley = ui.painter().layout_no_wrap(
             label,
@@ -3935,6 +3931,19 @@ mod tests {
             summed(&[u(1, 1, None), u(1, 1, None)]).unwrap().gpu_mb,
             None
         );
+    }
+
+    /// Halves while both labels fit in them; at the rail's narrowest the
+    /// longer label takes the room it needs and both keep some air (#585).
+    #[test]
+    fn the_view_switch_fits_both_labels() {
+        let labels = [66.0, 33.0];
+        assert_eq!(switch_split(178.0, labels), 89.0);
+        for width in [118.0, 130.0, 148.0, 178.0, 358.0] {
+            let split = switch_split(width, labels);
+            assert!(split - labels[0] >= 8.0, "categories cut at {width}");
+            assert!(width - split - labels[1] >= 8.0, "repos cut at {width}");
+        }
     }
 
     #[test]
