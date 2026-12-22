@@ -1069,6 +1069,9 @@ pub enum Action {
     Respawn(TabId),
     /// Start a parked tab's conversation again.
     Resume(TabId),
+    /// Start a new conversation of the same agent in a parked tab, leaving
+    /// the parked one on disk.
+    NewSession(TabId),
     /// Park a tab: close its terminal, keep its conversation and last screen.
     Park(TabId),
     /// Park every agent tab that is idle and not on screen.
@@ -1861,6 +1864,9 @@ const BACK_LABELS: &[&str] = &["↺ back to manager", "↺ manager", "↺ back"]
 enum Inject {
     /// Raw bytes typed into the shell (the resume command).
     Raw(Vec<u8>),
+    /// The command starting a new session in a parked tab, typed as `Raw`
+    /// is; the tab lets go of its old conversation as it goes in.
+    NewSession(Vec<u8>),
     /// Verify the shell is in the expected directory; shell rc files that
     /// `cd` on startup (e.g. `cd ~/Dev`) override our spawn cwd — type a
     /// visible `cd` back when that happened.
@@ -2312,13 +2318,40 @@ fn resume_plan_with(
     all_dirs: &[PathBuf],
     is_live: impl FnOnce() -> bool,
 ) -> ResumePlan {
-    use giverny_claude::registry;
-    if sid.len() != 36 || !sid.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+    if !is_session_id(sid) {
         return ResumePlan::Malformed;
     }
     if is_live() {
         return ResumePlan::LiveElsewhere;
     }
+    let Some((account, dir)) = conversation_home(sid, tab_cwd, preferred, all_dirs) else {
+        return ResumePlan::NoTranscript;
+    };
+    let command = claude_line(
+        Some(&account),
+        dir.as_deref(),
+        &format!("claude --resume {sid}"),
+    );
+    ResumePlan::Ready {
+        account,
+        dir,
+        command,
+    }
+}
+
+fn is_session_id(sid: &str) -> bool {
+    sid.len() == 36 && sid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// The account that holds conversation `sid`, and the folder it ran in.
+/// `None` when no account has a transcript for it.
+fn conversation_home(
+    sid: &str,
+    tab_cwd: Option<&Path>,
+    preferred: Option<&Path>,
+    all_dirs: &[PathBuf],
+) -> Option<(PathBuf, Option<PathBuf>)> {
+    use giverny_claude::registry;
     // The account the tab was on first, then the others: a transcript found
     // elsewhere self-heals a lost account association.
     let mut search: Vec<PathBuf> = preferred.map(Path::to_path_buf).into_iter().collect();
@@ -2328,16 +2361,36 @@ fn resume_plan_with(
             .filter(|d| Some(d.as_path()) != preferred)
             .cloned(),
     );
-    let Some((account, transcript)) = search
+    let (account, transcript) = search
         .iter()
-        .find_map(|d| registry::find_transcript(d, sid).map(|t| (d.clone(), t)))
-    else {
-        return ResumePlan::NoTranscript;
-    };
-
+        .find_map(|d| registry::find_transcript(d, sid).map(|t| (d.clone(), t)))?;
     let dir = registry::transcript_cwd(&transcript).or_else(|| tab_cwd.map(Path::to_path_buf));
+    Some((account, dir))
+}
+
+/// What a parked tab types to start a new Claude session where conversation
+/// `sid` is: its folder and its account, or the tab's own when no account
+/// has the conversation any more.
+fn new_claude_line(
+    sid: &str,
+    tab_cwd: Option<&Path>,
+    preferred: Option<&Path>,
+    all_dirs: &[PathBuf],
+) -> String {
+    let found = is_session_id(sid)
+        .then(|| conversation_home(sid, tab_cwd, preferred, all_dirs))
+        .flatten();
+    match found {
+        Some((account, dir)) => claude_line(Some(&account), dir.as_deref(), "claude"),
+        None => claude_line(preferred, tab_cwd, "claude"),
+    }
+}
+
+/// The line that runs `run` (a `claude` command) in `dir` under `account`,
+/// typed into the tab's own shell.
+fn claude_line(account: Option<&Path>, dir: Option<&Path>, run: &str) -> String {
     let mut command = String::new();
-    if let Some(dir) = &dir {
+    if let Some(dir) = dir {
         command.push_str(&format!("cd \"{}\" && ", dir.display()));
     }
     // The command is typed into the tab's own shell, so the account has to be
@@ -2345,20 +2398,32 @@ fn resume_plan_with(
     // `/home/x/.claude`, never the Windows share it is stored under here.
     // And a default account is not named at all — that is what put a first-run
     // prompt in front of every resumed conversation in a distribution.
-    if giverny_claude::profiles::must_be_named(&account) {
-        let named = match wsl::split_unc(&account) {
+    if let Some(account) = account
+        && giverny_claude::profiles::must_be_named(account)
+    {
+        let named = match wsl::split_unc(account) {
             Some((_, unix)) => unix,
             None => account.display().to_string(),
         };
         command.push_str(&format!("CLAUDE_CONFIG_DIR=\"{named}\" "));
     }
     // `command` bypasses shell wrapper functions named `claude`.
-    command.push_str(&format!("command claude --resume {sid}\r"));
-    ResumePlan::Ready {
-        account,
-        dir,
-        command,
+    command.push_str(&format!("command {run}\r"));
+    command
+}
+
+/// Let go of `tab`'s conversation for the new session about to be typed into
+/// it, so nothing resumes the old one here: not its recorded id, nor its last
+/// command, which can name one. Only with the shell `up` to type into: until
+/// then the tab keeps it, and a start that fails has lost nothing. The
+/// conversation itself stays on disk.
+fn let_go_of_conversation(tab: &mut giverny_core::tabs::Tab, up: bool) -> bool {
+    if up {
+        tab.claude_session = None;
+        tab.agent_session = None;
+        tab.foreground = None;
     }
+    up
 }
 
 /// What a tab types to attach to background agent `job`: `claude attach
@@ -3205,6 +3270,10 @@ impl App {
             }
             Action::Resume(id) => {
                 self.resume_parked(ctx, id, true);
+                self.focus_terminal = true;
+            }
+            Action::NewSession(id) => {
+                self.new_session(ctx, id);
                 self.focus_terminal = true;
             }
             Action::Park(id) => {
@@ -4700,6 +4769,19 @@ impl App {
         }
     }
 
+    /// The shell a tab holding `saved` types its Codex commands into.
+    fn codex_shell(&self, saved: &giverny_core::agent::AgentSession) -> codex_watch::ResumeShell {
+        if cfg!(windows) && saved.wsl_distro.is_none() {
+            if self.cfg.behavior.windows_shell == config::WindowsShell::Cmd {
+                codex_watch::ResumeShell::Cmd
+            } else {
+                codex_watch::ResumeShell::PowerShell
+            }
+        } else {
+            codex_watch::ResumeShell::Posix
+        }
+    }
+
     fn tick_codex(&mut self, ctx: &egui::Context) {
         self.codex
             .tabs
@@ -4748,15 +4830,7 @@ impl App {
                 .as_str()
                 .map(PathBuf::from)
                 .unwrap_or_else(|| saved.cwd.clone());
-            let shell = if cfg!(windows) && saved.wsl_distro.is_none() {
-                if self.cfg.behavior.windows_shell == config::WindowsShell::Cmd {
-                    codex_watch::ResumeShell::Cmd
-                } else {
-                    codex_watch::ResumeShell::PowerShell
-                }
-            } else {
-                codex_watch::ResumeShell::Posix
-            };
+            let shell = self.codex_shell(saved);
             let Some(command) = codex_watch::resume_command(&target, &sid, &cwd, shell) else {
                 continue;
             };
@@ -5541,7 +5615,7 @@ impl App {
             // the parked screen up meanwhile. `process_starts` uncovers it
             // if nothing is resumed after all.
             tracing::info!("tab {id:?}: resuming from parked");
-            self.begin_start(ctx, id, dump.as_deref(), preseed);
+            self.begin_start(ctx, id, dump.as_deref(), preseed, None);
             return;
         }
         self.spawn_session(ctx, id, preseed);
@@ -5551,6 +5625,102 @@ impl App {
             // Nothing will draw over the shell: show it now.
             self.park.stop_resuming(id);
             self.park.confirmed.remove(&id);
+        }
+    }
+
+    /// Start a new session of a parked tab's agent in it: the tab's shell,
+    /// without the old conversation's scrollback, then a plain `claude` (or
+    /// `codex`) in the same folder on the same account. The tab holds on to
+    /// the old conversation until that is typed ([`Self::type_new_session`]).
+    fn new_session(&mut self, ctx: &egui::Context, id: TabId) {
+        if self.starting.contains_key(&id) || self.parked_agent(id).is_none() {
+            return;
+        }
+        let Some(ask) = self.new_ask(id) else {
+            return;
+        };
+        tracing::info!("tab {id:?}: new session in a parked tab");
+        self.park.start_new(id, Instant::now());
+        if cfg!(windows) {
+            // Off the UI thread, as a resume (giverny#552).
+            self.begin_start(ctx, id, None, None, Some(ask));
+            return;
+        }
+        self.spawn_session(ctx, id, None);
+        self.queue_new_session(id, ask.command());
+    }
+
+    /// What starting a new session in parked tab `id` needs.
+    fn new_ask(&mut self, id: TabId) -> Option<tab_start::NewAsk> {
+        if let Some(saved) = self.ws.tab(id)?.agent_session.as_ref()
+            && saved.provider == giverny_core::agent::AgentKind::Codex
+        {
+            return Some(tab_start::NewAsk::Codex {
+                target: giverny_codex::Target {
+                    executable: self.cfg.codex.executable.clone(),
+                    home: saved.home.clone(),
+                    wsl_distro: saved.wsl_distro.clone(),
+                },
+                cwd: saved.cwd.clone(),
+                shell: self.codex_shell(saved),
+            });
+        }
+        let sid = self.session_to_resume(id)?;
+        let tab = self.ws.tab(id)?;
+        Some(tab_start::NewAsk::Claude {
+            sid,
+            tab_cwd: tab.cwd.clone(),
+            preferred: tab.claude_config_dir.clone(),
+            all_dirs: self
+                .claude
+                .profiles
+                .iter()
+                .map(|p| p.config_dir.clone())
+                .collect(),
+        })
+    }
+
+    /// Type `command` into tab `id` once its shell has settled. With no
+    /// shell or no command nothing starts, and the tab keeps what it had.
+    fn queue_new_session(&mut self, id: TabId, command: Option<Vec<u8>>) {
+        match command {
+            Some(command) if self.tab_is_live(id) => self.pending_inject.push((
+                Instant::now() + Duration::from_millis(1300),
+                id,
+                Inject::NewSession(command),
+            )),
+            _ => {
+                tracing::warn!("tab {id:?}: no new session started");
+                self.park.stop_resuming(id);
+            }
+        }
+    }
+
+    /// The new session's command goes into tab `id`'s shell, and the tab
+    /// lets go of the conversation it was parked on, saved screen included.
+    fn type_new_session(&mut self, id: TabId, command: Vec<u8>) {
+        let up = self.tab_is_live(id)
+            && self
+                .rt
+                .get(&id)
+                .and_then(|rt| rt.session.as_ref())
+                .is_some_and(|s| !s.had_user_input());
+        if !self
+            .ws
+            .tab_mut(id)
+            .is_some_and(|tab| let_go_of_conversation(tab, up))
+        {
+            tracing::info!("tab {id:?}: new session not typed; its conversation stays");
+            self.park.stop_resuming(id);
+            return;
+        }
+        state::remove_snapshot(&self.paths, id);
+        self.snapshots.remove(&id);
+        self.codex.restoring.remove(&id);
+        self.codex.pending_restore.remove(&id);
+        self.state_dirty = true;
+        if let Some(session) = self.rt.get(&id).and_then(|rt| rt.session.as_ref()) {
+            session.write(command);
         }
     }
 
@@ -5614,21 +5784,26 @@ impl App {
     /// Start restored tab `id` the way a first look at it does, with the
     /// deciding on a helper thread ([`tab_start`]): the shell, then the
     /// resume plan, each taken up by [`Self::process_starts`] as it comes.
+    /// `new` starts a new session in it instead of resuming.
     fn begin_start(
         &mut self,
         ctx: &egui::Context,
         id: TabId,
         dump: Option<&str>,
         preseed: Option<String>,
+        new: Option<tab_start::NewAsk>,
     ) {
         let Some(ask) = self.spawn_ask(id) else {
             return;
         };
-        let resume = self.resume_ask(id);
+        let then = match new {
+            Some(new) => tab_start::Then::New(new),
+            None => tab_start::Then::Resume(self.resume_ask(id)),
+        };
         tracing::info!("tab {id:?}: starting off the UI thread");
         self.starting.insert(
             id,
-            tab_start::Starting::begin(ctx, id, dump, preseed, ask, resume),
+            tab_start::Starting::begin(ctx, id, dump, preseed, ask, then),
         );
     }
 
@@ -5687,7 +5862,14 @@ impl App {
                             break;
                         }
                         self.spawn_prepared(ctx, id, preseed.as_deref(), prepared);
-                        self.queue_app_restore(id);
+                        if !self.park.starting_new(id) {
+                            self.queue_app_restore(id);
+                        }
+                    }
+                    tab_start::Next::New(command) => {
+                        self.starting.remove(&id);
+                        self.queue_new_session(id, command);
+                        break;
                     }
                     tab_start::Next::Resume(plan) => {
                         self.starting.remove(&id);
@@ -5809,6 +5991,13 @@ impl App {
         while i < self.pending_inject.len() {
             if self.pending_inject[i].0 <= now {
                 let (_, id, inject) = self.pending_inject.remove(i);
+                let inject = match inject {
+                    Inject::NewSession(command) => {
+                        self.type_new_session(id, command);
+                        continue;
+                    }
+                    other => other,
+                };
                 let Some(session) = self.rt.get(&id).and_then(|rt| rt.session.as_ref()) else {
                     continue;
                 };
@@ -5819,7 +6008,7 @@ impl App {
                     continue;
                 }
                 match inject {
-                    Inject::Raw(bytes) => session.write(bytes),
+                    Inject::Raw(bytes) | Inject::NewSession(bytes) => session.write(bytes),
                     Inject::Wake { bytes, seq } => {
                         if session.input_seq() == seq {
                             session.write(bytes);
@@ -7553,7 +7742,9 @@ impl App {
                 // Its shell on the way off the UI thread (Windows,
                 // giverny#552): resuming already.
                 let bar = if starting {
-                    park::Bar::Resuming
+                    park::Bar::Starting {
+                        new: self.park.starting_new(tab),
+                    }
                 } else {
                     park::Bar::Parked {
                         agent,
@@ -7563,8 +7754,10 @@ impl App {
                 // It paints its own see-through background, like a live
                 // terminal, so the backdrop has to leave its area alone.
                 let area = ui.available_rect_before_wrap();
-                if park::show(ui, &mut self.shared, &self.chrome, view, bar) {
-                    actions.push(Action::Resume(tab));
+                match park::show(ui, &mut self.shared, &self.chrome, view, bar) {
+                    Some(park::Pressed::Resume) => actions.push(Action::Resume(tab)),
+                    Some(park::Pressed::New) => actions.push(Action::NewSession(tab)),
+                    None => {}
                 }
                 return Some(area);
             }
@@ -7591,7 +7784,7 @@ impl App {
                 // Deciding the shell and the resume asks WSL, across its
                 // share: elsewhere, while the tab shows what it had
                 // (giverny#552).
-                self.begin_start(ctx, tab, dump.as_deref(), preseed);
+                self.begin_start(ctx, tab, dump.as_deref(), preseed, None);
             } else {
                 self.spawn_session(ctx, tab, preseed);
                 // A full-screen app worth starting again; with resuming off,
@@ -7832,8 +8025,16 @@ impl App {
                 }
                 if covering {
                     let paths = &self.paths;
+                    let starting_new = self.park.starting_new(tab);
                     let view = self.park.view(tab, || state::load_screen(paths, tab));
-                    park::cover(ui, response.rect, &mut self.shared, &self.chrome, view);
+                    park::cover(
+                        ui,
+                        response.rect,
+                        &mut self.shared,
+                        &self.chrome,
+                        view,
+                        starting_new,
+                    );
                     if let Some(wait) = self.park.next_cover_change(Instant::now()) {
                         ctx.request_repaint_after(wait);
                     }
@@ -9902,6 +10103,71 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A new session from a parked tab: the conversation's own folder and
+    /// account, named as its resume names them, and no trace of its id.
+    #[test]
+    fn a_new_session_starts_where_the_parked_conversation_is() {
+        let root = std::env::temp_dir().join(format!("giverny-new-{}", std::process::id()));
+        let sid = "4eb78e38-0f2e-4a7d-a58c-045e90c5b912";
+        let default = root.join(".claude");
+        std::fs::create_dir_all(&default).unwrap();
+        std::fs::write(default.with_extension("json"), r#"{"oauthAccount":{}}"#).unwrap();
+        let work = root.join(".claude-work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join(".claude.json"), r#"{"oauthAccount":{}}"#).unwrap();
+        let dirs = [default.clone(), work.clone()];
+        let line = |preferred: &Path| {
+            new_claude_line(sid, Some(Path::new("/tab")), Some(preferred), &dirs)
+        };
+        let named = format!("CLAUDE_CONFIG_DIR=\"{}\" ", work.display());
+
+        // No transcript left: the tab's own folder and account.
+        assert_eq!(line(&default), "cd \"/tab\" && command claude\r");
+        assert_eq!(
+            line(&work),
+            format!("cd \"/tab\" && {named}command claude\r")
+        );
+
+        // The conversation's folder, and the account that really holds it.
+        let project = work.join("projects").join("-ran-here");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join(format!("{sid}.jsonl")),
+            "{\"cwd\":\"/ran/here\"}\n",
+        )
+        .unwrap();
+        for preferred in [&default, &work] {
+            assert_eq!(
+                line(preferred),
+                format!("cd \"/ran/here\" && {named}command claude\r")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The parked conversation is the tab's until the new session's command
+    /// has a shell to go into; after that nothing in the tab names it.
+    #[test]
+    fn a_tab_lets_go_of_its_conversation_only_with_the_shell_up() {
+        let sid = "4eb78e38-0f2e-4a7d-a58c-045e90c5b912";
+        let mut ws = Workspace::default();
+        let cat = ws.add_category("work");
+        let id = ws.add_tab(cat);
+        let tab = ws.tab_mut(id).unwrap();
+        tab.cwd = Some(PathBuf::from("/ran/here"));
+        tab.claude_session = Some(sid.into());
+        tab.foreground = Some(format!("claude --resume {sid}"));
+
+        assert!(!let_go_of_conversation(tab, false));
+        assert_eq!(tab.claude_session.as_deref(), Some(sid));
+        assert!(tab.foreground.is_some());
+
+        assert!(let_go_of_conversation(tab, true));
+        assert!(tab.claude_session.is_none() && tab.agent_session.is_none());
+        assert!(tab.foreground.is_none());
+        assert_eq!(tab.cwd.as_deref(), Some(Path::new("/ran/here")));
     }
 
     /// ita's complaint: an agent working in one project opened a tab in

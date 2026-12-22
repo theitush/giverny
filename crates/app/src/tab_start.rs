@@ -26,6 +26,7 @@ use std::time::Instant;
 
 use crossbeam_channel::{Receiver, TryRecvError};
 
+use crate::codex_watch;
 use crate::walk;
 use crate::{Prepared, ResumePlan, SpawnAsk};
 use giverny_core::tabs::TabId;
@@ -37,6 +38,52 @@ pub enum Msg {
     /// The conversation's resume plan, for the conversation it names; `None`
     /// when there was nothing to plan.
     Resume(Option<(String, ResumePlan)>),
+    /// Instead of a resume, the command that starts a new session; `None`
+    /// when there is none for this tab's shell.
+    New(Option<Vec<u8>>),
+}
+
+/// What goes into the shell once it is up.
+pub enum Then {
+    /// The conversation's resume, when there is one to plan.
+    Resume(Option<ResumeAsk>),
+    /// A new session, asked for on a parked tab (giverny#586).
+    New(NewAsk),
+}
+
+/// What starting a new session in a parked tab needs: where the parked
+/// conversation is, for the new one to start in the same folder and account.
+pub enum NewAsk {
+    Claude {
+        sid: String,
+        tab_cwd: Option<PathBuf>,
+        preferred: Option<PathBuf>,
+        all_dirs: Vec<PathBuf>,
+    },
+    Codex {
+        target: giverny_codex::Target,
+        cwd: PathBuf,
+        shell: codex_watch::ResumeShell,
+    },
+}
+
+impl NewAsk {
+    /// The command to type. Reads the accounts' files: on Windows, across
+    /// WSL's share.
+    pub fn command(self) -> Option<Vec<u8>> {
+        match self {
+            NewAsk::Claude {
+                sid,
+                tab_cwd,
+                preferred,
+                all_dirs,
+            } => Some(
+                crate::new_claude_line(&sid, tab_cwd.as_deref(), preferred.as_deref(), &all_dirs)
+                    .into_bytes(),
+            ),
+            NewAsk::Codex { target, cwd, shell } => codex_watch::new_command(&target, &cwd, shell),
+        }
+    }
 }
 
 /// What resuming a tab's conversation needs to be planned elsewhere.
@@ -94,13 +141,15 @@ pub enum Next {
     Spawn(Prepared, Option<String>),
     /// Queue the resume, with the plan when there is one.
     Resume(Option<(String, ResumePlan)>),
+    /// Queue the new session's command, when there is one.
+    New(Option<Vec<u8>>),
     /// The helper thread is gone without a word: before the shell was
     /// decided (`true`) or after.
     Lost(bool),
 }
 
 impl Starting {
-    /// Ask on a helper thread: the shell, then the resume plan. Repaints
+    /// Ask on a helper thread: the shell, then what `then` types into it. Repaints
     /// `ctx` as each arrives.
     pub fn begin(
         ctx: &egui::Context,
@@ -108,7 +157,7 @@ impl Starting {
         dump: Option<&str>,
         preseed: Option<String>,
         ask: SpawnAsk,
-        resume: Option<ResumeAsk>,
+        then: Then,
     ) -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
         let ctx = ctx.clone();
@@ -121,11 +170,17 @@ impl Starting {
                 let _ = tx.send(Msg::Ready(prepared));
                 ctx.request_repaint();
                 let at = Instant::now();
-                let plan = resume.map(ResumeAsk::plan);
-                if plan.is_some() {
-                    tracing::info!("tab {tab:?}: resume planned in {:?}", at.elapsed());
-                }
-                let _ = tx.send(Msg::Resume(plan));
+                let msg = match then {
+                    Then::Resume(resume) => {
+                        let plan = resume.map(ResumeAsk::plan);
+                        if plan.is_some() {
+                            tracing::info!("tab {tab:?}: resume planned in {:?}", at.elapsed());
+                        }
+                        Msg::Resume(plan)
+                    }
+                    Then::New(ask) => Msg::New(ask.command()),
+                };
+                let _ = tx.send(msg);
                 ctx.request_repaint();
             });
         if let Err(err) = spawned {
@@ -151,6 +206,7 @@ impl Starting {
                 Next::Spawn(prepared, self.preseed.take())
             }
             Ok(Msg::Resume(plan)) => Next::Resume(plan),
+            Ok(Msg::New(command)) => Next::New(command),
             Err(TryRecvError::Empty) => Next::Wait,
             Err(TryRecvError::Disconnected) => Next::Lost(!spawned),
         }
@@ -204,7 +260,7 @@ mod tests {
             Some("$ make\nok\n"),
             Some("seed".into()),
             ask,
-            None,
+            Then::Resume(None),
         );
         assert_eq!(starting.preview.tab, TabId(7));
         assert_eq!(starting.preview.lines(), ["$ make", "ok"]);
@@ -225,6 +281,44 @@ mod tests {
             _ => panic!("the shell comes first"),
         }
         assert!(matches!(next(), Next::Resume(None)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Windows path of a parked tab's new session: the shell opens with
+    /// no scrollback, then a plain command comes in place of a resume.
+    #[test]
+    fn a_new_session_hands_over_a_clean_shell_then_its_command() {
+        let dir = std::env::temp_dir().join(format!("giverny-586-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ask = SpawnAsk {
+            cwd: Some(dir.clone()),
+            profile_dir: None,
+            category: None,
+            saved_in: None,
+            tab_in: None,
+            cfg: giverny_core::config::Config::default(),
+            paths: giverny_core::state::Paths::at(&dir),
+        };
+        let new = NewAsk::Claude {
+            sid: "4eb78e38-0f2e-4a7d-a58c-045e90c5b912".into(),
+            tab_cwd: Some("/work".into()),
+            preferred: None,
+            all_dirs: Vec::new(),
+        };
+        let ctx = egui::Context::default();
+        let mut starting = Starting::begin(&ctx, TabId(7), None, None, ask, Then::New(new));
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let mut next = || loop {
+            match starting.next(false) {
+                Next::Wait if Instant::now() < deadline => std::thread::yield_now(),
+                other => return other,
+            }
+        };
+        assert!(matches!(next(), Next::Spawn(_, None)));
+        match next() {
+            Next::New(Some(command)) => assert_eq!(command, b"cd \"/work\" && command claude\r"),
+            _ => panic!("the new session's command comes second"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
