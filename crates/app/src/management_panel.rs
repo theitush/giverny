@@ -4053,6 +4053,12 @@ fn panel_state_id(ui: &Ui, salt: egui::Id) -> egui::Id {
     ui.scope_id().with_salt(egui::IdSalt::new(salt))
 }
 
+/// The outer size egui keeps for the panel made with `salt` and shown in
+/// `ui`: the user's once they have dragged it. None before it was shown.
+pub fn panel_size(ui: &Ui, salt: egui::Id) -> Option<egui::Vec2> {
+    egui::PanelState::load(ui.ctx(), panel_state_id(ui, salt)).map(|s| s.size())
+}
+
 /// Keep the pane sized to its rows as they come and go, until the user
 /// drags it: egui remembers a panel's height and only reads `default_size`
 /// the first time, so a pane opened with three rows would stay three rows
@@ -4063,7 +4069,7 @@ fn panel_state_id(ui: &Ui, salt: egui::Id) -> egui::Id {
 /// the `ui` it is shown in (egui 0.38, [`panel_state_id`]).
 fn follow_rows(ui: &Ui, salt: egui::Id, fit: &mut Option<f32>, want: f32) {
     let (ctx, id) = (ui.ctx(), panel_state_id(ui, salt));
-    let stored = egui::containers::panel::PanelState::load(ctx, id).map(|s| s.size().y);
+    let stored = panel_size(ui, salt).map(|s| s.y);
     match (stored, *fit) {
         // First sight: default_size applies.
         (None, _) => *fit = Some(want),
@@ -5073,55 +5079,156 @@ mod tests {
         assert_eq!(table(&fg).lines[0].now, "running · python sim.py");
     }
 
-    /// The pane grows as rows come (giverny#566: ended ones stay), at a
-    /// fractional scale too, until the user drags it.
-    #[test]
-    fn the_pane_follows_its_rows() {
+    /// One frame of a 900×700 window with `events` in it.
+    fn panel_frame(ctx: &egui::Context, events: Vec<egui::Event>, ui: impl FnMut(&mut Ui)) {
         use crate::test_frame::RunFrame as _;
-        for ppp in [1.0, 1.25, 1.5] {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run_frame(input, ui);
+    }
+
+    /// A pointer drag, as the frames a window would get it in.
+    fn drag_frames(from: egui::Pos2, to: egui::Pos2) -> Vec<Vec<egui::Event>> {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![
+            vec![egui::Event::PointerMoved(from)],
+            vec![button(from, true)],
+            vec![egui::Event::PointerMoved(from + (to - from) * 0.5)],
+            vec![egui::Event::PointerMoved(to)],
+            vec![button(to, false)],
+            vec![],
+        ]
+    }
+
+    /// The pane as `show` lays it out, over rows that come and go.
+    struct FollowedPane {
+        ctx: egui::Context,
+        fit: Option<f32>,
+        height: f32,
+    }
+
+    impl FollowedPane {
+        fn new(ppp: f32) -> Self {
             let ctx = egui::Context::default();
             ctx.set_pixels_per_point(ppp);
+            FollowedPane {
+                ctx,
+                fit: None,
+                height: 0.0,
+            }
+        }
+
+        fn want(rows: usize) -> f32 {
+            pane_height(rows, 17.3, 3.0, 10.0)
+        }
+
+        fn frame(&mut self, rows: usize, events: Vec<egui::Event>) {
             let id = egui::Id::unique("rows");
-            let mut fit = None;
-            let mut kept = id;
-            for rows in [1usize, 2, 3, 5, 6, 4] {
-                let want = pane_height(rows, 17.3, 3.0, 10.0);
-                for _ in 0..3 {
-                    let input = egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            egui::vec2(900.0, 700.0),
-                        )),
-                        ..Default::default()
-                    };
-                    let _ = ctx.run_frame(input, |ui| {
-                        kept = panel_state_id(ui, id);
-                        follow_rows(ui, id, &mut fit, want);
-                        egui::Panel::bottom(id)
-                            .resizable(true)
-                            .default_size(want)
-                            .size_range(20.0..=350.0)
-                            .frame(pane_frame(Color32::BLACK))
-                            .show(ui, |ui| {
-                                // As `show` lays the table out.
-                                let full = ui.available_rect_before_wrap();
-                                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(full));
-                                rows_scroll().show(&mut inner, |ui| {
-                                    ui.allocate_space(egui::vec2(50.0, want - 10.0));
-                                });
-                                ui.advance_cursor_after_rect(inner.min_rect());
-                            });
+            let want = Self::want(rows);
+            let (fit, height) = (&mut self.fit, &mut self.height);
+            panel_frame(&self.ctx, events, |ui| {
+                follow_rows(ui, id, fit, want);
+                egui::Panel::bottom(id)
+                    .resizable(true)
+                    .default_size(want)
+                    .size_range(20.0..=350.0)
+                    .frame(pane_frame(Color32::BLACK))
+                    .show(ui, |ui| {
+                        let full = ui.available_rect_before_wrap();
+                        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(full));
+                        rows_scroll().show(&mut inner, |ui| {
+                            ui.allocate_space(egui::vec2(50.0, want - 10.0));
+                        });
+                        ui.advance_cursor_after_rect(inner.min_rect());
                     });
-                }
-                let h = egui::containers::panel::PanelState::load(&ctx, kept)
-                    .map(|s| s.size().y)
-                    .unwrap_or_default();
+                *height = panel_size(ui, id).expect("shown").y;
+            });
+        }
+
+        /// A few frames of `rows` rows; the height the pane settles at.
+        fn settle(&mut self, rows: usize) -> f32 {
+            for _ in 0..3 {
+                self.frame(rows, vec![]);
+            }
+            self.height
+        }
+    }
+
+    /// The pane grows as rows come and shrinks as they go (giverny#566), at
+    /// a fractional scale too.
+    #[test]
+    fn the_pane_follows_its_rows() {
+        for ppp in [1.0, 1.25, 1.5] {
+            let mut pane = FollowedPane::new(ppp);
+            for rows in [1usize, 2, 3, 5, 6, 4, 1, 3] {
+                let (h, want) = (pane.settle(rows), FollowedPane::want(rows));
                 assert!(
                     (h - want).abs() <= 1.0,
                     "{rows} rows at {ppp}: {h} for {want}"
                 );
             }
         }
+    }
+
+    /// Dragged by its edge, the pane keeps that height, whether rows come
+    /// or go (giverny#539).
+    #[test]
+    fn a_dragged_pane_keeps_its_height() {
+        for ppp in [1.0, 1.25, 1.5] {
+            for by in [90.0, -30.0] {
+                let mut pane = FollowedPane::new(ppp);
+                let before = pane.settle(4);
+                let edge = egui::pos2(450.0, 700.0 - before);
+                for events in drag_frames(edge, edge - egui::vec2(0.0, by)) {
+                    pane.frame(4, events);
+                }
+                for rows in [4usize, 9, 2, 5] {
+                    let h = pane.settle(rows);
+                    assert!(
+                        (h - (before + by)).abs() <= 1.0,
+                        "{rows} rows at {ppp}: {h} after {before} dragged by {by}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The width the rail is dragged to is the one read back to be saved
+    /// (giverny#539): egui keeps it under the `ui`'s id, not the salt alone.
+    #[test]
+    fn a_dragged_rails_width_is_read_back() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("rail");
+        let mut width = None;
+        let mut frame = |events| {
+            panel_frame(&ctx, events, |ui| {
+                egui::Panel::left(id)
+                    .resizable(true)
+                    .default_size(240.0)
+                    .size_range(180.0..=420.0)
+                    .show(ui, |ui| ui.take_available_space());
+                width = panel_size(ui, id).map(|s| s.x);
+            });
+            width
+        };
+        assert_eq!(frame(vec![]), Some(240.0));
+        let edge = egui::pos2(240.0, 300.0);
+        let mut last = None;
+        for events in drag_frames(edge, edge + egui::vec2(70.0, 0.0)) {
+            last = frame(events);
+        }
+        assert_eq!(last, Some(310.0));
     }
 
     /// giverny#566: an ended call stays as a Done Cmd row, the session's own

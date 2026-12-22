@@ -4862,7 +4862,8 @@ impl App {
     /// Read back from the window rather than tracked at the drag, because the
     /// window manager has the last word: a tiled or snapped window ends up a
     /// size nobody asked for, and that is still the size to reopen at.
-    fn track_layout(&mut self, ctx: &egui::Context) {
+    fn track_layout(&mut self, ui: &egui::Ui) {
+        let ctx = ui.ctx();
         let before = self.layout.clone();
         let (maximized, viewport_rect) = ctx.input(|i| {
             let vp = i.viewport();
@@ -4885,8 +4886,8 @@ impl App {
         if !maximized && size.x > 0.0 && size.y > 0.0 {
             self.layout.window = Some([size.x, size.y]);
         }
-        if let Some(rail) = egui::PanelState::load(ctx, egui::Id::unique("rail")) {
-            self.layout.rail_width = Some(rail.size().x);
+        if let Some(rail) = management_panel::panel_size(ui, self.panel_id("rail")) {
+            self.layout.rail_width = Some(rail.x);
         }
         // Ctrl+± is egui's own zoom; read it back rather than intercepting
         // the chord, which the terminal widget also answers to.
@@ -8252,7 +8253,7 @@ impl App {
                 });
         }
         if self.current_window.is_none() {
-            self.track_layout(&ctx);
+            self.track_layout(ui);
         }
 
         for action in actions.drain(..) {
