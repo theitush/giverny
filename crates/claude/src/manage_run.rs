@@ -37,18 +37,28 @@
 //! Windows run it as they always have, the lease advisory
 //! (`$GIVERNY_RUN_NO_SYSTEMD` on Linux stands in for macOS, for tests).
 //!
-//! **The lease.** The task's lease in the ledger ([`resources`]). With none,
-//! `run` claims one itself — the default lease (`[management_panel.lease]`,
+//! **The lease, and its turn** (giverny#589). A lease reserves memory only
+//! while a command goes, so each `run` is admitted by the ledger
+//! ([`resources::Ledger::admit_run`], [`admit`]): at once under a lease just
+//! granted or already running something, else when its expected peak fits,
+//! in the ledger's one queue. When the command ends the lease is idle and
+//! its room goes to the next in line. With no lease, `run` claims one itself
+//! — the default lease (`[management_panel.lease]`,
 //! Settings → Management panel; 3G unless changed there) unless `--ram`
-//! says —
-//! waits while that is queued (the row waiting, as `eta --why wait`), and
-//! releases it when the command ends. Refused (larger than the limits): the
-//! command does not run, exit 5.
+//! says — and releases it when the command ends. Refused (larger than the
+//! limits): the command does not run, exit 5.
+//!
+//! **Waiting.** It says on stderr what it waits for, again every
+//! [`SAY_AGAIN`], and its row is waiting (as `eta --why wait`) with the same
+//! in its note. Nothing is registered as running yet, so no wait is judged
+//! starved or quiet. Killed while it waits (a Bash call's timeout), its
+//! place is kept for the task's next `run`.
 //!
 //! **Slots.** For the command's life `run` holds an exclusive `flock` on
-//! each slot its lease holds (`<ledger dir>/slots/<name>.lock`), so two
-//! `run`s under one lease take a slot in turn; the second says so and marks
-//! its row waiting until it has it.
+//! each slot its lease holds and each `--slot` it was given
+//! (`<ledger dir>/slots/<name>.lock`, with its holder's name in it), so
+//! commands take a slot in turn. It takes them with its memory, never
+//! before: one waiting for a slot reserves nothing.
 //!
 //! **Heartbeat.** Leases expire 20 minutes after their session's last
 //! `giverny manage` command; while the command runs, `run` beats the
@@ -89,8 +99,12 @@ use crate::{manage_history, resources, run_live, user_cap};
 
 /// How often a running command's session leases are beaten (the TTL is 20m).
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(5 * 60);
-/// How often a queued claim is asked again.
-const QUEUED_POLL: Duration = Duration::from_secs(15);
+/// How often a waiting `run` asks the ledger again: well under
+/// [`resources::RUN_STALE_MS`].
+const QUEUED_POLL: Duration = Duration::from_secs(5);
+/// How often it says again that it waits: output, so its background shell
+/// does not look hung.
+const SAY_AGAIN: Duration = Duration::from_secs(5 * 60);
 /// Set (non-empty): never use systemd; run plain.
 pub const NO_SYSTEMD_ENV: &str = "GIVERNY_RUN_NO_SYSTEMD";
 /// Where the shim writes what it read of the scope.
@@ -457,7 +471,12 @@ pub fn run_with(
         say(task, n);
     }
     let ledger_cap = cap;
-    let Some((lease, claimed)) = lease_for(dir, ledger, session, task, flags, cap)? else {
+    let Some(Admitted {
+        lease,
+        claimed,
+        slots,
+    }) = admit(dir, ledger, session, task, flags, cap)?
+    else {
         return Ok((String::new(), resources::exit::REFUSED));
     };
     // The limits (the jobs' cores; the ceiling where Giverny holds it
@@ -476,8 +495,7 @@ pub fn run_with(
         ),
     };
     let cores = limit.cpu_cores;
-    let held = (|| {
-        let _slots = lock_slots(dir, ledger, session, task, &lease.slots)?;
+    let held = {
         let cap = Cap {
             ram_mb: lease.ram_mb,
             jobs: jobs_for(lease.ram_mb, default_mb, cores),
@@ -505,10 +523,21 @@ pub fn run_with(
         );
         drop(hb);
         m.map(|m| (m, cap))
-    })();
-    // Whatever happened, a lease `run` claimed goes back.
-    if claimed {
-        let now = manage::now_ms();
+    };
+    // Whatever happened, its slots and its memory are free again: a lease
+    // `run` claimed goes back (unless another `run` of the task goes under
+    // it), any other is idle.
+    drop(slots);
+    let now = manage::now_ms();
+    let others = !run_live::task_runs(&run_live::runs_dir(ledger), session, task).is_empty();
+    if !claimed || others {
+        let at = lease.granted_at;
+        if let Err(e) =
+            resources::run_ended_at(ledger, Some(dir), session, task, at, now, ledger_cap)
+        {
+            say(task, &format!("could not mark its lease idle: {e}"));
+        }
+    } else {
         match resources::release_at(ledger, Some(dir), session, task, now, ledger_cap) {
             Ok(_) => resources::annotate_row(dir, session, task, None),
             Err(e) => say(
@@ -599,20 +628,32 @@ pub fn summary(m: &Measured, cap: &Cap) -> String {
     s
 }
 
-/// The task's lease, or one claimed now (true: `run` claimed it). `None`:
-/// refused, already said.
-fn lease_for(
+/// A `run` that may start: its lease, reserved, and its slots.
+struct Admitted {
+    lease: resources::Lease,
+    /// `run` claimed the lease itself, so gives it back.
+    claimed: bool,
+    slots: Vec<SlotLock>,
+}
+
+/// What a waiting `run` was last found waiting for, said when it changes.
+#[derive(PartialEq)]
+enum Waits {
+    Room,
+    Slot(String),
+}
+
+/// Wait for this `run`'s turn ([`resources::Ledger::admit_run`]): its slots
+/// and its memory, taken together under the ledger's lock. `None`: refused,
+/// already said.
+fn admit(
     dir: &Path,
     ledger: &Path,
     session: &str,
     task: &str,
     flags: &Flags,
     cap: Option<&resources::Capacity>,
-) -> Result<Option<(resources::Lease, bool)>, String> {
-    let now = manage::now_ms();
-    if let Some(l) = resources::with_ledger(ledger, now, |l| l.lease(session, task).cloned())? {
-        return Ok(Some((l, false)));
-    }
+) -> Result<Option<Admitted>, String> {
     let default = match cap {
         Some(c) => c.default_lease,
         None => giverny_core::config::DefaultLease::load(),
@@ -627,70 +668,150 @@ fn lease_for(
         peak_mb: peaks.expected(session, task, repo.as_deref()),
         ..flags.request()
     };
+    let me = std::process::id().to_string();
+    let queued_at = manage::now_ms();
+    let mut waits: Option<Waits> = None;
+    let mut said = Instant::now();
+    // It opened the row's waiting span, so it closes it.
     let mut waiting = false;
-    let mut said = false;
     loop {
         let capacity = match cap {
             Some(c) => c.clone(),
             None => resources::Capacity::detect(ledger)?,
         };
         let now = manage::now_ms();
-        let out = resources::with_ledger(ledger, now, |l| {
+        let (answer, slots) = resources::with_ledger(ledger, now, |l| {
             peaks.fill(l);
+            let own = l.lease(session, task).map(|l| l.slots.clone());
+            let wanted = own.unwrap_or_default().into_iter().chain(req.slots.clone());
+            let (slots, busy) = try_slots(ledger, wanted.collect())?;
+            let ask = resources::RunAsk {
+                session,
+                task,
+                repo: repo.as_deref(),
+                run: &me,
+                req: &req,
+                ram_given: flags.ram_mb.is_some(),
+                busy_slot: busy.as_deref(),
+                queued_at,
+            };
             let left = |s: &str, t: &str| resources::eta_or_estimate_s(dir, s, t, now);
-            l.claim_timed(&capacity, session, task, repo.as_deref(), &req, now, &left)
-        })?;
-        resources::annotate_row(dir, session, task, resources::row_lease(&out, &req));
-        let line =
-            resources::outcome_line(task, &out, &|s, t| resources::eta_left_s(dir, s, t, now));
-        let got = match out {
-            resources::Outcome::Granted(l)
-            | resources::Outcome::GrantedSmaller { lease: l, .. }
-            | resources::Outcome::Backfilled { lease: l, .. } => {
-                say(task, &format!("held no lease, so claimed one: {line}"));
-                if flags.ram_mb.is_none()
-                    && let Some(w) = default_lease_word(task, &flags.command, l.ram_mb)
-                {
-                    say(task, &w);
+            Ok::<_, String>((l.admit_run(&capacity, &ask, now, &left), slots))
+        })??;
+        let eta = |s: &str, t: &str| resources::eta_left_s(dir, s, t, now);
+        let (outcome, slot) = match answer {
+            resources::RunAnswer::Go { lease, claimed } => {
+                for s in &slots {
+                    s.sign(session, task);
                 }
-                Some((l, true))
+                if waiting {
+                    manage::mark_waiting(dir, session, task, None, now);
+                }
+                if let Some(out) = &claimed {
+                    resources::annotate_row(dir, session, task, resources::row_lease(out, &req));
+                    let line = resources::outcome_line(task, out, &eta);
+                    say(task, &format!("held no lease, so claimed one: {line}"));
+                    if flags.ram_mb.is_none()
+                        && let Some(w) = default_lease_word(task, &flags.command, lease.ram_mb)
+                    {
+                        say(task, &w);
+                    }
+                } else if waits.is_some() {
+                    say(task, "its turn: starting");
+                }
+                return Ok(Some(Admitted {
+                    lease,
+                    claimed: claimed.is_some(),
+                    slots,
+                }));
             }
-            resources::Outcome::Held(l) => Some((l, false)),
-            resources::Outcome::Refused(why) => {
+            resources::RunAnswer::Refused(why) => {
                 say(task, &format!("held no lease and cannot claim one: {why}"));
                 if waiting {
                     manage::mark_waiting(dir, session, task, None, now);
                 }
                 return Ok(None);
             }
-            resources::Outcome::Queued { .. } => {
-                if !said {
-                    say(
-                        task,
-                        &format!("held no lease, claimed one: {line}; waiting"),
-                    );
-                    said = true;
-                }
-                if !waiting {
-                    waiting = manage::mark_waiting(
-                        dir,
-                        session,
-                        task,
-                        Some("giverny manage run: queued for a lease"),
-                        now,
-                    );
-                }
-                None
-            }
+            resources::RunAnswer::Wait { outcome, slot } => (outcome, slot),
         };
-        if let Some(got) = got {
-            if waiting {
-                manage::mark_waiting(dir, session, task, None, manage::now_ms());
+        // Not its turn: whoever's it is may take the slots.
+        drop(slots);
+        let what = slot.clone().map_or(Waits::Room, Waits::Slot);
+        let changed = waits.as_ref() != Some(&what);
+        if changed || said.elapsed() >= SAY_AGAIN {
+            let (note, line) = wait_words(ledger, task, &outcome, slot.as_deref(), &eta);
+            let tail = if waits.is_none() { IF_TIMED_OUT } else { "" };
+            say(task, &format!("{line}{tail}"));
+            said = Instant::now();
+            if changed {
+                if waiting {
+                    manage::mark_waiting(dir, session, task, None, now);
+                }
+                let note = format!("giverny manage run: {note}");
+                waiting = manage::mark_waiting(dir, session, task, Some(&note), now);
             }
-            return Ok(Some(got));
         }
-        std::thread::sleep(QUEUED_POLL);
+        waits = Some(what);
+        // A slot another command has is worth a look every second (one
+        // `flock`): the build folder should not stand empty between turns.
+        let asked = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let free = slot
+                .as_deref()
+                .is_some_and(|s| slot_taken_by(ledger, s).is_none());
+            if free || asked.elapsed() >= QUEUED_POLL {
+                break;
+            }
+        }
     }
+}
+
+/// Said once by a `run` that waits: a Bash call can time out under it.
+const IF_TIMED_OUT: &str = ". Nothing is wrong and nothing is lost by waiting. If your Bash call \
+     times out first, run the same command again, in the background \
+     (`run_in_background`), and its end wakes you: its place in line is kept for 10 minutes";
+
+/// What a waiting `run` says of itself: the row's note, and the line.
+fn wait_words(
+    ledger: &Path,
+    task: &str,
+    out: &resources::Outcome,
+    slot: Option<&str>,
+    eta: &dyn Fn(&str, &str) -> Option<i64>,
+) -> (String, String) {
+    let resources::Outcome::Queued {
+        behind,
+        request,
+        short,
+        ..
+    } = out
+    else {
+        return ("waiting".into(), "waiting".into());
+    };
+    if let Some(s) = slot {
+        let by = slot_taken_by(ledger, s)
+            .filter(|t| !t.is_empty())
+            .or(behind.clone())
+            .map(|t| format!(", {t} has it"))
+            .unwrap_or_default();
+        return (
+            format!("waiting for slot {s}{by}"),
+            format!("waiting for slot {s}{by}; it reserves no memory until its turn"),
+        );
+    }
+    let need = resources::short_need(short, request.ram_mb, request.vram_mb);
+    let after = behind
+        .as_ref()
+        .map(|b| format!(" behind {b}"))
+        .unwrap_or_default();
+    (
+        format!("waiting for {need}{after}"),
+        format!(
+            "waiting for room: {}",
+            resources::outcome_words(task, out, eta)
+        ),
+    )
 }
 
 /// Programs whose command is a build: one that may need more than the
@@ -754,15 +875,50 @@ pub fn slot_file(slot: &str) -> String {
 /// the process dies: `flock`).
 pub struct SlotLock {
     #[cfg(unix)]
-    _file: std::fs::File,
+    file: std::fs::File,
 }
 
-/// Take `slot`'s lock under `ledger`'s directory: `Ok(Some)` at once,
-/// `Ok(None)` when another holds it and `wait` is false.
-pub fn lock_slot(ledger: &Path, slot: &str, wait: bool) -> Result<Option<SlotLock>, String> {
+impl SlotLock {
+    /// Write who holds it into the file, for those who wait to say.
+    fn sign(&self, session: &str, task: &str) {
+        #[cfg(unix)]
+        {
+            use std::io::{Seek, Write};
+            let mut f = &self.file;
+            let _ = f.set_len(0);
+            let _ = f.rewind();
+            let _ = writeln!(f, "{task}\n{session}");
+        }
+        #[cfg(not(unix))]
+        let _ = (session, task);
+    }
+}
+
+fn slot_path(ledger: &Path, slot: &str) -> PathBuf {
     let dir = ledger.parent().unwrap_or(Path::new(".")).join("slots");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let path = dir.join(slot_file(slot));
+    dir.join(slot_file(slot))
+}
+
+/// The task whose `run` has `slot` now (empty when it did not say), or
+/// `None` when it is free.
+fn slot_taken_by(ledger: &Path, slot: &str) -> Option<String> {
+    match lock_slot(ledger, slot) {
+        Ok(None) => Some(
+            std::fs::read_to_string(slot_path(ledger, slot))
+                .ok()
+                .and_then(|t| t.lines().next().map(String::from))
+                .unwrap_or_default(),
+        ),
+        _ => None,
+    }
+}
+
+/// Take `slot`'s lock under `ledger`'s directory; `None` when another holds
+/// it.
+pub fn lock_slot(ledger: &Path, slot: &str) -> Result<Option<SlotLock>, String> {
+    let path = slot_path(ledger, slot);
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -772,20 +928,15 @@ pub fn lock_slot(ledger: &Path, slot: &str, wait: bool) -> Result<Option<SlotLoc
             .write(true)
             .open(&path)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        let op = if wait {
-            libc::LOCK_EX
-        } else {
-            libc::LOCK_EX | libc::LOCK_NB
-        };
         loop {
-            // SAFETY: a valid open descriptor; flock only blocks.
-            if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
-                return Ok(Some(SlotLock { _file: file }));
+            // SAFETY: a valid open descriptor; flock only locks it.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(Some(SlotLock { file }));
             }
             let e = std::io::Error::last_os_error();
             match e.raw_os_error() {
                 Some(libc::EINTR) => continue,
-                Some(libc::EWOULDBLOCK) if !wait => return Ok(None),
+                Some(libc::EWOULDBLOCK) => return Ok(None),
                 _ => return Err(format!("{}: {e}", path.display())),
             }
         }
@@ -793,51 +944,25 @@ pub fn lock_slot(ledger: &Path, slot: &str, wait: bool) -> Result<Option<SlotLoc
     #[cfg(not(unix))]
     {
         // No flock: the ledger's own exclusivity is all there is.
-        let _ = (path, wait);
         Ok(Some(SlotLock {}))
     }
 }
 
-/// Every slot of the lease, in name order (so two runs never deadlock),
-/// waiting for each that another `run` holds — the row waiting meanwhile.
-fn lock_slots(
-    dir: &Path,
+/// Every one of `slots`, or none and the first another `run` has.
+fn try_slots(
     ledger: &Path,
-    session: &str,
-    task: &str,
-    slots: &[String],
-) -> Result<Vec<SlotLock>, String> {
-    let mut names: Vec<&String> = slots.iter().collect();
-    names.sort();
-    names.dedup();
+    mut slots: Vec<String>,
+) -> Result<(Vec<SlotLock>, Option<String>), String> {
+    slots.sort();
+    slots.dedup();
     let mut held = Vec::new();
-    let mut waiting = false;
-    for s in names {
-        let lock = match lock_slot(ledger, s, false)? {
-            Some(l) => l,
-            None => {
-                say(
-                    task,
-                    &format!("slot {s} is held by another `giverny manage run`; waiting for it"),
-                );
-                if !waiting {
-                    waiting = manage::mark_waiting(
-                        dir,
-                        session,
-                        task,
-                        Some(&format!("giverny manage run: waiting for slot {s}")),
-                        manage::now_ms(),
-                    );
-                }
-                lock_slot(ledger, s, true)?.ok_or("slot lock not taken")?
-            }
-        };
-        held.push(lock);
+    for s in slots {
+        match lock_slot(ledger, &s)? {
+            Some(l) => held.push(l),
+            None => return Ok((Vec::new(), Some(s))),
+        }
     }
-    if waiting {
-        manage::mark_waiting(dir, session, task, None, manage::now_ms());
-    }
-    Ok(held)
+    Ok((held, None))
 }
 
 /// Beats `session`'s leases every `every` until dropped.
@@ -1925,5 +2050,24 @@ mod tests {
             }
         );
         assert!(!parse_stats("").started);
+    }
+
+    /// giverny#589: a slot is one command's at a time and says whose; all of
+    /// a command's slots are taken, or none.
+    #[test]
+    fn a_slot_is_taken_whole_or_not_at_all_and_names_its_holder() {
+        let dir = std::env::temp_dir().join(format!("giverny-slots-{}", std::process::id()));
+        let ledger = dir.join("ledger.json");
+        let two = || vec!["cargo:/a".to_string(), "cargo:/b".to_string()];
+        let (held, busy) = try_slots(&ledger, vec!["cargo:/b".into()]).unwrap();
+        assert_eq!((held.len(), busy), (1, None));
+        held[0].sign("s1", "t1");
+        let (none, busy) = try_slots(&ledger, two()).unwrap();
+        assert_eq!((none.len(), busy.as_deref()), (0, Some("cargo:/b")));
+        assert_eq!(slot_taken_by(&ledger, "cargo:/b").as_deref(), Some("t1"));
+        assert_eq!(slot_taken_by(&ledger, "cargo:/a"), None, "given back");
+        drop(held);
+        assert_eq!(try_slots(&ledger, two()).unwrap().0.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

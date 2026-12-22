@@ -48,25 +48,35 @@ is for another project's task). Tell the user the plan in a few lines (task,
 lane, estimate) before you start.
 
 **A planned task never waits silently.** Start every planned task whose lane
-is free, right away. It may wait only on a queued claim, on the task it is
+is free, right away. It may wait only on a claim queued for a slot or GPU, on the task it is
 planned `--after`, or on a hold you record and tell the user about:
 `giverny-manage hold <task> --why "<reason>"` (`unhold` ends it). Hold only
 for a reason that will end (a person to answer, a review); "a quieter
-machine" is not one: claim and let it queue.
+machine" is not one: start it, and its commands queue.
 
 ## 2. Claim and start
 
 **Claim** what the worker needs first,
 `giverny-manage claim auth-fix --ram 3G`: every session shares one ledger of
-RAM, GPUs and slots, and the lease is yours, never the worker's. Reserve RAM; CPU is shared and measured. Size
+RAM, GPUs and slots, and the lease is yours, never the worker's. Memory is
+reserved only while a heavy command (`run`) goes; a worker that reads and
+edits holds none, and each `run` waits for its own room. CPU is shared and
+measured. So **never hold a worker back for memory**, and never release or
+shrink an idle lease to make room. Size
 `--ram` from the hint `claim` prints, else take the default lease. Add
-`--slot <name>` for what only one task may use at a time (a shared build
-folder), `--priority` when urgent. The answer says what to do:
+`--slot <name>` for what one task must have to itself throughout (a device),
+`--priority` when urgent: its `run`s queue by it. A shared build folder is a
+slot of the command, not the task: put `run <task> --slot <name> --` in the
+brief. The answer says what to do:
 
 - `granted`: go on.
-- `queued`: run the same claim with `--wait` in the background and start
-  another free lane meanwhile; its end wakes you. When it suggests `ask`,
-  send `giverny-manage ask <holder's task> "<why, priority, how long>"`.
+- `queued` for memory or CPU: go on too, start the worker now; its first
+  `run` takes that place in line.
+- `queued` for a slot or a GPU: run the same claim with `--wait` in the
+  background and start another free lane meanwhile; its end wakes you.
+- It suggests `ask`: a heavy command that goes is in the way. Only when
+  yours cannot wait, send
+  `giverny-manage ask <holder's task> "<why, priority, how long>"`.
 - `refused`: more than this machine has. Ask for less, or tell the user.
 
 **Start** it, `giverny-manage start auth-fix`, and in the same breath spawn
@@ -91,8 +101,10 @@ one subagent for it with the Agent tool:
   > something that is not the work (a build slot, a lock, a person), say so
   > with `--why wait`. Do not run `giverny-manage start`, `land` or `claim`.
   > Run heavy commands (builds, test suites) as `giverny-manage run <task> --
-  > <command>`; never set CPU or memory caps or build jobs by hand. If `run`
-  > says the memory cap killed your command, report it instead of retrying.
+  > <command>`; never set CPU or memory caps or build jobs by hand. A `run`
+  > may wait for its turn and says for what: let it. If your Bash call times
+  > out meanwhile, run the same command again in the background; it keeps its
+  > place, and its end wakes you. If `run` says the memory cap killed your command, report it instead of retrying.
   > Before your report, stop every background shell you started: a task with
   > anything still running is not done. End with a short report: what you
   > did, how you checked it, and anything left undone.

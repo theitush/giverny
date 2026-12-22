@@ -136,7 +136,11 @@ usage: giverny manage <command> [args] [--session <id>]
                [--min-ram 2G] [--priority asap|high|medium|low] [--wait]
                               ask the machine ledger for the memory (and GPUs,
                               slots) the task's worker needs — never cores: CPU
-                              is shared and measured. Granted (exit 0), granted
+                              is shared and measured. Memory is reserved only
+                              while a `run` of the task goes (and for 2m after
+                              the grant), so a claim waits on commands that go,
+                              never on idle leases, and a worker need not wait
+                              for memory to start. Granted (exit 0), granted
                               smaller (3: less RAM, down to --min-ram), queued
                               behind its holders or while the CPU is busy (4;
                               re-run to poll), refused as larger than the
@@ -159,7 +163,12 @@ usage: giverny manage <command> [args] [--session <id>]
                               lease: capped by a systemd scope where there is
                               one (else plain, advisory), its slots locked for
                               the command's life, peak memory and CPU time
-                              recorded on the row; exit code = the command's
+                              recorded on the row; exit code = the command's.
+                              With no room it waits its turn, by Priority, and
+                              says for what; run again after a timeout, it
+                              keeps its place (10m). --slot NAME: only one
+                              command at a time has NAME (a shared build
+                              folder); waiting for it reserves no memory
 
 <task> is any short name (`auth-fix`, `#12`); name it, as a whole word, in the
 worker's spawn description too. --brief FILE is what the task's row opens to in
@@ -188,7 +197,9 @@ Resources: one ledger for every session on the machine, at
 <feed dir>/resources/ledger.json ($GIVERNY_LEDGER overrides). Leases expire
 20 minutes after their session's last `giverny manage` command. Limits are
 [manager.limits] in Giverny's config.toml, else auto (cores-2, 70% RAM,
-90% of each GPU's VRAM). A slot (`cargo:/path/target`) is held by one lease.
+90% of each GPU's VRAM). A slot (`cargo:/path/target`) is held by one lease,
+or, given to `run --slot`, by one command at a time.
+A lease with no `run` going counts at what it uses, usually nothing.
 Reserve RAM; CPU is shared and measured: a lease holds no cores, every `run`
 gets the same CPU weight (the Claude tabs more), and a claim waits on CPU only
 while it has been saturated for about a minute with tasks already building.
@@ -3001,15 +3012,33 @@ fn claim(
             line.push_str("; a held lease is not grown: release it and claim again");
         }
     }
-    if let resources::Outcome::Queued { blockers, .. } = &out
-        && let Some(hint) = resources::ask_hint(
+    if let resources::Outcome::Queued {
+        blockers, short, ..
+    } = &out
+    {
+        let room_only = short.iter().all(|s| s == "ram" || s == "cpu");
+        // Asking helps only against a command that goes, or a lease that
+        // holds a slot or GPU: a grant with nothing running frees its
+        // memory by itself (giverny#589).
+        let asked: Vec<resources::Lease> = blockers
+            .iter()
+            .filter(|l| !room_only || cap.cpu.running.contains(&l.id))
+            .cloned()
+            .collect();
+        if room_only {
+            line.push_str(
+                "; its worker need not wait: start it now, and its first `run` takes this \
+                 place in line",
+            );
+        }
+        if let Some(hint) = resources::ask_hint(
             task,
-            blockers,
+            &asked,
             resources::eta_or_estimate_s(dir, session, task, now),
             &eta,
-        )
-    {
-        line.push_str(&format!("; {hint}"));
+        ) {
+            line.push_str(&format!("; {hint}"));
+        }
     }
     if !matches!(out, resources::Outcome::Refused(_))
         && let Some(hint) = peaks.hint(session, task, repo.as_deref())
@@ -4335,7 +4364,9 @@ mod tests {
 
     fn run_as(dir: &Path, session: &str, line: &str, now: u64) -> (String, i32) {
         let (cmd, flags) = parse_args(&args(line)).unwrap();
-        run_in_code(dir, session, &cmd, &flags, now, Some(&machine())).unwrap()
+        let mut cap = machine();
+        cap.cpu.at_ms = now;
+        run_in_code(dir, session, &cmd, &flags, now, Some(&cap)).unwrap()
     }
 
     #[test]
@@ -4350,14 +4381,18 @@ mod tests {
         let l = f.rows[0].lease.as_ref().unwrap();
         assert_eq!((l.state, l.ram_mb), (feed::LeaseState::Granted, 10240));
 
-        // Session b asks past the limit: queued behind t1, with t1's ETA.
+        // Session b asks past the limit while t1's grant is fresh: queued
+        // behind t1, with t1's ETA. Nothing of t1 runs, so there is nothing
+        // to ask it for, and t2's worker need not wait (giverny#589).
         run_as(&dir, "b", "plan t2 --eta 10", T0);
-        let (msg, code) = run_as(&dir, "b", "claim t2 --ram 6G", T0 + 16 * MIN);
+        let (msg, code) = run_as(&dir, "b", "claim t2 --ram 6G", T0 + MIN);
         assert_eq!(code, resources::exit::QUEUED, "{msg}");
         assert!(
-            msg.starts_with("queued #1 for 6G behind t1 (10G, slot cargo:/t; ~14m)"),
+            msg.starts_with("queued #1 for 6G behind t1 (10G, slot cargo:/t; ~29m)"),
             "{msg}"
         );
+        assert!(msg.contains("its worker need not wait"), "{msg}");
+        assert!(!msg.contains("ask its holder"), "{msg}");
         let f = feed::read(&feed::feed_path(&dir, "b")).unwrap();
         let l = f.rows[0].lease.as_ref().unwrap();
         assert_eq!(l.state, feed::LeaseState::Queued);
@@ -4368,11 +4403,11 @@ mod tests {
             "the pane says what the line says"
         );
         // The slot is exclusive whatever the size.
-        let (_, code) = run_as(&dir, "b", "claim t3 --slot cargo:/t", T0 + 16 * MIN);
+        let (_, code) = run_as(&dir, "b", "claim t3 --slot cargo:/t", T0 + MIN);
         assert_eq!(code, resources::exit::QUEUED);
-        run_as(&dir, "b", "release t3", T0 + 16 * MIN);
+        run_as(&dir, "b", "release t3", T0 + MIN);
 
-        let shown = run_as(&dir, "b", "resources", T0 + 17 * MIN).0;
+        let shown = run_as(&dir, "b", "resources", T0 + MIN).0;
         assert!(
             shown.contains("limits    12 cores (auto), 16G RAM (auto)"),
             "{shown}"
