@@ -2760,20 +2760,6 @@ pub fn run_ended_at(
     })
 }
 
-/// The tasks of `session` with a `run` waiting for its turn, by the ledger
-/// at `path`: a wait, neither work nor a hang (giverny#589).
-pub fn waiting_runs(path: &Path, session: &str, now: u64) -> HashSet<String> {
-    crate::manage_inbox::read_ledger(path, now)
-        .map(|l| {
-            l.queue
-                .into_iter()
-                .filter(|w| w.is_run() && w.lapsed.is_none() && w.session == session)
-                .map(|w| w.task)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// What the ledger did for `session` while its manager was not looking
 /// (giverny#429), told once on its hook: a queued claim granted on another
 /// session's call, or such a grant that lapsed untaken.

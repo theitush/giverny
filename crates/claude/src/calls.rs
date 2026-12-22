@@ -186,10 +186,6 @@ pub struct Call {
     /// Its checks' current window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<crate::call_checks::Health>,
-    /// How long its `giverny-manage run` waited for its turn, by its checks'
-    /// looks (giverny#589): off its estimate.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub waited_ms: u64,
     /// A `Monitor`'s command (giverny#583).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub monitor: bool,
@@ -204,10 +200,6 @@ pub struct Call {
     /// How it ended, on a Done call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub how: Option<How>,
-}
-
-fn is_zero(n: &u64) -> bool {
-    *n == 0
 }
 
 /// How a call ended, as far as Giverny can tell (giverny#566).
@@ -804,8 +796,6 @@ pub fn reestimate(dir: &Path, session: &str, id: &str, left_s: u64, now: u64) ->
         let eta = ran + left_s;
         c.eta_s = Some(eta);
         c.eta_given = true;
-        // The time run so far, any wait in it, is in the figure now.
-        c.waited_ms = 0;
         said = Some(format!(
             "{}: re-estimated, ~{} left ({} in all, {} run so far)",
             handle(c),

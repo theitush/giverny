@@ -386,7 +386,7 @@ pub fn judge(c: &mut Call, s: &Sample, now: u64) -> Option<Event> {
 /// Its estimate ran out: the finding, once per figure.
 fn overdue(c: &Call, now: u64) -> Option<Event> {
     let eta = c.eta_s.filter(|e| *e > 0)?;
-    if now <= c.started_ms + c.waited_ms + eta * 1000 {
+    if now <= c.started_ms + eta * 1000 {
         return None;
     }
     let told = c
@@ -407,7 +407,7 @@ fn next_due(calls: &[Call]) -> Option<u64> {
                 .said
                 .iter()
                 .any(|s| s.what == Event::Overdue { eta_s: eta });
-            (!told).then_some(c.started_ms + c.waited_ms + eta * 1000 + 1)
+            (!told).then_some(c.started_ms + eta * 1000 + 1)
         })
         .min()
 }
@@ -482,36 +482,16 @@ pub fn check(
             .iter()
             .any(|c| watched(c) && c.eta_s.is_some_and(|e| e > 0));
     let unwatched = wants_hint && !probe.watched(feed_dir, session);
-    // A call whose `run` waits for its turn neither works nor hangs
-    // (giverny#589): the wait is off its estimate and is never quiet.
-    let late = |c: &Call| watched(c) && overdue(c, now).is_some();
-    let waits = if look || doc.calls.iter().any(late) {
-        let ledger = crate::resources::ledger_path(feed_dir);
-        crate::resources::waiting_runs(&ledger, session, now)
-    } else {
-        Default::default()
-    };
     let mut lines = Vec::new();
     let mut out = Looked::default();
     calls::edit(feed_dir, session, |doc| {
         let mut changed = false;
-        let last_look = doc.looked_ms;
         if look && !pids.is_empty() {
             doc.looked_ms = Some(now);
             changed = true;
         }
         for c in doc.calls.iter_mut().filter(|c| watched(c)) {
-            let waits =
-                !waits.is_empty() && calls::run_keys(&c.cmd).iter().any(|t| waits.contains(t));
-            if waits {
-                c.health = None;
-                if look {
-                    let from = last_look.unwrap_or(0).max(c.started_ms);
-                    c.waited_ms += now.saturating_sub(from);
-                    changed = true;
-                }
-            }
-            if let Some(e) = overdue(c, now).filter(|_| !waits) {
+            if let Some(e) = overdue(c, now) {
                 c.said.retain(|s| !matches!(s.what, Event::Overdue { .. }));
                 c.said.push(Said {
                     what: e,
@@ -521,7 +501,7 @@ pub fn check(
                 changed = true;
             }
             let at = pids.iter().position(|(id, ..)| *id == c.id);
-            if let Some(Some(s)) = at.and_then(|i| samples.get(i)).filter(|_| !waits) {
+            if let Some(Some(s)) = at.and_then(|i| samples.get(i)) {
                 let found = judge(c, s, now);
                 changed = true;
                 let stray = c.bg_id.as_ref().is_some_and(|b| strays.contains(b));
@@ -927,41 +907,6 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&d2);
-    }
-
-    /// giverny#589: a `run` waiting for its turn is neither quiet nor past
-    /// its estimate, which goes on from when it started.
-    #[test]
-    fn a_run_waiting_for_its_turn_is_not_quiet_and_its_clock_stands() {
-        let d = scratch("waits");
-        let cmd = "giverny-manage run t1 -- cargo test # eta 10m";
-        bg_call(&d, "toolu_5", None, cmd, "bw1");
-        let p = Fake::new(Some(Sample {
-            cpu_us: 1000,
-            tree_bytes: 1024 * 1024,
-            cg: None,
-        }));
-        p.watched.set(true);
-        let ledger = d.join("resources/ledger.json");
-        let queue = |now: u64, waits: bool| {
-            let at = crate::manage::stamp(now);
-            let w = serde_json::json!({"id": "s1:t1#run7", "session": "s1", "task": "t1",
-                "ram_mb": 1024, "queued_at": at, "heartbeat_at": at,
-                "run": {"polled_at": at}});
-            let q = if waits { vec![w] } else { vec![] };
-            let l = serde_json::json!({"version": 1, "leases": [], "queue": q});
-            crate::manage::write(&ledger, &l).unwrap();
-        };
-        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
-        for m in 1..=30 {
-            queue(T0 + m * M, true);
-            assert_eq!(deliver(&d, "s1", To::Main, T0 + m * M, &p), None, "{m}m");
-        }
-        queue(T0 + 31 * M, false);
-        assert_eq!(deliver(&d, "s1", To::Main, T0 + 39 * M, &p), None);
-        let told = deliver(&d, "s1", To::Main, T0 + 41 * M, &p).expect("overdue");
-        assert!(told.contains("estimate"), "{told}");
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Stalled on memory with the cap full and the call holding much of

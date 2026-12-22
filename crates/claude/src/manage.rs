@@ -197,7 +197,9 @@ Resources: one ledger for every session on the machine, at
 <feed dir>/resources/ledger.json ($GIVERNY_LEDGER overrides). Leases expire
 20 minutes after their session's last `giverny manage` command. Limits are
 [manager.limits] in Giverny's config.toml, else auto (cores-2, 70% RAM,
-90% of each GPU's VRAM). A slot (`cargo:/path/target`) is held by one lease.
+90% of each GPU's VRAM). A slot (`cargo:/path/target`) is held by one lease,
+or, given to `run --slot`, by one command at a time.
+A lease with no `run` going counts at what it uses, usually nothing.
 Reserve RAM; CPU is shared and measured: a lease holds no cores, every `run`
 gets the same CPU weight (the Claude tabs more), and a claim waits on CPU only
 while it has been saturated for about a minute with tasks already building.
