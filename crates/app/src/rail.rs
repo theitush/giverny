@@ -418,7 +418,7 @@ fn park_items(app: &App, ui: &mut Ui, id: TabId, actions: &mut Vec<Action>) {
 }
 
 // Chrome colours come from the active theme (see `chrome`), reached through
-// `app.chrome`. Only geometry is constant here.
+// `app.rail_chrome`. Only geometry is constant here.
 
 #[derive(Clone)]
 struct RowData {
@@ -916,7 +916,7 @@ fn groups(app: &App) -> Vec<GroupData> {
             .categories
             .iter()
             .map(|c| {
-                let color = app.chrome.category(c.color_index);
+                let color = app.rail_chrome.category(c.color_index);
                 let rows: Vec<RowData> = app
                     .ws
                     .tabs_in(c.id)
@@ -962,7 +962,7 @@ fn groups(app: &App) -> Vec<GroupData> {
             });
             keys.into_iter()
                 .map(|key| {
-                    let color = repo_color(&app.chrome, key.as_deref());
+                    let color = repo_color(&app.rail_chrome, key.as_deref());
                     let rows: Vec<RowData> = app
                         .ws
                         .tabs
@@ -1018,8 +1018,8 @@ pub fn show(app: &mut App, ui: &mut Ui) -> Vec<Action> {
     // Precollect display data so rendering never borrows the workspace.
     let cats = groups(app);
 
-    let dim = app.chrome.dim;
-    let fg = app.chrome.fg;
+    let dim = app.rail_chrome.dim;
+    let fg = app.rail_chrome.fg;
 
     // Bottom section first (panel-inside-panel): hooks banner + usage meters.
     // No fill of its own: the rail has already painted one, and a second
@@ -1151,7 +1151,7 @@ pub fn show(app: &mut App, ui: &mut Ui) -> Vec<Action> {
             let x0 = ui.min_rect().min.x + 4.0;
             let x1 = ui.min_rect().max.x - 4.0;
             ui.painter()
-                .hline(x0..=x1, y, egui::Stroke::new(2.5, app.chrome.accent));
+                .hline(x0..=x1, y, egui::Stroke::new(2.5, app.rail_chrome.accent));
         }
         ui.output_mut(|o| o.cursor_icon = CursorIcon::Grabbing);
         if ui.input(|i| i.pointer.any_released()) {
@@ -1174,16 +1174,16 @@ pub fn show(app: &mut App, ui: &mut Ui) -> Vec<Action> {
             let x0 = ui.min_rect().min.x + 6.0;
             let x1 = ui.min_rect().max.x - 6.0;
             ui.painter()
-                .hline(x0..=x1, y, egui::Stroke::new(2.0, app.chrome.accent));
+                .hline(x0..=x1, y, egui::Stroke::new(2.0, app.rail_chrome.accent));
         }
         if let Some((_, rect)) = merge_target {
             let r = rect.shrink2(Vec2::new(4.0, 1.0));
             ui.painter()
-                .rect_filled(r, 4.0, app.chrome.accent.gamma_multiply(0.16));
+                .rect_filled(r, 4.0, app.rail_chrome.accent.gamma_multiply(0.16));
             ui.painter().rect_stroke(
                 r,
                 4.0,
-                Stroke::new(1.5, app.chrome.accent),
+                Stroke::new(1.5, app.rail_chrome.accent),
                 egui::StrokeKind::Inside,
             );
             ui.painter().text(
@@ -1191,7 +1191,7 @@ pub fn show(app: &mut App, ui: &mut Ui) -> Vec<Action> {
                 Align2::RIGHT_CENTER,
                 "split with",
                 FontId::monospace(10.0),
-                app.chrome.accent,
+                app.rail_chrome.accent,
             );
         }
         ui.output_mut(|o| o.cursor_icon = CursorIcon::Grabbing);
@@ -1241,7 +1241,7 @@ pub fn show(app: &mut App, ui: &mut Ui) -> Vec<Action> {
 /// pointer is on it.
 fn view_switch(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
     const H: f32 = 24.0;
-    let c = app.chrome;
+    let c = app.rail_chrome;
     let current = app.rail_view();
 
     ui.add_space(8.0);
@@ -1261,10 +1261,14 @@ fn view_switch(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
     let p = ui.painter_at(outer);
     p.rect_filled(
         track,
-        6.0,
-        Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+        c.corner(6.0, H),
+        c.well
+            .unwrap_or(Color32::from_rgba_unmultiplied(255, 255, 255, 10)),
     );
 
+    // A theme that fills or frames its selected tab fills this one too.
+    let solid = c.selected_ink().is_some();
+    let seg_round = c.corner(5.0, H - 4.0);
     let labels = ["categories", "repos"].map(|label| {
         ui.painter()
             .layout_no_wrap(label.into(), FontId::monospace(11.0), c.dim)
@@ -1287,11 +1291,19 @@ fn view_switch(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
         );
         let selected = current == view;
         if selected {
-            p.rect_filled(seg.shrink(2.0), 5.0, c.accent.gamma_multiply(0.20));
+            p.rect_filled(
+                seg.shrink(2.0),
+                seg_round,
+                if solid {
+                    c.accent
+                } else {
+                    c.accent.gamma_multiply(0.20)
+                },
+            );
         } else if resp.hovered() {
             p.rect_filled(
                 seg.shrink(2.0),
-                5.0,
+                seg_round,
                 Color32::from_rgba_unmultiplied(255, 255, 255, 12),
             );
         }
@@ -1300,7 +1312,9 @@ fn view_switch(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
             Align2::CENTER_CENTER,
             label,
             FontId::monospace(11.0),
-            if selected {
+            if selected && solid {
+                c.on_accent()
+            } else if selected {
                 c.accent
             } else if resp.hovered() {
                 c.fg
@@ -1361,7 +1375,7 @@ fn end_job_items(ui: &mut Ui, id: &str, stopping: bool, actions: &mut Vec<Action
 /// keep), instead of turning up under a category.
 fn jobs_section(app: &mut App, ui: &mut Ui, dim: Color32, fg: Color32, actions: &mut Vec<Action>) {
     use giverny_claude::jobs::JobState;
-    let c = app.chrome;
+    let c = app.rail_chrome;
     let tabs: Vec<RowData> = app
         .ws
         .tabs
@@ -1606,7 +1620,7 @@ fn category_header(
     dim: Color32,
     actions: &mut Vec<Action>,
 ) -> Rect {
-    let c = app.chrome;
+    let c = app.rail_chrome;
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, HEADER_H), Sense::click_and_drag());
     let p = ui.painter_at(rect);
@@ -1916,7 +1930,7 @@ const HEADER_DOT_R: f32 = 3.5;
 /// so the row previews what a click makes. Lower case, unlike the names
 /// above it: it is an offer, not a category.
 fn new_category_row(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
-    let c = app.chrome;
+    let c = app.rail_chrome;
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), HEADER_H), Sense::click());
     let p = ui.painter_at(rect);
@@ -1926,7 +1940,7 @@ fn new_category_row(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
     if hovered {
         p.rect_filled(
             rect.shrink2(Vec2::new(4.0, 1.0)),
-            4.0,
+            c.corner(4.0, rect.height() - 2.0),
             Color32::from_rgba_unmultiplied(255, 255, 255, 8),
         );
         ui.output_mut(|o| o.cursor_icon = CursorIcon::PointingHand);
@@ -2293,11 +2307,12 @@ fn draw_mark(
     dot: Pos2,
     badge: Option<Pos2>,
     row: &RowData,
+    color: Color32,
     dim: Color32,
 ) {
     let time = anim_time();
     let mark = Mark::of(row);
-    let color = mark.color(row.color, dim);
+    let color = mark.color(color, dim);
     match mark {
         // Off, a working tab's spinner is not drawn, the only state left
         // blank (a calm ring holds still, full size). The title stays
@@ -2364,9 +2379,9 @@ fn badge_beside(dot: Pos2) -> Pos2 {
 /// A command the agent runs (giverny#510), a Bash call mid-turn or a
 /// background shell: a plain shell's breathing square at `at`, whatever
 /// the mark says. Nothing for a row that runs none ([`runs_command`]).
-fn command_square(ui: &Ui, p: &egui::Painter, rect: Rect, at: Pos2, row: &RowData) {
+fn command_square(ui: &Ui, p: &egui::Painter, rect: Rect, at: Pos2, row: &RowData, color: Color32) {
     if runs_command(row) {
-        breathing_square(ui, p, rect, at, row.color);
+        breathing_square(ui, p, rect, at, color);
     }
 }
 
@@ -2386,13 +2401,20 @@ pub fn pane_mark(
     command: Pos2,
     tab: TabId,
     badged: bool,
+    c: &crate::chrome::Chrome,
 ) {
     let Some(row) = pane_row(app, tab) else {
         return;
     };
+    // In the colours of where it is drawn, the rail's or the header's.
+    let color = app
+        .ws
+        .tab(tab)
+        .and_then(|t| app.ws.category(t.category))
+        .map_or(c.dim, |cat| c.category(cat.color_index));
     let badge = badged.then(|| badge_beside(dot));
-    draw_mark(app, ui, p, rect, dot, badge, &row, app.chrome.dim);
-    command_square(ui, p, rect, command, &row);
+    draw_mark(app, ui, p, rect, dot, badge, &row, color, c.dim);
+    command_square(ui, p, rect, command, &row, color);
 }
 
 /// One terminal's own row, as the rail would draw it alone.
@@ -2401,8 +2423,8 @@ fn pane_row(app: &App, tab: TabId) -> Option<RowData> {
     let color = app
         .ws
         .category(t.category)
-        .map(|c| app.chrome.category(c.color_index))
-        .unwrap_or(app.chrome.dim);
+        .map(|c| app.rail_chrome.category(c.color_index))
+        .unwrap_or(app.rail_chrome.dim);
     Some(row_data(app, t, color, None))
 }
 
@@ -2451,7 +2473,7 @@ fn tab_row(
     dim: Color32,
     actions: &mut Vec<Action>,
 ) -> Rect {
-    let c = app.chrome;
+    let c = app.rail_chrome;
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, ROW_H), Sense::click_and_drag());
     // A row titled after its session's place keeps Claude's own title, what
@@ -2464,6 +2486,9 @@ fn tab_row(
     // Geometry-based hover: `resp.hovered()` flickers when the close button
     // overlays the row in the hit-test stack.
     let hovered = ui.rect_contains_pointer(rect);
+    // The part of the row that is ever filled.
+    let body = rect.shrink2(Vec2::new(4.0, 1.0));
+    let round = c.corner(4.0, body.height());
     // Remembered for file drags, which are tracked outside egui and so have
     // to hit-test themselves.
     app.row_rects.push((rect, row.id));
@@ -2471,37 +2496,31 @@ fn tab_row(
     // A file drag aimed at this row: say so before the drop, since the drop
     // types into whichever tab is under the pointer.
     if app.drag_hover.is_some_and(|p| rect.contains(p)) {
-        p.rect_filled(
-            rect.shrink2(Vec2::new(4.0, 1.0)),
-            4.0,
-            c.accent.gamma_multiply(0.22),
-        );
+        p.rect_filled(body, round, c.accent.gamma_multiply(0.22));
         p.rect_stroke(
-            rect.shrink2(Vec2::new(4.0, 1.0)),
-            4.0,
+            body,
+            round,
             Stroke::new(1.0, c.accent),
             egui::StrokeKind::Inside,
         );
     }
 
     if row.active {
-        p.rect_filled(
-            rect.shrink2(Vec2::new(4.0, 1.0)),
-            4.0,
-            row.color.gamma_multiply(0.16),
-        );
-        p.rect_filled(
-            Rect::from_min_size(rect.min + Vec2::new(4.0, 1.0), Vec2::new(3.0, ROW_H - 2.0)),
-            2.0,
-            row.color,
-        );
+        c.paint_selected(&p, body, row.color);
     } else if hovered {
         p.rect_filled(
-            rect.shrink2(Vec2::new(4.0, 1.0)),
-            4.0,
+            body,
+            round,
             Color32::from_rgba_unmultiplied(255, 255, 255, 8),
         );
     }
+
+    // What is written on a selected row that has a fill of its own.
+    let (mark, fg, dim) = match c.selected_ink() {
+        Some(ink) if row.active => ink,
+        _ => (row.color, fg, dim),
+    };
+    let figures = if row.active { c.on_selected() } else { c };
 
     // Status mark (see [`Mark`]): Claude state wins over the plain shell square.
     //
@@ -2523,7 +2542,7 @@ fn tab_row(
         Some(_) => Pos2::new(dot.x - BADGE_OFFSET, rect.min.y + 29.0),
         None => badge_beside(dot),
     };
-    draw_mark(app, ui, &p, rect, dot, Some(badge), row, dim);
+    draw_mark(app, ui, &p, rect, dot, Some(badge), row, mark, dim);
     // A split folds out to its terminals, left of its mark.
     if let Some(gid) = group {
         let open = app.unfolded.contains(&gid);
@@ -2560,7 +2579,7 @@ fn tab_row(
     }
     // A command the agent runs (giverny#510): on the second line under the
     // mark, left of the path.
-    command_square(ui, &p, rect, Pos2::new(dot.x, rect.min.y + 29.0), row);
+    command_square(ui, &p, rect, Pos2::new(dot.x, rect.min.y + 29.0), row, mark);
 
     // Inline rename?
     let here = app.overlay_here();
@@ -2602,9 +2621,9 @@ fn tab_row(
     let figures_w = row.used.as_ref().map_or(0.0, readout_width);
     if let Some(u) = &row.used {
         if hovered {
-            sub_end = readout_inline(&p, rect.max.x - 8.0, sub_y, u, c) - 6.0;
+            sub_end = readout_inline(&p, rect.max.x - 8.0, sub_y, u, figures) - 6.0;
         } else {
-            readout(&p, rect.max.x - 8.0, [rect.min.y + 13.0, sub_y], u, c);
+            readout(&p, rect.max.x - 8.0, [rect.min.y + 13.0, sub_y], u, figures);
         }
     }
 
@@ -2697,7 +2716,9 @@ fn tab_row(
             &p,
             close_rect.center(),
             13.0,
-            if close.hovered() {
+            if close.hovered() && row.active && c.selected_ink().is_some() {
+                fg
+            } else if close.hovered() {
                 Color32::from_rgb(0xd9, 0x7f, 0x70)
             } else {
                 dim
@@ -2833,11 +2854,7 @@ fn tab_row(
     }
     // The dragged row dims in place; the drop indicator shows where it lands.
     if app.dragging == Some(row.id) && !app.dragging_one {
-        p.rect_filled(
-            rect.shrink2(Vec2::new(4.0, 1.0)),
-            4.0,
-            Color32::from_rgba_unmultiplied(0, 0, 0, 90),
-        );
+        p.rect_filled(body, round, Color32::from_rgba_unmultiplied(0, 0, 0, 90));
     }
     rect
 }
@@ -2853,6 +2870,7 @@ fn member_row(
     fg: Color32,
     actions: &mut Vec<Action>,
 ) -> Rect {
+    let c = app.rail_chrome;
     let width = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, MEMBER_H), Sense::click_and_drag());
     app.row_rects.push((rect, tab));
@@ -2872,7 +2890,7 @@ fn member_row(
     if hovered {
         p.rect_filled(
             rect.shrink2(Vec2::new(4.0, 1.0)),
-            4.0,
+            c.corner(4.0, rect.height() - 2.0),
             Color32::from_rgba_unmultiplied(255, 255, 255, 8),
         );
         ui.output_mut(|o| o.cursor_icon = CursorIcon::Grab);
@@ -2884,13 +2902,13 @@ fn member_row(
     let own = pane_row(app, tab);
     let mut right = rect.max.x - 8.0;
     if let Some(u) = own.as_ref().and_then(|r| r.used.as_ref()) {
-        right = readout_inline(&p, right, rect.center().y, u, app.chrome) - 6.0;
+        right = readout_inline(&p, right, rect.center().y, u, c) - 6.0;
     }
     let command_at = Pos2::new(right - 4.0, rect.center().y);
     if own.as_ref().is_some_and(runs_command) {
         right -= 14.0;
     }
-    pane_mark(app, ui, &p, rect, dot, command_at, tab, true);
+    pane_mark(app, ui, &p, rect, dot, command_at, tab, true, &c);
     let title = own.map(|r| r.title).unwrap_or_default();
     let budget = ((right - (rect.min.x + 64.0)) / 6.8).max(4.0) as usize;
     p.text(
@@ -2911,7 +2929,7 @@ fn member_row(
     if app.dragging == Some(tab) {
         p.rect_filled(
             rect.shrink2(Vec2::new(4.0, 1.0)),
-            4.0,
+            c.corner(4.0, rect.height() - 2.0),
             Color32::from_rgba_unmultiplied(0, 0, 0, 90),
         );
     }
@@ -2962,7 +2980,7 @@ fn wslg_banner(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
     let Some([fix, fix_admin]) = app.wslg_slow else {
         return;
     };
-    let c = app.chrome;
+    let c = app.rail_chrome;
     ui.add_space(4.0);
     egui::Frame::NONE
         .stroke(Stroke::new(1.0, c.poppy))
@@ -3045,7 +3063,7 @@ fn wslg_fix_command(ui: &mut Ui, c: &crate::chrome::Chrome, command: &str, id: &
 /// small text, and it went unseen for versions at a time. A release nobody
 /// installs is a release nobody has.
 fn update_banner(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
-    let c = app.chrome;
+    let c = app.rail_chrome;
     let version = app.update.as_ref().map(|u| u.version.as_str());
     // The installer has already replaced the binary: the only thing left is
     // handing over to it, and that offer outlives any dismissal. It breathes
@@ -3168,7 +3186,7 @@ fn hooks_banner(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
     if app.claude.profiles.is_empty() {
         return;
     }
-    let c = app.chrome;
+    let c = app.rail_chrome;
     // Another Giverny took the hooks, or holds them still (giverny#547):
     // said here, beside the relay's own trouble, and taken back only on a
     // click.
@@ -3272,7 +3290,7 @@ fn codex_accounts(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
     if !app.cfg.codex.enabled {
         return;
     }
-    let c = app.chrome;
+    let c = app.rail_chrome;
     let now = jiff::Timestamp::now();
     for account in &app.codex.accounts {
         ui.add_space(3.0);
@@ -3391,7 +3409,7 @@ fn codex_accounts(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
 /// categories/repos row, drawn like the accounts refresh button. Tinted in
 /// the accent while settings are open.
 fn settings_button(app: &App, ui: &mut Ui, rect: Rect, actions: &mut Vec<Action>) {
-    let c = app.chrome;
+    let c = app.rail_chrome;
     let response = ui
         .interact(rect, ui.scope_id().with("rail-settings"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
@@ -3413,9 +3431,9 @@ fn settings_button(app: &App, ui: &mut Ui, rect: Rect, actions: &mut Vec<Action>
     let p = ui.painter_at(rect.expand(1.0));
     p.rect(
         rect,
-        6.0,
+        c.corner(6.0, rect.height()),
         fill,
-        Stroke::new(1.0, stroke),
+        Stroke::new(c.form.line, stroke),
         egui::StrokeKind::Inside,
     );
     // Centred by its ink: the glyph is small in its line box and sits low.
@@ -3430,7 +3448,7 @@ fn settings_button(app: &App, ui: &mut Ui, rect: Rect, actions: &mut Vec<Action>
 
 /// Returns where the line over the load row goes, when there is one.
 fn usage_panel(app: &App, ui: &mut Ui, dim: Color32, actions: &mut Vec<Action>) -> Option<f32> {
-    let c = app.chrome;
+    let c = app.rail_chrome;
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.add_space(6.0);
@@ -3460,7 +3478,7 @@ fn usage_panel(app: &App, ui: &mut Ui, dim: Color32, actions: &mut Vec<Action>) 
         let fill = Color32::from_rgba_unmultiplied(255, 255, 255, if hovered { 22 } else { 10 });
         let stroke = c.dim.gamma_multiply(if hovered { 0.6 } else { 0.35 });
         let p = ui.painter();
-        p.rect(rect, 4.0, fill, Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
+        p.rect(rect, c.corner(4.0, rect.height()), fill, Stroke::new(c.form.line, stroke), egui::StrokeKind::Inside);
         p.galley(rect.center() - galley.size() / 2.0, galley, c.fg);
         let refresh = refresh.on_hover_cursor(CursorIcon::PointingHand);
         if spinning {
@@ -3498,7 +3516,7 @@ fn usage_panel(app: &App, ui: &mut Ui, dim: Color32, actions: &mut Vec<Action>) 
         return None;
     }
     let r = app.use_now.clone()?;
-    Some(sessions_load_row(ui, &r, app.chrome))
+    Some(sessions_load_row(ui, &r, app.rail_chrome))
 }
 
 /// A rotated label interrupts the left category line; its height comes from
@@ -3553,7 +3571,7 @@ fn provider_accounts(
 }
 
 fn claude_accounts(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
-    let c = app.chrome;
+    let c = app.rail_chrome;
     let dim = c.dim;
     let fg = c.fg;
     if !app.claude.accounts.is_empty() && !app.claude.statusline_on() {
@@ -3733,19 +3751,20 @@ fn usage_bar(
     );
     // Track + fill.
     let track = Rect::from_min_max(
-        Pos2::new(rect.min.x + 58.0, rect.center().y - 3.0),
-        Pos2::new(rect.max.x - 74.0, rect.center().y + 3.0),
+        Pos2::new(rect.min.x + 58.0, rect.center().y - c.form.meter / 2.0),
+        Pos2::new(rect.max.x - 74.0, rect.center().y + c.form.meter / 2.0),
     );
+    let round = c.corner(3.0, c.form.meter);
     if track.width() > 10.0 {
         p.rect_filled(
             track,
-            3.0,
+            round,
             Color32::from_rgba_unmultiplied(255, 255, 255, 14),
         );
         let mut fill = track;
         fill.set_right(track.min.x + track.width() * (pct as f32 / 100.0));
         if fill.width() > 0.5 {
-            p.rect_filled(fill, 3.0, color);
+            p.rect_filled(fill, round, color);
         }
     }
     // Numbers. A leading dot marks a value pushed live by the statusline.

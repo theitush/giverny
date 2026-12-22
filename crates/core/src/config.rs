@@ -538,6 +538,8 @@ pub struct FontConfig {
 pub struct ThemeConfig {
     /// Built-in theme name: `monet-dark`, `monet-light`, `ink`.
     pub name: String,
+    /// Draw the texture a theme has behind its text.
+    pub texture: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -723,6 +725,7 @@ impl Default for ThemeConfig {
     fn default() -> Self {
         ThemeConfig {
             name: "monet-dark".into(),
+            texture: true,
         }
     }
 }

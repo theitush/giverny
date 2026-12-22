@@ -1,5 +1,29 @@
 # Changelog
 
+## v1.10.0 — 2026-12-22
+
+- **New theme: infrared-two.** A crimson terminal beside a petrol-blue
+  rail, with rounded rows and a pink selected tab.
+- **Themes do more than colours.** They can colour the rail and Claude Code's
+  diffs, draw a gradient or pattern behind the text, and change corners and
+  the selected tab. Synthwave gets a neon horizon, a darker rail and a
+  framed tab; phosphor gets faint scanlines; workbench gets square corners
+  and a solid orange tab; several others get diffs in their own colours.
+  `theme.texture = false` turns the backgrounds off.
+- **Easier to read.** Red in gruvbox, gray in tokyo-night and nord, and the
+  selected option in settings.
+- **Settings fit a small window.** Text wraps instead of being cut, and in a
+  narrow window each control goes under its label. Settings now opens from
+  a gear at the top of the rail.
+- **Image previews.** Hold Ctrl over a path to a PNG, JPEG, GIF or WebP
+  file, such as a screenshot Claude just saved, and the image shows beside
+  it with its size. A tab running ssh, mosh or a container shell shows no
+  preview, since the path is probably on the other machine.
+- **Cut a draft from Claude's input.** While Claude is idle, a scissors
+  button at the right end of its input line copies what you typed and
+  clears it. Up brings the draft back. A paste in the draft is copied as
+  its `[Pasted text]` tag.
+
 ## v1.9.0 — 2026-12-08
 
 - **Parked tabs free memory.** An idle Claude Code or Codex holds a few

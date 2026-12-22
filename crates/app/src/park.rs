@@ -412,7 +412,7 @@ fn show_in(
             let painter = ui.painter_at(screen);
             // As see-through as a live terminal: a solid fill would read as
             // a black hole next to the others.
-            painter.rect_filled(screen, 0.0, see_through(shared.theme.bg, shared.opacity));
+            shared.paint_ground(&painter, screen, shared.theme.bg);
             painter.text(
                 screen.center(),
                 Align2::CENTER_CENTER,

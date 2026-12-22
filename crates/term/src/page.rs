@@ -24,7 +24,6 @@ use egui::epaint::Mesh;
 use egui::{Color32, CursorIcon, PointerButton, Rect, Response, Sense, Shape, Ui, Vec2};
 
 use crate::render::mesh::{self, BuildParams, Snapshot};
-use crate::render::opacity::see_through;
 use crate::render::theme::Theme;
 use crate::widget::{RenderShared, RowMarks, cell_at, paint_row_button, row_button};
 
@@ -224,7 +223,7 @@ impl Page {
         }
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, see_through(bg, shared.opacity));
+        shared.paint_ground(&painter, rect, bg);
         if let Some(c) = &self.cached {
             for mesh in &c.meshes {
                 if !mesh.vertices.is_empty() {
