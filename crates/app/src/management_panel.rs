@@ -3790,7 +3790,7 @@ fn kind_word(line: &Line) -> &'static str {
 /// A stage's colour on the pane's ground `bg`, `fg` being its text's. The
 /// tints were picked on near-black and near-white; on a ground that is a
 /// colour itself (infrared-two's crimson, workbench's blue) each goes toward
-/// the text until it reads.
+/// the text until it reads. Elsewhere only a tint all but lost is moved.
 fn stage_color(s: Stage, bg: Color32, fg: Color32) -> Color32 {
     let tint = match s {
         Stage::Running => RUNNING,
@@ -3801,12 +3801,10 @@ fn stage_color(s: Stage, bg: Color32, fg: Color32) -> Color32 {
         bg.r().min(bg.g()).min(bg.b()),
         bg.r().max(bg.g()).max(bg.b()),
     );
-    if hi - lo <= 30 {
-        return tint;
-    }
+    let need = if hi - lo > 30 { 5.5 } else { 3.0 };
     (0..=10)
         .map(|i| crate::chrome::mix(tint, fg, i as f32 / 10.0))
-        .find(|c| crate::chrome::contrast(*c, bg) >= 5.5)
+        .find(|c| crate::chrome::contrast(*c, bg) >= need)
         .unwrap_or(fg)
 }
 
@@ -5125,7 +5123,7 @@ mod tests {
             let t = Theme::by_name(name);
             for s in [Stage::Running, Stage::Planned, Stage::Done] {
                 let c = crate::chrome::contrast(stage_color(s, t.bg, t.fg), t.bg);
-                assert!(c >= 2.9, "{name}: {s:?} is {c}");
+                assert!(c >= 3.0, "{name}: {s:?} is {c}");
             }
         }
         let ink = Theme::ink();
