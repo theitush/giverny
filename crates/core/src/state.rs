@@ -86,6 +86,32 @@ pub struct Layout {
     /// The rail folded away (Ctrl+Shift+B), leaving only terminals.
     #[serde(default)]
     pub rail_hidden: bool,
+    /// The management panel's columns as dragged (giverny#573).
+    #[serde(default)]
+    pub pane_widths: PaneWidths,
+}
+
+/// The management panel's column widths the user dragged, in characters;
+/// `None` for a column left to size itself. Kept here and not in
+/// `config.toml`, where an older Giverny drops the whole file over a key it
+/// does not know. TASK's title has none: it takes the room the others leave.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaneWidths {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub now: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<u16>,
 }
 
 /// What the rail groups tabs by.
@@ -350,6 +376,10 @@ mod tests {
                 work_area: Some([0.0, 0.0, 2880.0, 1716.0]),
                 settings_section: Some("keys".into()),
                 rail_hidden: true,
+                pane_widths: PaneWidths {
+                    now: Some(40),
+                    ..PaneWidths::default()
+                },
             },
             windows: vec![WindowSave {
                 focus: crate::tabs::Focus {
