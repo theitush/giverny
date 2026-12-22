@@ -19,7 +19,7 @@
 //! call with its pid and its own start, once it has outlived the call that
 //! started it by [`SETTLE_MS`] (one on its way out never flashes). Rows,
 //! checks and the pane opening then work as for any background call. It
-//! comes off when its process ends.
+//! turns Done when its process ends (giverny#566).
 //!
 //! **Whose it is.** The call it was born during and whose text names it
 //! ([`owner`]): the same text, for a subshell still carrying Claude Code's
@@ -39,7 +39,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::bash_guard::{self, base};
-use crate::calls::{self, Call, Ended};
+use crate::calls::{self, Call, Ended, Off};
 use crate::escapes::Env;
 use crate::session_use::Proc;
 
@@ -258,7 +258,12 @@ impl Watch {
         };
         for t in &gone {
             if let State::Row(id) = &t.state {
-                calls::release(feeds, &t.session, id, Some(now));
+                // What it leaves running is that command still.
+                let off = match roots.iter().any(|r| t.members.contains(r)) {
+                    true => Off::RunsOn(now),
+                    false => Off::Ended(now),
+                };
+                calls::release(feeds, &t.session, id, off);
             }
         }
         for &(pid, start) in &roots {
@@ -389,7 +394,7 @@ impl Watch {
                 .entry(t.session.clone())
                 .or_insert_with(|| held_pids(feeds, &t.session));
             if t.members.iter().any(|(p, _)| on_row.contains(p)) {
-                calls::release(feeds, &t.session, id, None);
+                calls::release(feeds, &t.session, id, Off::Held);
                 t.state = State::Passed;
             }
         }
@@ -422,7 +427,7 @@ impl Watch {
                 let Some(key) = key.filter(|k| alive(k)) else {
                     // It ended while no one looked.
                     let end = calls::ended_at(c, now);
-                    calls::release(feeds, &session, &c.id, Some(end));
+                    calls::release(feeds, &session, &c.id, Off::Ended(end));
                     continue;
                 };
                 let seen = Seen {
@@ -882,7 +887,7 @@ mod tests {
 
     /// `nohup python sim.py &` by a subagent: no row while its call is just
     /// over, then one with the call's title and agent, the process's clock
-    /// and log; it goes when the process does, its time the next estimate.
+    /// and log; it is Done when the process ends, its time the next estimate.
     #[test]
     fn a_detached_command_gets_its_calls_row_until_it_ends() {
         let mut r = Rig::new("row");
@@ -930,7 +935,13 @@ mod tests {
         r.m.end(20);
         r.m.end(21);
         assert!(r.tick(60 * S).is_empty());
-        assert!(r.rows(60 * S).is_empty());
+        // Done, under the agent still (giverny#566).
+        let done = r.rows(60 * S);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].stage, Some(crate::feed::Stage::Done));
+        assert_eq!(done[0].ended_ms, Some(T0 + 60 * S));
+        assert_eq!(done[0].cmd_agent.as_deref(), Some("a1"));
+        assert_eq!(done[0].log.as_deref(), Some(Path::new(&l)));
         assert_eq!(calls::estimate(&r.feeds, Some("/w"), cmd), Some(59));
     }
 
@@ -1091,6 +1102,7 @@ mod tests {
         let c = r.calls("s1");
         assert_eq!(c.len(), 1);
         assert_eq!((c[0].pid, c[0].agent.as_deref()), (Some(21), Some("a1")));
+        assert_eq!(r.rows(16 * S).len(), 1, "one command: no Done row yet");
 
         r.w = Watch::default();
         let t = r.tick(20 * S);
@@ -1101,6 +1113,9 @@ mod tests {
         r.m.end(21);
         assert!(r.tick(30 * S).is_empty());
         assert!(r.calls("s1").is_empty());
+        let done = r.rows(30 * S);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].stage, Some(crate::feed::Stage::Done));
     }
 
     /// Another app's tab (its own feed dir) is that app's to show.

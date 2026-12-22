@@ -908,6 +908,11 @@ pub fn with_live(mut feed: Feed, sessions: &[&str], live: &[TaskLive]) -> Feed {
 pub const CMD_FINISHED: &str = "command finished";
 pub const CMD_FAILED: &str = "command failed";
 
+/// How a call's row ended (giverny#566, its `landing`): its exit not known,
+/// and one that failed or was stopped.
+const ENDED: &str = giverny_claude::calls::How::Ended.word();
+const UNHEARD: &str = giverny_claude::calls::How::Unheard.word();
+
 /// How long what [`with_cmds`] read of the `run` commands stands.
 const CMDS_EVERY: Duration = Duration::from_secs(1);
 
@@ -959,11 +964,26 @@ pub fn with_cmds(mut feed: Feed, sessions: &[&str], now_ms: u64) -> Feed {
             });
         }
         // A Bash call's row (giverny#562): its shell, else its record.
+        // One whose shell is gone is Done at once, at its output's last
+        // write, before the hook next sweeps it (giverny#566).
         if row.call {
+            if row.stage() == Stage::Done {
+                continue;
+            }
             row.cmd_running = match &row.cmd {
                 Some(_) => cmd_alive,
                 None => row.call_until_ms.is_some_and(|u| now_ms < u),
             };
+            if let Some(c) = row.cmd.as_ref().filter(|_| !row.cmd_running) {
+                let seen = *gone.entry((row.key.clone(), c.pid)).or_insert(now_ms);
+                let wrote = row.log.as_deref().and_then(log_written_ms);
+                row.stage = Some(Stage::Done);
+                row.ended_ms = Some(wrote.unwrap_or(seen).min(seen));
+                row.cmd_ended_ms = row.ended_ms;
+                row.live = None;
+                row.landing = Some(ENDED.to_string());
+                row.running_cmd = None;
+            }
             continue;
         }
         if row.cmd_running {
@@ -984,9 +1004,12 @@ pub fn with_cmds(mut feed: Feed, sessions: &[&str], now_ms: u64) -> Feed {
                 .filter(|&end| end >= since),
         };
     }
-    // A call's row goes with its command: it never stands Finished, to be
-    // landed (giverny#562).
-    feed.rows.retain(|r| !r.call || r.cmd_running);
+    // A call's row is Running while its command runs, then Done
+    // (giverny#566); it never stands Finished, to be landed (giverny#562).
+    // A foreground call past its record's time goes: the hook keeps it
+    // Done when it hears.
+    feed.rows
+        .retain(|r| !r.call || r.cmd_running || r.stage() == Stage::Done);
     feed
 }
 
@@ -1066,6 +1089,10 @@ pub fn run_head(f: &FeedRow, now_ms: u64, tz: &jiff::tz::TimeZone) -> Vec<String
         let usage = usage.filter(|_| f.run.is_some() || f.cmd.is_none());
         if let Some(x) = usage.and_then(|u| u.last_exit) {
             end.push(format!("exit {x}"));
+        }
+        // A call says how it ended, when that is known (giverny#566).
+        if let Some(how) = f.landing.as_deref().filter(|h| f.call && *h != ENDED) {
+            end.push(how.to_string());
         }
         let took = usage
             .and_then(|u| u.last_wall_ms)
@@ -2169,7 +2196,8 @@ fn cmd_finished(row: &PaneRow<'_, SubagentRow>) -> bool {
 /// A Cmd row whose run went wrong, as the pane already says it did: killed
 /// with its session ([`killed`]), its memory cap's kill still news (the
 /// lease cell in the warning colour), or its last run ended non-zero
-/// ([`CMD_FAILED`], the hover's `exit …`).
+/// ([`CMD_FAILED`], the hover's `exit …`), or a call that failed or was
+/// stopped (giverny#566).
 fn cmd_failed(row: &PaneRow<'_, SubagentRow>) -> bool {
     let Some(f) = row.feed else {
         return false;
@@ -2177,6 +2205,7 @@ fn cmd_failed(row: &PaneRow<'_, SubagentRow>) -> bool {
     killed(row)
         || f.usage.as_ref().is_some_and(|u| u.oom_open)
         || (!f.own_command_runs() && cmd_how(f) == CMD_FAILED)
+        || (f.call && f.landing.as_deref() == Some(UNHEARD))
 }
 
 /// A row with agents under it, in its hover: how many, how many run, and
@@ -3801,7 +3830,8 @@ pub fn show(
     );
     // Only when subagents are involved, or for a manager (giverny#357): a
     // feed row alone opens nothing, save one its own command keeps Running
-    // (giverny#560), known once the commands are looked for below.
+    // (giverny#560), known once the commands are looked for below, or a
+    // call of its session's, which stays Done (giverny#566).
     let opens = feed::opens(!tracker.is_empty(), view.manager);
     if !opens && !view.feed_now.as_ref().is_some_and(feed::may_run_own) {
         return (None, None);
@@ -3856,7 +3886,13 @@ pub fn show(
         sessions.extend(f.aliases.iter().map(String::as_str));
         sessions.extend(tracker.session_id.as_deref());
         sessions.extend(tracker.aliases.iter().map(String::as_str));
-        with_cmds(f.clone(), &sessions, now)
+        let f = with_cmds(f.clone(), &sessions, now);
+        // A call found ended just now is Done before the hook says so: a
+        // clear since then takes it too (giverny#566).
+        match tracker.done_cleared_ms {
+            Some(c) => f.without_done_by(c),
+            None => f,
+        }
     });
     let feed = commanded.as_ref().or(feed);
     if !opens && !feed.is_some_and(feed::runs_own) {
@@ -3931,7 +3967,7 @@ pub fn show(
     let max_h = (ui.available_height() * 0.5).max(row_h * 3.0);
     let fit = want.clamp(min_h, max_h);
     let id = egui::Id::unique(("management_panel", tab));
-    follow_rows(ui.ctx(), id, &mut view.fit, fit);
+    follow_rows(ui, id, &mut view.fit, fit);
 
     let mut clicked = None;
     egui::Panel::bottom(id)
@@ -3952,34 +3988,32 @@ pub fn show(
             let outer = ui;
             let mut inner = outer.new_child(egui::UiBuilder::new().max_rect(grid));
             let ui = &mut inner;
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let drew = draw_table(
-                        ui,
-                        id.with("rows"),
-                        &table,
-                        &panel.columns,
-                        viewed,
-                        flash,
-                        animate,
-                        chrome,
-                        shared,
-                        cell,
-                        row_h,
-                        cols,
-                        &mut view.sel,
-                    );
-                    clicked = drew.clicked;
-                    view.hover = drew.hover;
-                    if let Some(f) = drew.fold {
-                        f.toggle(&mut view.folds);
-                        ui.ctx().request_repaint();
-                    }
-                    view.clicks = table.lines.iter().map(|l| l.click.clone()).collect();
-                    view.rows_at = drew.rects;
-                    view.cell_w = cell.x.max(1.0);
-                });
+            rows_scroll().show(ui, |ui| {
+                let drew = draw_table(
+                    ui,
+                    id.with("rows"),
+                    &table,
+                    &panel.columns,
+                    viewed,
+                    flash,
+                    animate,
+                    chrome,
+                    shared,
+                    cell,
+                    row_h,
+                    cols,
+                    &mut view.sel,
+                );
+                clicked = drew.clicked;
+                view.hover = drew.hover;
+                if let Some(f) = drew.fold {
+                    f.toggle(&mut view.folds);
+                    ui.ctx().request_repaint();
+                }
+                view.clicks = table.lines.iter().map(|l| l.click.clone()).collect();
+                view.rows_at = drew.rects;
+                view.cell_w = cell.x.max(1.0);
+            });
             outer.advance_cursor_after_rect(inner.min_rect());
         });
     (clicked, header_line)
@@ -4005,12 +4039,30 @@ fn pane_height(rows: usize, row_h: f32, gap: f32, margin: f32) -> f32 {
     n * row_h + (n - 1.0).max(0.0) * gap + margin
 }
 
+/// The scroll area the rows are drawn in. No least height of its own:
+/// egui's 64 points made a pane of one or two rows taller than its rows, which
+/// [`follow_rows`] read as the user's drag, and it never grew again.
+fn rows_scroll() -> egui::ScrollArea {
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .min_scrolled_height(0.0)
+}
+
+/// Where egui keeps the state of a panel made with `salt` and shown in `ui`.
+fn panel_state_id(ui: &Ui, salt: egui::Id) -> egui::Id {
+    ui.scope_id().with_salt(egui::IdSalt::new(salt))
+}
+
 /// Keep the pane sized to its rows as they come and go, until the user
 /// drags it: egui remembers a panel's height and only reads `default_size`
 /// the first time, so a pane opened with three rows would stay three rows
 /// tall. `fit` is the height the pane last sized itself to; a stored
 /// height that differs from it is the user's, and from then on theirs.
-fn follow_rows(ctx: &egui::Context, id: egui::Id, fit: &mut Option<f32>, want: f32) {
+///
+/// `salt` is what the panel was made with; its height is kept under that and
+/// the `ui` it is shown in (egui 0.38, [`panel_state_id`]).
+fn follow_rows(ui: &Ui, salt: egui::Id, fit: &mut Option<f32>, want: f32) {
+    let (ctx, id) = (ui.ctx(), panel_state_id(ui, salt));
     let stored = egui::containers::panel::PanelState::load(ctx, id).map(|s| s.size().y);
     match (stored, *fit) {
         // First sight: default_size applies.
@@ -4947,7 +4999,8 @@ mod tests {
 
     /// Every run on the panel (giverny#562): a session's Bash call is a
     /// Running row while it runs, with its estimate, for a session that is
-    /// no manager and has no feed of its own, and goes with its command.
+    /// no manager and has no feed of its own, and Done when its command
+    /// ends (giverny#566).
     #[test]
     fn a_sessions_call_is_a_row_while_it_runs() {
         use giverny_claude::calls::{Call, row};
@@ -4998,13 +5051,189 @@ mod tests {
         // NOW is the command, without its estimate (giverny#564), after the
         // state word (giverny#571).
         assert_eq!(t.lines[0].now, "running · python sim.py");
-        // Its shell gone: the row goes, never Finished to land.
+        // Its shell gone: Done at once, never Finished to land.
         let ended = with_cmds(feed_of(&call(Some(4_194_400), true)), &[], T0);
-        assert!(ended.rows.is_empty());
+        let t = table(&ended);
+        assert_eq!(t.lines.len(), 1);
+        assert_eq!(t.lines[0].stage, Stage::Done);
+        assert_eq!(t.lines[0].id, "$ python·AbCd");
+        assert_eq!(t.lines[0].now, "ended");
+        // As the hook keeps it: Done, saying how it ended.
+        let mut kept = call(None, false);
+        kept.ended_ms = Some(T0);
+        kept.how = Some(giverny_claude::calls::How::Unheard);
+        let t = table(&with_cmds(feed_of(&kept), &[], T0 + 60_000));
+        assert_eq!(t.lines.len(), 1);
+        assert_eq!(t.lines[0].stage, Stage::Done);
+        assert_eq!(t.lines[0].now, "failed or stopped");
+        assert_eq!(t.lines[0].elapsed, "1:00", "its start to its end");
         // A foreground call runs while its record says so.
         let fg = with_cmds(feed_of(&call(None, false)), &[], T0);
         assert_eq!(table(&fg).lines.len(), 1);
         assert_eq!(table(&fg).lines[0].now, "running · python sim.py");
+    }
+
+    /// The pane grows as rows come (giverny#566: ended ones stay), at a
+    /// fractional scale too, until the user drags it.
+    #[test]
+    fn the_pane_follows_its_rows() {
+        use crate::test_frame::RunFrame as _;
+        for ppp in [1.0, 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+            let id = egui::Id::unique("rows");
+            let mut fit = None;
+            let mut kept = id;
+            for rows in [1usize, 2, 3, 5, 6, 4] {
+                let want = pane_height(rows, 17.3, 3.0, 10.0);
+                for _ in 0..3 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(900.0, 700.0),
+                        )),
+                        ..Default::default()
+                    };
+                    let _ = ctx.run_frame(input, |ui| {
+                        kept = panel_state_id(ui, id);
+                        follow_rows(ui, id, &mut fit, want);
+                        egui::Panel::bottom(id)
+                            .resizable(true)
+                            .default_size(want)
+                            .size_range(20.0..=350.0)
+                            .frame(pane_frame(Color32::BLACK))
+                            .show(ui, |ui| {
+                                // As `show` lays the table out.
+                                let full = ui.available_rect_before_wrap();
+                                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(full));
+                                rows_scroll().show(&mut inner, |ui| {
+                                    ui.allocate_space(egui::vec2(50.0, want - 10.0));
+                                });
+                                ui.advance_cursor_after_rect(inner.min_rect());
+                            });
+                    });
+                }
+                let h = egui::containers::panel::PanelState::load(&ctx, kept)
+                    .map(|s| s.size().y)
+                    .unwrap_or_default();
+                assert!(
+                    (h - want).abs() <= 1.0,
+                    "{rows} rows at {ppp}: {h} for {want}"
+                );
+            }
+        }
+    }
+
+    /// giverny#566: an ended call stays as a Done Cmd row, the session's own
+    /// or a subagent's, and is nested, folded and filtered as any Cmd row:
+    /// one that failed shows under its folded agent and whatever
+    /// `cmd_rows` says. A plain session's pane stays open for them.
+    #[test]
+    fn ended_calls_are_done_rows_like_any_cmd_row() {
+        use giverny_claude::calls::{Call, How, row};
+        let rows = family(&[("w1", "running", 0, None)]);
+        let call = |id: &str, agent: Option<&str>, how: Option<How>| {
+            let mut r = row(
+                &Call {
+                    id: format!("toolu_{id}"),
+                    agent: agent.map(Into::into),
+                    cmd: "cd /p && make all # eta 2m".into(),
+                    title: Some(id.into()),
+                    cwd: Some("/p".into()),
+                    started_ms: T0 - 100_000,
+                    timeout_ms: 600_000,
+                    eta_s: Some(120),
+                    eta_given: true,
+                    ended_ms: how.map(|_| T0 - 40_000),
+                    how,
+                    ..Call::default()
+                },
+                T0,
+            )
+            .expect("shown");
+            r.cmd_running = how.is_none();
+            r
+        };
+        let f = Feed {
+            session: Some("s".into()),
+            rows: vec![
+                call("own runs", None, None),
+                call("own done", None, Some(How::Done)),
+                call("own bad", None, Some(How::Unheard)),
+                call("sub runs", Some("w1"), None),
+                call("sub done", Some("w1"), Some(How::Ended)),
+                call("sub bad", Some("w1"), Some(How::Unheard)),
+            ],
+            ..Feed::default()
+        };
+        let table = |cmds: CmdRows, folds: &Folds| {
+            build_with(
+                Some(&f),
+                &rows,
+                T0,
+                &Clock::plain(),
+                &Logs::new(),
+                DoneRows::All,
+                cmds,
+                Drawn::Agents,
+                folds,
+            )
+        };
+        let shown = |t: &Table| -> Vec<(String, usize)> {
+            let mut v: Vec<_> = t.lines.iter().map(|l| (l.title.clone(), l.depth)).collect();
+            v.sort();
+            v
+        };
+        let want = |v: &[(&str, usize)]| -> Vec<(String, usize)> {
+            v.iter().map(|(t, d)| (t.to_string(), *d)).collect()
+        };
+        let all = table(CmdRows::All, &Folds::new());
+        assert_eq!(
+            shown(&all),
+            want(&[
+                ("Work w1", 0),
+                ("own bad", 0),
+                ("own done", 0),
+                ("own runs", 0),
+                ("sub bad", 1),
+            ])
+        );
+        let open = table(CmdRows::All, &all_open(Some(&f), &rows));
+        assert_eq!(open.lines.len(), 7);
+        for l in open.lines.iter().filter(|l| l.title != "Work w1") {
+            assert_eq!(kind_word(l), "Cmd");
+            assert_eq!(l.depth, usize::from(l.title.starts_with("sub")));
+        }
+        let line = |title: &str| open.lines.iter().find(|l| l.title == title).unwrap();
+        let bad = line("own bad");
+        assert_eq!((bad.stage, bad.now.as_str()), (Stage::Done, UNHEARD));
+        assert_eq!((bad.elapsed.as_str(), bad.eta.as_str()), ("1:00", "(-1m)"));
+        // Its page says what ran and how it ended, log or none.
+        let head = bad.click.run_head.join("\n");
+        assert!(head.contains("make all"), "{head}");
+        assert!(head.contains("failed or stopped  ·  took 1:00"), "{head}");
+        assert_eq!(line("own done").now, "done");
+        assert_eq!(line("sub done").now, "ended");
+        let running = table(CmdRows::Running, &Folds::new());
+        assert_eq!(
+            shown(&running),
+            want(&[
+                ("Work w1", 0),
+                ("own bad", 0),
+                ("own runs", 0),
+                ("sub bad", 1)
+            ])
+        );
+        let hide = table(CmdRows::Hide, &Folds::new());
+        assert_eq!(
+            shown(&hide),
+            want(&[("Work w1", 0), ("own bad", 0), ("sub bad", 1)])
+        );
+        // No worker, no manager: a Done call alone keeps the pane.
+        let mut done = f.clone();
+        done.rows.retain(|r| r.title.as_deref() == Some("own done"));
+        assert!(feed::may_run_own(&done));
+        assert!(feed::runs_own(&with_cmds(done, &[], T0)));
     }
 
     /// A finished worker's row reads `landing`, not when its turn ended;

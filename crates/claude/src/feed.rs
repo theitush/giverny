@@ -452,6 +452,12 @@ impl FeedRow {
     pub fn own_command_runs(&self) -> bool {
         self.live.is_some() || self.cmd_running
     }
+
+    /// A session's call that ended, which stays as a Done row
+    /// (giverny#566).
+    pub fn call_done(&self) -> bool {
+        self.call && self.stage == Some(Stage::Done)
+    }
 }
 
 /// A parsed feed file.
@@ -1220,7 +1226,9 @@ impl Drawn {
         match self {
             Drawn::Every => true,
             _ if row.live.is_some() => true,
-            Drawn::Agents => row.feed.is_some_and(FeedRow::own_command_runs),
+            Drawn::Agents => row
+                .feed
+                .is_some_and(|f| f.own_command_runs() || f.call_done()),
             Drawn::Manager => row.stage == Stage::Planned || row.feed.is_some_and(FeedRow::is_run),
         }
     }
@@ -1235,20 +1243,24 @@ pub fn opens(has_agents: bool, manager: bool) -> bool {
 }
 
 /// May the feed open a pane by itself, though [`opens`] says no: one of its
-/// rows is Running and held by a command of its own (giverny#560). Cheap,
+/// rows is Running and held by a command of its own (giverny#560), or is a
+/// call of the session's that ended ([`FeedRow::call_done`]). Cheap,
 /// asked before the rows' commands are looked for; [`runs_own`] decides.
 pub fn may_run_own(feed: &Feed) -> bool {
     feed.rows
         .iter()
-        .any(|r| r.stage == Some(Stage::Running) && r.is_run())
+        .any(|r| r.call_done() || r.stage == Some(Stage::Running) && r.is_run())
 }
 
 /// Does a row's own command run now ([`FeedRow::own_command_runs`]): what
 /// opens the pane of a session that is no manager and has no subagent, and
-/// what it draws there ([`Drawn::Agents`], giverny#560). Asked of a feed
-/// whose rows' commands were looked for.
+/// what it draws there ([`Drawn::Agents`], giverny#560). A call of the
+/// session's that ended stays, Done, and keeps the pane open (giverny#566).
+/// Asked of a feed whose rows' commands were looked for.
 pub fn runs_own(feed: &Feed) -> bool {
-    feed.rows.iter().any(FeedRow::own_command_runs)
+    feed.rows
+        .iter()
+        .any(|r| r.own_command_runs() || r.call_done())
 }
 
 /// Merge the feed with the live rows.
