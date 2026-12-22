@@ -71,7 +71,9 @@
 //! system time of the command and every descendant it waited for. Both go
 //! on the task's feed row (`usage`), and from there into the history when
 //! the task lands, so a later `claim` can say what tasks like it peaked at.
-//! A command the memory cap killed is reported as such.
+//! A command the memory cap killed is reported as such. What a scope held
+//! over its life goes beside the ledger ([`run_use`], giverny#590), for a
+//! replay; nothing reads it yet.
 //!
 //! The exit code is the command's (128 + the signal when one killed it).
 //!
@@ -95,7 +97,7 @@ use giverny_core::limits::Mem;
 use serde_json::{Map, Value, json};
 
 use crate::manage::{self, Flags};
-use crate::{manage_history, resources, run_live, user_cap};
+use crate::{manage_history, resources, run_live, run_use, user_cap};
 
 /// How often a running command's session leases are beaten (the TTL is 20m).
 pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -399,6 +401,8 @@ pub struct Measured {
     /// `run` itself got this signal and stopped the command's scope
     /// (giverny#426); `exit` is then 128 + it.
     pub stopped_by: Option<i32>,
+    /// What its scope held over its life (giverny#590).
+    pub curve: Option<run_use::Curve>,
 }
 
 /// Knobs a test turns.
@@ -495,6 +499,7 @@ pub fn run_with(
         ),
     };
     let cores = limit.cpu_cores;
+    let started_ms = manage::now_ms();
     let held = {
         let cap = Cap {
             ram_mb: lease.ram_mb,
@@ -547,6 +552,32 @@ pub fn run_with(
         }
     }
     let (m, cap) = held?;
+    if let Some(c) = m.curve.as_ref().filter(|_| m.wall_ms >= run_use::MIN_MS) {
+        let rec = run_use::Record {
+            session: session.to_string(),
+            task: task.to_string(),
+            repo: lease.repo.clone(),
+            cmd: short_cmd(&flags.command),
+            started_ms,
+            wall_s: m.wall_ms / 1000,
+            exit: m.exit,
+            oom_kills: m.oom_kills,
+            ram_mb: lease.ram_mb,
+            counted_mb: resources::expected_within(
+                lease.peak_mb,
+                (cap.ram_mb > 0).then(|| high_mb(&cap)),
+                lease.ram_mb,
+                default_mb,
+            ),
+            peak_mb: m.peak_mb,
+            step_s: c.step.as_secs(),
+            held_mb: c.held_mb.clone(),
+            slice_mb: c.slice_mb.clone(),
+        };
+        if let Err(e) = run_use::append(&run_use::path(ledger), &rec, run_use::MAX_BYTES) {
+            say(task, &format!("could not record its memory over time: {e}"));
+        }
+    }
     let _ = resources::heartbeat(ledger, Some(dir), session, manage::now_ms(), ledger_cap);
     let recorded = manage::edit_row(dir, session, task, |row| {
         record_usage(row, &m, &cap, &flags.command, manage::now_ms())
@@ -1130,6 +1161,7 @@ fn execute(
         });
         #[cfg(unix)]
         let catching = (opts.ignore_signals && stop.is_some()).then(CatchSignals::new);
+        let sampler = run_use::Sampler::start(stats.clone(), run_use::EVERY);
         let w = spawn_wait(
             &mut c,
             "systemd-run",
@@ -1139,6 +1171,7 @@ fn execute(
             |_| (),
         )
         .map(|w| w.0);
+        let curve = sampler.finish();
         #[cfg(unix)]
         drop(catching);
         drop(live);
@@ -1177,6 +1210,7 @@ fn execute(
                 oom_kills: st.oom_kills,
                 capped: st.started,
                 held_mb: None,
+                curve,
             });
         }
         say(
@@ -1292,6 +1326,7 @@ fn execute(
         capped: held.is_some(),
         held_mb: held.map(|c| c.ram_mb),
         stopped_by,
+        curve: None,
     })
 }
 
@@ -1856,6 +1891,15 @@ fn alive(_: u32) -> bool {
 #[cfg(not(unix))]
 fn send(_: u32, _: i32) {}
 
+/// `cmd` on one line, at most 200 characters.
+fn short_cmd(cmd: &[String]) -> String {
+    let line = cmd.join(" ");
+    if line.chars().count() > 200 {
+        return line.chars().take(199).collect::<String>() + "…";
+    }
+    line
+}
+
 /// Add one run to the row's `usage` (see `docs/management-panel.md`, **Row**).
 pub fn record_usage(
     row: &mut Map<String, Value>,
@@ -1894,11 +1938,7 @@ pub fn record_usage(
     );
     // The mark follows the latest run alone: a clean run closes it.
     u.insert("oom_open".into(), json!(m.oom_kills > 0));
-    let mut line = cmd.join(" ");
-    if line.chars().count() > 200 {
-        line = line.chars().take(199).collect::<String>() + "…";
-    }
-    u.insert("last_cmd".into(), json!(line));
+    u.insert("last_cmd".into(), json!(short_cmd(cmd)));
     u.insert("last_exit".into(), json!(m.exit));
     u.insert("capped".into(), json!(m.capped));
     // A lease holds no cores since giverny#387: an old `cap_cpu` goes.
