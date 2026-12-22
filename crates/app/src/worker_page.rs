@@ -434,6 +434,8 @@ pub struct TranscriptView {
 pub struct Drawn {
     /// The "back to manager" button was clicked.
     pub back: bool,
+    /// It was clicked, or a drag began on it.
+    pub pressed: bool,
     /// Where the page is: the terminal's area.
     pub rect: Rect,
 }
@@ -704,6 +706,7 @@ impl WorkerPage {
         self.button_rect = shown.button_rect;
         Drawn {
             back: shown.button_pressed,
+            pressed: shown.response.clicked() || shown.response.drag_started(),
             rect: shown.response.rect,
         }
     }
@@ -871,8 +874,13 @@ impl Input {
 }
 
 /// The page's keys (called from `App::shortcuts`), while the active tab
-/// shows one.
+/// shows one. None while something over it reads keys: the settings screen,
+/// an overlay (the palette), a text field (a rename).
 pub fn keys(app: &mut App, ctx: &egui::Context) -> Vec<Action> {
+    let settings = app.settings.is_some() && app.overlay_here();
+    if settings || app.overlay_up() || ctx.text_edit_focused() {
+        return Vec::new();
+    }
     let active = app.ws.active;
     let Some(page) = app.brief.as_mut().filter(|p| Some(p.tab) == active) else {
         return Vec::new();

@@ -1751,6 +1751,7 @@ impl ClaudeWatch {
             Some("StopFailure") => {
                 entry.before_compact = None;
                 entry.failed = true;
+                entry.rests += 1;
                 entry.state = if is_active {
                     ClaudeState::Idle
                 } else {
@@ -3778,6 +3779,21 @@ mod tests {
             ClaudeState::Idle,
             "viewing clears the marker"
         );
+    }
+
+    /// giverny#591: a turn that died on an API error comes to rest as one
+    /// that ended with a `Stop` does, and auto-park counts it.
+    #[test]
+    fn a_failed_turn_comes_to_rest() {
+        let mut w = ClaudeWatch::for_tests();
+        feed(&mut w, &hook("SessionStart", ""), Some(TAB));
+        feed(&mut w, &hook("UserPromptSubmit", ""), Some(TAB));
+        let before = w.tabs[&TAB].rests();
+        let failure = hook("StopFailure", r#","error":"rate_limit""#);
+        feed(&mut w, &failure, Some(TabId(1)));
+        assert_eq!(w.state_of(TAB), ClaudeState::DoneUnseen);
+        assert!(w.turn_failed(TAB));
+        assert_eq!(w.tabs[&TAB].rests(), before + 1);
     }
 
     #[test]
