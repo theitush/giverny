@@ -7728,25 +7728,25 @@ impl App {
                 || self.rename.is_some());
 
         // A parked agent tab (every one, after a restart): the last screen
-        // its conversation drew and a button to resume it. With
-        // `behavior.resume = "focus"` it resumes as soon as it is shown, as
-        // every restored tab did before parking; not while a keyboard walk
-        // is held over it, as below.
+        // its conversation drew, a button to resume it and one to start
+        // a new session. With `behavior.resume = "focus"` it resumes as soon
+        // as it is shown, as every restored tab did before parking; not while
+        // a keyboard walk is held over it, as below.
         if let Some(agent) = self.parked_agent(tab) {
             let starting = self.starting.contains_key(&tab);
             if self.cfg.behavior.resume == config::Resume::Focus && !walking && !starting {
                 self.resume_parked(ctx, tab, false);
             } else {
                 let paths = &self.paths;
+                let starting_new = self.park.starting_new(tab);
                 let view = self.park.view(tab, || state::load_screen(paths, tab));
                 // Its shell on the way off the UI thread (Windows,
                 // giverny#552): resuming already.
                 let bar = if starting {
-                    park::Bar::Starting {
-                        new: self.park.starting_new(tab),
-                    }
+                    park::Bar::Starting { new: starting_new }
                 } else {
                     park::Bar::Parked {
+                        tab,
                         agent,
                         focus_button: focused && !overlay && !walking,
                     }
