@@ -246,18 +246,19 @@ printf ' %s:%s' "${d#/proc/}" "${20}"
 done
 printf '\n'"#;
 
-/// Each process the sweep found in a tab, as `(pid, tab id)`: the rows
-/// [`parse_tab_cwds`] reads for directories.
+/// Each process the sweep found in a tab, as `(pid, its parent, tab id)`:
+/// the rows [`parse_tab_cwds`] reads for directories.
 #[cfg(any(windows, test))]
-fn parse_tab_pids(text: &str) -> Vec<(u32, String)> {
+fn parse_tab_pids(text: &str) -> Vec<(u32, u32, String)> {
     text.lines()
         .filter_map(|line| {
             let mut parts = line.splitn(4, '\t');
             let tab = parts.next()?;
             let pid = parts.next()?.parse().ok()?;
+            // 0, no process, for a parent that could not be read.
+            let ppid = parts.next()?.parse().unwrap_or(0);
             parts.next()?;
-            parts.next()?;
-            (!tab.is_empty()).then(|| (pid, tab.to_string()))
+            (!tab.is_empty()).then(|| (pid, ppid, tab.to_string()))
         })
         .collect()
 }
@@ -307,18 +308,21 @@ pub fn tab_attaches() -> Vec<(String, String)> {
 /// found it ([`TAB_CWD_SCRIPT`]: by its `GIVERNY_TAB_ID`, never a background
 /// job's). Read by the session scan, which matches a claude inside WSL to its
 /// tab this way: its Linux pid means nothing to the tab's `wsl.exe`.
-static TAB_PIDS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, std::collections::HashMap<u32, String>>>,
-> = std::sync::LazyLock::new(Default::default);
+static TAB_PIDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, TabPids>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// One distribution's tab processes: each pid's parent and its tab.
+type TabPids = std::collections::HashMap<u32, (u32, String)>;
 
 /// Publish one distribution's tab processes. Called only by the sweep; an
 /// empty answer (a sweep that failed) leaves the last one standing.
-pub fn publish_tab_pids(distro: &str, pids: Vec<(u32, String)>) {
+pub fn publish_tab_pids(distro: &str, pids: Vec<(u32, u32, String)>) {
     if pids.is_empty() {
         return;
     }
     if let Ok(mut map) = TAB_PIDS.lock() {
-        map.insert(distro.to_string(), pids.into_iter().collect());
+        let pids = pids.into_iter().map(|(pid, up, tab)| (pid, (up, tab)));
+        map.insert(distro.to_string(), pids.collect());
     }
 }
 
@@ -328,7 +332,34 @@ pub fn publish_tab_pids(distro: &str, pids: Vec<(u32, String)>) {
 /// and for a process in no tab.
 pub fn tab_of_pid(config_dir: &Path, pid: u32) -> Option<String> {
     let (distro, _) = split_unc(config_dir)?;
-    TAB_PIDS.lock().ok()?.get(&distro)?.get(&pid).cloned()
+    let map = TAB_PIDS.lock().ok()?;
+    Some(map.get(&distro)?.get(&pid)?.1.clone())
+}
+
+/// Does process `pid` of the distribution holding `config_dir` run under
+/// process `ancestor` there, by the parents the last sweep read of its
+/// tabs' processes? [`crate::registry::has_ancestor`] for pids that mean
+/// nothing on this side (giverny#592).
+pub fn has_ancestor(config_dir: &Path, mut pid: u32, ancestor: u32) -> bool {
+    let Some((distro, _)) = split_unc(config_dir) else {
+        return false;
+    };
+    let Ok(map) = TAB_PIDS.lock() else {
+        return false;
+    };
+    let Some(pids) = map.get(&distro) else {
+        return false;
+    };
+    for _ in 0..64 {
+        if pid == ancestor {
+            return true;
+        }
+        let Some((up, _)) = pids.get(&pid) else {
+            return false;
+        };
+        pid = *up;
+    }
+    false
 }
 
 /// The `pids` line: every process id the distribution had when asked, each
@@ -1214,6 +1245,26 @@ mod tests {
         );
     }
 
+    /// giverny#592: the sweep's rows say which process runs under which.
+    #[test]
+    fn the_sweep_knows_a_process_inside_another() {
+        let distro = format!("test-592-{}", std::process::id());
+        let dir = unc_path(&distro, "/home/u/.claude");
+        assert!(!has_ancestor(&dir, 903, 901), "no sweep yet");
+        let text = "giverny-3\t900\t1\t/home/u\n\
+                    giverny-3\t901\t900\t/home/u\n\
+                    giverny-3\t902\t901\t/home/u\n\
+                    giverny-3\t903\t902\t/tmp\n\
+                    giverny-3\t904\t\t/tmp\n\
+                    pids 1:1 900:2 901:3 902:4 903:5 904:6\n";
+        publish_tab_pids(&distro, parse_tab_pids(text));
+        assert_eq!(tab_of_pid(&dir, 903).as_deref(), Some("giverny-3"));
+        assert!(has_ancestor(&dir, 903, 901));
+        assert!(!has_ancestor(&dir, 901, 903));
+        assert!(!has_ancestor(&dir, 904, 901), "parent unread");
+        assert!(!has_ancestor(Path::new("/home/u/.claude"), 903, 901));
+    }
+
     /// The script is only ever run by a distribution, which means a syntax
     /// error in it is invisible until someone with WSL hits it. Any unix can
     /// run it: what it finds here does not matter, that it runs does.
@@ -1547,8 +1598,8 @@ mod tests {
         assert_eq!(
             parse_tab_pids(text),
             vec![
-                (614570, "giverny-120".to_string()),
-                (146078, "giverny-99".to_string())
+                (614570, 614500, "giverny-120".to_string()),
+                (146078, 145091, "giverny-99".to_string())
             ]
         );
         publish_tab_pids("TestDistro558", parse_tab_pids(text));
@@ -1578,7 +1629,7 @@ mod tests {
         );
         assert_eq!(
             parse_tab_pids(text),
-            vec![(4098062, "giverny-99".to_string())]
+            vec![(4098062, 4098000, "giverny-99".to_string())]
         );
         assert_eq!(parse_tab_cwds(text).len(), 1);
     }

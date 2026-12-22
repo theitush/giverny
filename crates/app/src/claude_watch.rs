@@ -798,6 +798,22 @@ fn tab_id_named(raw: &str) -> Option<TabId> {
         .map(TabId)
 }
 
+/// Does session `a` run inside session `b`: is `b`'s claude among the
+/// parents of `a`'s? Two in one distribution by the sweep's word, two on
+/// this side by the process table.
+fn nested_in(a: &registry::LiveSession, b: &registry::LiveSession) -> bool {
+    let (pid, outer) = (a.entry.pid, b.entry.pid);
+    if pid == outer {
+        return false;
+    }
+    let distro = |s: &registry::LiveSession| wsl::split_unc(&s.config_dir).map(|(d, _)| d);
+    match (distro(a), distro(b)) {
+        (None, None) => registry::has_ancestor(pid, outer),
+        (Some(da), Some(db)) => da == db && wsl::has_ancestor(&a.config_dir, pid, outer),
+        _ => false,
+    }
+}
+
 /// Does a second look at the accounts find one inside WSL? What
 /// [`ClaudeWatch::look_again`] waits for: a start that asked a distribution
 /// still booting found none.
@@ -2355,12 +2371,13 @@ impl ClaudeWatch {
             // state, as a parked one's would.
             self.tabs.entry(tab).or_default().seen_in_scan = true;
         }
-        // One session per tab. Two can sit under one tab's shell (a `claude`
-        // started from a `!` command in another), and taking each in turn
-        // switched the tab's session twice a scan: its prompts cleared and
-        // both transcripts read again every second. The tab holds the newer
-        // one, the one in front, as its SessionStart hook says; the older
-        // one comes back when it ends.
+        // One session per tab. Two can sit under one tab's shell, and taking
+        // each in turn switched the tab's session twice a scan: its prompts
+        // cleared and both transcripts read again every second. One started
+        // inside the other (a job's `claude -p`) is not the tab's, as its
+        // hooks are not ([`nested_in`], giverny#592). Of two side by side the
+        // tab holds the newer, the one in front, as its SessionStart hook
+        // says; the older comes back when it ends.
         let mut shown: Vec<(TabId, registry::LiveSession)> = Vec::new();
         for live in self.scanned.live.clone() {
             // A job's worker is the daemon's; the tab showing the job is
@@ -2400,7 +2417,10 @@ impl ClaudeWatch {
                 )
             };
             match shown.iter_mut().find(|(id, _)| *id == tab_id) {
-                Some((_, kept)) if rank(&live) > rank(kept) => *kept = live,
+                Some((_, kept)) if nested_in(&live, kept) => {}
+                Some((_, kept)) if nested_in(kept, &live) || rank(&live) > rank(kept) => {
+                    *kept = live
+                }
                 Some(_) => {}
                 None => shown.push((tab_id, live)),
             }
@@ -4231,9 +4251,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Two sessions under one tab's shell, a `claude` started from a `!`
-    /// command in another: the tab holds the newer one, and reads its
-    /// transcript once, not on every scan.
+    /// giverny#592: a WSL tab's claude runs a `claude -p`, newer than it and
+    /// in the same tab by its environment: the tab stays the outer one's,
+    /// whichever the scan reads first.
+    #[test]
+    fn a_claude_inside_a_wsl_tabs_claude_does_not_take_the_tab() {
+        let distro = format!("test-592-scan-{}", std::process::id());
+        let dir = wsl::unc_path(&distro, "/home/u/.claude");
+        let live = |id: &str, pid: u32, started_at_ms: u64| {
+            let mut entry = session("busy");
+            entry.pid = pid;
+            entry.session_id = id.into();
+            entry.started_at_ms = started_at_ms;
+            registry::LiveSession {
+                entry,
+                config_dir: dir.clone(),
+            }
+        };
+        // shell 900 → claude 901 → bash 902 → claude 903; 904 beside 901.
+        let tab = format!("giverny-{}", TAB.0);
+        let row = |pid, up| (pid, up, tab.clone());
+        wsl::publish_tab_pids(
+            &distro,
+            vec![
+                row(900, 1),
+                row(901, 900),
+                row(902, 901),
+                row(903, 902),
+                row(904, 900),
+            ],
+        );
+        let own = live("s-own", 901, 1);
+        let inner = live("s-inner", 903, 2);
+        for both in [
+            vec![own.clone(), inner.clone()],
+            vec![inner.clone(), own.clone()],
+        ] {
+            let mut w = ClaudeWatch::for_tests();
+            w.scanned.live = both;
+            w.merge_scan(&HashMap::new(), None, &mut WatchEffects::default());
+            assert_eq!(w.tabs[&TAB].session_id.as_deref(), Some("s-own"));
+        }
+        // One started beside it later is the one in front, as before.
+        let mut w = ClaudeWatch::for_tests();
+        w.scanned.live = vec![own, live("s-beside", 904, 3)];
+        w.merge_scan(&HashMap::new(), None, &mut WatchEffects::default());
+        assert_eq!(w.tabs[&TAB].session_id.as_deref(), Some("s-beside"));
+    }
+
+    /// Two sessions under one tab's shell, side by side: the tab holds the
+    /// newer one, and reads its transcript once, not on every scan.
     #[test]
     fn two_sessions_under_one_shell_do_not_take_turns() {
         let me = std::process::id();
