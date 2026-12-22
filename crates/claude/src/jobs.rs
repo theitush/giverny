@@ -368,6 +368,7 @@ pub fn end(config_dir: &Path, id: &str, how: End) -> anyhow::Result<()> {
         // Not a tab's claude: its hooks must not land on one.
         .env_remove("GIVERNY_TAB_ID")
         .env_remove("GIVERNY_NONCE")
+        .env_remove(crate::hooks::INSTANCE_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

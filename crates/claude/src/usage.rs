@@ -393,6 +393,7 @@ pub fn refresh_via_cli(config_dir: &Path) -> anyhow::Result<Refreshed> {
         // Never let it inherit a tab's identity: this is not a tab session.
         .env_remove("GIVERNY_TAB_ID")
         .env_remove("GIVERNY_NONCE")
+        .env_remove(crate::hooks::INSTANCE_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
