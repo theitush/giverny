@@ -160,6 +160,8 @@ struct View {
     sel: Option<Selection>,
     /// The column being dragged to a width.
     resizing: Option<Resizing>,
+    /// The frame the pane was last drawn in ([`Views::raise_edge`]).
+    drawn_pass: Option<u64>,
     /// Where the rows were drawn last frame, and the cell width: what the
     /// debug `drag` command aims at.
     rows_at: Vec<egui::Rect>,
@@ -526,6 +528,20 @@ impl Views {
     /// `Some(Some(row))` on a row.
     pub fn take_hover(&mut self, tab: TabId) -> Option<Option<RowClick>> {
         self.tabs.get_mut(&tab)?.hover.take()
+    }
+
+    /// Call once what is over `tab`'s pane is laid out: the edge the pane is
+    /// resized by goes on top of it ([`raise_resize_edge`]), if the pane was
+    /// drawn this frame.
+    pub fn raise_edge(&self, ui: &Ui, tab: TabId) {
+        let pass = ui.ctx().cumulative_pass_nr();
+        if self
+            .tabs
+            .get(&tab)
+            .is_some_and(|v| v.drawn_pass == Some(pass))
+        {
+            raise_resize_edge(ui, pane_salt(tab));
+        }
     }
 
     /// Debug builds: the row of `tab`'s pane that `pick` names (its feed
@@ -3974,7 +3990,7 @@ pub fn show(
     let min_h = row_h * 1.5;
     let max_h = (ui.available_height() * 0.5).max(row_h * 3.0);
     let fit = want.clamp(min_h, max_h);
-    let id = egui::Id::unique(("management_panel", tab));
+    let id = pane_salt(tab);
     follow_rows(ui, id, &mut view.fit, fit);
 
     let mut clicked = None;
@@ -4026,6 +4042,7 @@ pub fn show(
             });
             outer.advance_cursor_after_rect(inner.min_rect());
         });
+    view.drawn_pass = Some(ui.ctx().cumulative_pass_nr());
     (clicked, header_line)
 }
 
@@ -4067,6 +4084,24 @@ fn panel_state_id(ui: &Ui, salt: egui::Id) -> egui::Id {
 /// `ui`: the user's once they have dragged it. None before it was shown.
 pub fn panel_size(ui: &Ui, salt: egui::Id) -> Option<egui::Vec2> {
     egui::PanelState::load(ui.ctx(), panel_state_id(ui, salt)).map(|s| s.size())
+}
+
+/// Put the edge the panel made with `salt` is resized by over whatever `ui`
+/// was given since. Its strip reaches a few points either side of the line,
+/// and the terminal above, laid out after the pane, had taken the line itself
+/// and the half over it: a drag from there selected text (giverny#573).
+fn raise_resize_edge(ui: &Ui, salt: egui::Id) {
+    // As egui names it (`resize_widget_id`).
+    let id = panel_state_id(ui, salt).with("__resize");
+    if let Some(edge) = ui.ctx().read_response(id) {
+        let top = egui::InteractOptions { move_to_top: true };
+        ui.interact_opt(edge.rect, id, Sense::click_and_drag(), top);
+    }
+}
+
+/// The id the pane of `tab` is made with.
+fn pane_salt(tab: TabId) -> egui::Id {
+    egui::Id::unique(("management_panel", tab))
 }
 
 /// Keep the pane sized to its rows as they come and go, until the user
@@ -6799,5 +6834,37 @@ mod tests {
         assert!(!t.clicked);
         t.frames(drag_frames(from, from));
         assert!(t.clicked);
+    }
+
+    /// The pane's edge can be dragged from the line and from either side of
+    /// it, though the terminal above is laid out later and reaches it.
+    #[test]
+    fn the_whole_edge_of_the_pane_resizes_it() {
+        for off in [-2.0, -1.0, 0.0, 1.0, 2.0] {
+            let ctx = egui::Context::default();
+            let salt = egui::Id::unique("pane");
+            let (mut height, mut selected) = (0.0, false);
+            let mut frame = |events| {
+                panel_frame(&ctx, events, |ui| {
+                    egui::Panel::bottom(salt)
+                        .resizable(true)
+                        .default_size(100.0)
+                        .size_range(20.0..=350.0)
+                        .show(ui, |ui| ui.take_available_space());
+                    let (_, terminal) =
+                        ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+                    selected |= terminal.dragged();
+                    raise_resize_edge(ui, salt);
+                    height = panel_size(ui, salt).expect("shown").y;
+                });
+            };
+            frame(vec![]);
+            let from = egui::pos2(450.0, 600.0 + off);
+            for events in drag_frames(from, egui::pos2(450.0, 550.0)) {
+                frame(events);
+            }
+            assert_eq!(height, 150.0, "from {off}");
+            assert!(!selected, "from {off}");
+        }
     }
 }

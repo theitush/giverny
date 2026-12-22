@@ -8228,6 +8228,7 @@ impl App {
                 preview.show(ui, rect, &self.chrome, self.shared.font_size, walk::WALKING);
             }
         }
+        self.agent_views.raise_edge(ui, tab);
         grid_rect
     }
 
