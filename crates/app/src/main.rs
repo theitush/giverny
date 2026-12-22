@@ -1350,10 +1350,11 @@ struct Snapshot {
 /// Does `screen` show a worker's view of a Claude that still runs? A Claude
 /// that was killed leaves its last screen behind, strip and all, so a view
 /// seen under a live session (`seen`) is over once the tab has none (`live`).
-/// With no session ever known, the screen alone says.
+/// It stays over though the strip goes and comes back: a pane that grows
+/// takes rows back out of the scrollback. With no session ever known, the
+/// screen alone says.
 fn on_worker_view(screen: &str, seen: &mut Option<String>, live: Option<&str>) -> bool {
     if !agent_open::viewing_worker(screen) {
-        *seen = None;
         return false;
     }
     match live {
@@ -8018,7 +8019,10 @@ impl App {
             // Code's strip: its `main` row is not drawn, and a worker's
             // view gets a way back. In the tab's own Claude Code the
             // whole agent list goes too (giverny#526).
-            let pane_on = self.cfg.claude.management_panel;
+            // Nor on the screen a Claude left as it ended: a way back
+            // there would type into the shell (giverny#466).
+            let ended = rt.view_session.is_some() && self.claude.live_session(tab).is_none();
+            let pane_on = self.cfg.claude.management_panel && !ended;
             rt.view.marks_for = pane_on.then_some(if own_claude {
                 list_hide::marks as fn(&str) -> _
             } else {
@@ -9924,6 +9928,8 @@ mod tests {
         // Killed: its last screen is still there, however often it is read.
         assert!(on_worker_view(worker, &mut seen, Some("a")));
         assert!(!on_worker_view(worker, &mut seen, None));
+        // Cleared, then back out of the scrollback as the pane grows.
+        assert!(!on_worker_view("$ ", &mut seen, None));
         assert!(!on_worker_view(worker, &mut seen, None));
         // A scan that missed it, or another session drawing a view there.
         assert!(on_worker_view(worker, &mut seen, Some("a")));
