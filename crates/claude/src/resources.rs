@@ -203,7 +203,12 @@ pub fn lease_bound_mb(ram_mb: u64) -> u64 {
 /// when nothing holds them) — the history only ever lowers what a lease
 /// counts at, never past what it can use — else that RAM, else
 /// `default_mb`.
-fn expected_within(peak: Option<u64>, bound: Option<u64>, ram_mb: u64, default_mb: u64) -> u64 {
+pub(crate) fn expected_within(
+    peak: Option<u64>,
+    bound: Option<u64>,
+    ram_mb: u64,
+    default_mb: u64,
+) -> u64 {
     match (peak, ram_mb) {
         (Some(p), _) => bound.map_or(p, |b| p.min(b)),
         (None, 0) => default_mb,
