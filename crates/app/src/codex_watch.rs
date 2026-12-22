@@ -578,6 +578,16 @@ pub fn resume_command(
     if !giverny_codex::valid_session_id(id) {
         return None;
     }
+    command(target, Some(id), cwd, shell)
+}
+
+/// The command starting a new Codex session in `cwd`, on `target`'s home.
+pub fn new_command(target: &Target, cwd: &Path, shell: ResumeShell) -> Option<Vec<u8>> {
+    command(target, None, cwd, shell)
+}
+
+/// `codex [resume <id>] --cd <cwd>`, quoted for `shell`. `id` is a valid one.
+fn command(target: &Target, id: Option<&str>, cwd: &Path, shell: ResumeShell) -> Option<Vec<u8>> {
     let home = target.home.to_string_lossy();
     let cwd = cwd.to_string_lossy();
     let executable = target.shell_executable();
@@ -594,6 +604,11 @@ pub fn resume_command(
     {
         return None;
     }
+    let resume = match id {
+        Some(id) if shell == ResumeShell::Cmd => format!("resume {id} "),
+        Some(id) => format!("resume {} ", quote(id)),
+        None => String::new(),
+    };
     if shell == ResumeShell::Cmd {
         // Percent expansion and delayed expansion occur even inside quotes.
         // Refuse those uncommon filenames rather than reinterpret them.
@@ -605,8 +620,8 @@ pub fn resume_command(
         }
         return Some(
             format!(
-                "set \"CODEX_HOME={}\" && \"{}\" resume {} --cd \"{}\"\r",
-                home, executable, id, cwd
+                "set \"CODEX_HOME={}\" && \"{}\" {}--cd \"{}\"\r",
+                home, executable, resume, cwd
             )
             .into_bytes(),
         );
@@ -614,19 +629,19 @@ pub fn resume_command(
     Some(
         if shell == ResumeShell::PowerShell {
             format!(
-                "$env:CODEX_HOME={}; & {} resume {} --cd {}\r",
+                "$env:CODEX_HOME={}; & {} {}--cd {}\r",
                 quote(&home),
                 quote(&executable),
-                quote(id),
+                resume,
                 quote(&cwd)
             )
         } else {
             // export works in bash/zsh and fish, unlike leading NAME=value on old fish.
             format!(
-                "env CODEX_HOME={} {} resume {} --cd {}\r",
+                "env CODEX_HOME={} {} {}--cd {}\r",
                 quote(&home),
                 quote(&executable),
-                quote(id),
+                resume,
                 quote(&cwd)
             )
         }
@@ -774,6 +789,30 @@ mod tests {
         )
         .unwrap();
         assert!(command.contains("'C:\\a''b'"));
+    }
+    #[test]
+    fn a_new_session_is_the_resume_without_its_id() {
+        let target = Target {
+            executable: "codex".into(),
+            home: "/h/.codex".into(),
+            wsl_distro: Some("Ubuntu".into()),
+        };
+        let line = |cwd: &str, shell| {
+            new_command(&target, Path::new(cwd), shell).map(|c| String::from_utf8(c).unwrap())
+        };
+        assert_eq!(
+            line("/a'b", ResumeShell::Posix).unwrap(),
+            "env CODEX_HOME='/h/.codex' 'codex' --cd '/a'\\''b'\r"
+        );
+        assert_eq!(
+            line("C:\\a'b", ResumeShell::PowerShell).unwrap(),
+            "$env:CODEX_HOME='/h/.codex'; & 'codex' --cd 'C:\\a''b'\r"
+        );
+        assert_eq!(
+            line("C:\\a b", ResumeShell::Cmd).unwrap(),
+            "set \"CODEX_HOME=/h/.codex\" && \"codex\" --cd \"C:\\a b\"\r"
+        );
+        assert!(line("C:\\%PATH%", ResumeShell::Cmd).is_none());
     }
     #[test]
     fn disabled_integration_never_launches_a_usage_helper() {

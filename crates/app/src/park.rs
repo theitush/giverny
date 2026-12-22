@@ -5,7 +5,7 @@
 //! back: its terminal is closed (the conversation is on disk, and resumes
 //! from there exactly as it does after a restart), and what the tab shows in
 //! the meantime is the last screen its agent drew, grayed, with a button to
-//! resume it. Every agent tab starts parked after a restart.
+//! resume it and one to start a new session instead. Every agent tab starts parked after a restart.
 //!
 //! Parking closes the terminal rather than typing `/exit` into it: an unsent
 //! draft in the prompt would take the `/exit` as more text and send it as a
@@ -28,9 +28,14 @@ use crate::chrome::Chrome;
 /// Height of the bar under a parked tab's screen.
 const BAR_H: f32 = 60.0;
 
-/// The resume button: centred and roomy, but drawn quiet like the settings
-/// button, so a window of parked tabs is not a wall of accent colour.
-const BUTTON: Vec2 = Vec2::new(200.0, 34.0);
+/// The resume and new-session buttons: a centred pair of icons in thin
+/// outlines with nothing behind them, so the bar's own see-through shows in
+/// them and a window of parked tabs is not a wall of colour.
+const BUTTON: Vec2 = Vec2::new(44.0, 32.0);
+/// Between the two.
+const BUTTON_GAP: f32 = 8.0;
+/// The pair, as the bar places it.
+const BUTTONS: Vec2 = Vec2::new(2.0 * BUTTON.x + BUTTON_GAP, BUTTON.y);
 
 /// How long a resuming tab keeps its preview up at most: past it, whatever
 /// the terminal shows is the better answer.
@@ -135,6 +140,8 @@ struct Resuming {
     /// When the agent was first seen started: its session-start hook, or a
     /// fullscreen agent taking the alt screen.
     started: Option<Instant>,
+    /// A new session is starting, not the parked conversation.
+    new: bool,
 }
 
 #[derive(Default)]
@@ -204,11 +211,26 @@ impl Park {
     }
 
     pub fn start_resuming(&mut self, tab: TabId, now: Instant) {
+        self.start(tab, now, false);
+    }
+
+    /// As [`Self::start_resuming`], for a new session in the parked tab.
+    pub fn start_new(&mut self, tab: TabId, now: Instant) {
+        self.start(tab, now, true);
+    }
+
+    /// Whether what is starting in `tab` is a new session.
+    pub fn starting_new(&self, tab: TabId) -> bool {
+        self.resuming.get(&tab).is_some_and(|r| r.new)
+    }
+
+    fn start(&mut self, tab: TabId, now: Instant, new: bool) {
         self.resuming.insert(
             tab,
             Resuming {
                 since: now,
                 started: None,
+                new,
             },
         );
         // The quiet outlasts a quick resume: the hook for the park can still
@@ -310,40 +332,54 @@ impl Park {
 
 /// What the bar under a parked screen says.
 pub enum Bar<'a> {
-    /// Parked: the button resumes it. `agent` names it ("Claude", "Codex").
+    /// Parked: its buttons resume it or start a new session. `agent` names
+    /// it ("Claude", "Codex").
     Parked {
+        tab: TabId,
         agent: &'a str,
         focus_button: bool,
     },
-    Resuming,
+    /// On its way back: resuming, or starting a `new` session.
+    Starting { new: bool },
+}
+
+/// Which of a parked tab's buttons was pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pressed {
+    /// Resume the parked conversation.
+    Resume,
+    /// Leave it on disk and start a new session.
+    New,
 }
 
 /// Draw a parked tab into the rest of `ui`: its last screen, grayed, and the
-/// bar under it. True when the tab was asked to resume.
+/// bar under it. Says which of the bar's buttons was pressed.
 pub fn show(
     ui: &mut egui::Ui,
     shared: &mut RenderShared,
     chrome: &Chrome,
     view: Option<&mut FrozenView>,
     bar: Bar<'_>,
-) -> bool {
+) -> Option<Pressed> {
     let rect = ui.available_rect_before_wrap();
     let screen = Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.max.y - BAR_H));
     let bar_rect = Rect::from_min_max(egui::pos2(rect.min.x, screen.max.y), rect.max);
-    let resume = show_in(ui, screen, bar_rect, shared, chrome, view, bar);
-    // The space is taken, with no widget of its own over the button.
+    let pressed = show_in(ui, screen, bar_rect, shared, chrome, view, bar);
+    // The space is taken, with no widget of its own over the buttons.
     ui.advance_cursor_after_rect(rect);
-    resume
+    pressed
 }
 
 /// [`show`], drawn over `rect` that something else already holds: a
-/// resuming terminal, until its agent has drawn.
+/// resuming terminal, or one starting a `new` session, until its agent has
+/// drawn.
 pub fn cover(
     ui: &mut egui::Ui,
     rect: Rect,
     shared: &mut RenderShared,
     chrome: &Chrome,
     view: Option<&mut FrozenView>,
+    new: bool,
 ) {
     let screen = Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.max.y - BAR_H));
     let bar_rect = Rect::from_min_max(egui::pos2(rect.min.x, screen.max.y), rect.max);
@@ -353,7 +389,8 @@ pub fn cover(
         ui.scope_id().with("park-cover"),
         Sense::click_and_drag(),
     );
-    show_in(ui, screen, bar_rect, shared, chrome, view, Bar::Resuming);
+    let bar = Bar::Starting { new };
+    show_in(ui, screen, bar_rect, shared, chrome, view, bar);
 }
 
 fn show_in(
@@ -364,7 +401,7 @@ fn show_in(
     chrome: &Chrome,
     view: Option<&mut FrozenView>,
     bar: Bar<'_>,
-) -> bool {
+) -> Option<Pressed> {
     match view {
         Some(view) => {
             ui.scope_builder(UiBuilder::new().max_rect(screen), |ui| {
@@ -392,88 +429,268 @@ fn show_in(
         bar_rect.min.y,
         egui::Stroke::new(1.0, chrome.dim.gamma_multiply(0.3)),
     );
-    let mut resume = false;
     match bar {
         Bar::Parked {
+            tab,
             agent,
             focus_button,
-        } => {
-            let galley = ui.painter().layout_no_wrap(
-                format!("parked · {agent} is not running"),
-                FontId::proportional(13.0),
-                chrome.dim,
-            );
-            let mid = bar_rect.center().y;
-            let label_x = bar_rect.min.x + 14.0;
-            let label_end = label_x + galley.size().x + 16.0;
-            // The button sits in the middle; the label stays left of it, and
-            // gives way in a pane too narrow for both.
-            let centred = bar_rect.center().x - BUTTON.x / 2.0;
-            let label_fits = label_end.max(centred) + BUTTON.x <= bar_rect.max.x - 12.0;
-            let x = if label_fits {
-                label_end.max(centred)
-            } else {
-                centred.max(bar_rect.min.x + 6.0)
-            };
-            if label_fits {
-                painter.galley(
-                    egui::pos2(label_x, mid - galley.size().y / 2.0),
-                    galley,
-                    chrome.dim,
-                );
-            }
-            let at = Rect::from_min_size(egui::pos2(x, mid - BUTTON.y / 2.0), BUTTON);
-            let response = ui
-                .interact(at, ui.auto_id_with("park-resume"), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!("Start {agent} again on this conversation (Enter)"));
-            // Drawn like the settings button: a faint see-through fill and a
-            // thin outline, brighter under the pointer.
-            let hovered = response.hovered();
-            painter.rect(
-                at,
-                6.0,
-                Color32::from_rgba_unmultiplied(255, 255, 255, if hovered { 22 } else { 10 }),
-                Stroke::new(
-                    1.0,
-                    chrome.dim.gamma_multiply(if hovered { 0.6 } else { 0.35 }),
-                ),
-                StrokeKind::Inside,
-            );
-            painter.text(
-                at.center(),
-                Align2::CENTER_CENTER,
-                "resume session",
-                FontId::monospace(12.0),
-                chrome.fg,
-            );
-            // Enter resumes: a focused button clicks on it.
-            if focus_button
-                && !ui.ctx().text_edit_focused()
-                && ui.ctx().memory(|m| m.focused().is_none())
-            {
-                response.request_focus();
-            }
-            resume = response.clicked();
-        }
-        Bar::Resuming => {
+        } => parked_bar(ui, bar_rect, chrome, tab, agent, focus_button),
+        Bar::Starting { new } => {
             ui.scope_builder(
                 UiBuilder::new().max_rect(bar_rect.shrink2(Vec2::new(12.0, 6.0))),
                 |ui| {
                     ui.horizontal_centered(|ui| {
                         ui.add(egui::Spinner::new().size(14.0).color(chrome.dim));
-                        ui.label(egui::RichText::new("resuming…").color(chrome.dim));
+                        let what = if new { "starting…" } else { "resuming…" };
+                        ui.label(egui::RichText::new(what).color(chrome.dim));
                     });
                 },
             );
+            None
         }
     }
-    resume
+}
+
+/// Where the two buttons go in `bar`, resume first, and whether a label
+/// `label_w` wide fits left of them.
+fn place_buttons(bar: Rect, label_w: f32) -> (Rect, Rect, bool) {
+    let label_end = bar.min.x + LABEL_X + label_w + 16.0;
+    // The pair sits in the middle; the label stays left of it, and gives way
+    // in a pane too narrow for both.
+    let centred = bar.center().x - BUTTONS.x / 2.0;
+    let label_fits = label_end.max(centred) + BUTTONS.x <= bar.max.x - 12.0;
+    let x = if label_fits {
+        label_end.max(centred)
+    } else {
+        centred.max(bar.min.x + 6.0)
+    };
+    // On whole points, for two outlines equally crisp.
+    let min = egui::pos2(x.round(), (bar.center().y - BUTTONS.y / 2.0).round());
+    let resume = Rect::from_min_size(min, BUTTON);
+    let new = resume.translate(Vec2::new(BUTTON.x + BUTTON_GAP, 0.0));
+    (resume, new, label_fits)
+}
+
+/// Left edge of the bar's label.
+const LABEL_X: f32 = 14.0;
+
+/// The bar of a parked tab: what it is, and its two buttons.
+fn parked_bar(
+    ui: &mut egui::Ui,
+    bar_rect: Rect,
+    chrome: &Chrome,
+    tab: TabId,
+    agent: &str,
+    focus_button: bool,
+) -> Option<Pressed> {
+    let painter = ui.painter_at(bar_rect);
+    let galley = painter.layout_no_wrap(
+        format!("parked · {agent} is not running"),
+        FontId::proportional(13.0),
+        chrome.dim,
+    );
+    let (resume_at, new_at, label_fits) = place_buttons(bar_rect, galley.size().x);
+    if label_fits {
+        let at = egui::pos2(
+            bar_rect.min.x + LABEL_X,
+            bar_rect.center().y - galley.size().y / 2.0,
+        );
+        painter.galley(at, galley, chrome.dim);
+    }
+    let resume_id = ui.auto_id_with("park-resume");
+    let resume = icon_button(
+        ui,
+        &painter,
+        chrome,
+        resume_at,
+        resume_id,
+        Pressed::Resume,
+        &format!("Resume this {agent} conversation (Enter)"),
+    );
+    // Its own in every tab: moved onto with the keyboard, it must not keep
+    // the focus, and the Enter meant for resume, in the next parked tab.
+    let new_id = ui.scope_id().with(("park-new", tab.0));
+    let new = icon_button(
+        ui,
+        &painter,
+        chrome,
+        new_at,
+        new_id,
+        Pressed::New,
+        &format!("Start a new {agent} session here; this conversation stays on disk"),
+    );
+    // Enter resumes: a focused button clicks on it.
+    if focus_button && !ui.ctx().text_edit_focused() && ui.ctx().memory(|m| m.focused().is_none()) {
+        resume.request_focus();
+    }
+    if resume.clicked() {
+        Some(Pressed::Resume)
+    } else if new.clicked() {
+        Some(Pressed::New)
+    } else {
+        None
+    }
+}
+
+/// One hollow button: a thin outline and its icon, brighter under the
+/// pointer. The new-session one is also bright while it has the keyboard;
+/// resume has it whenever nothing else does, and says so in its tooltip.
+fn icon_button(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    chrome: &Chrome,
+    at: Rect,
+    id: egui::Id,
+    kind: Pressed,
+    tip: &str,
+) -> egui::Response {
+    let response = ui
+        .interact(at, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tip);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tip));
+    let bright = response.hovered() || (kind == Pressed::New && response.has_focus());
+    let (outline, icon) = if bright {
+        (chrome.dim, chrome.fg)
+    } else {
+        (chrome.dim.gamma_multiply(0.5), chrome.dim)
+    };
+    painter.rect_stroke(at, 6.0, Stroke::new(1.0, outline), StrokeKind::Inside);
+    draw_icon(painter, at.center(), kind, icon);
+    response
+}
+
+/// The icons, as shapes rather than font glyphs so they are crisp and
+/// centred: a cassette deck's play triangle, and an arrow going round.
+fn draw_icon(p: &egui::Painter, c: egui::Pos2, kind: Pressed, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    match kind {
+        Pressed::Resume => {
+            // Its corners all as far from the centre, which is where the eye
+            // puts a triangle's middle.
+            let r = 7.5;
+            let corner = |deg: f32| c + r * Vec2::angled(deg.to_radians());
+            p.add(egui::Shape::closed_line(
+                vec![corner(0.0), corner(120.0), corner(240.0)],
+                stroke,
+            ));
+        }
+        Pressed::New => {
+            // Clockwise from the right, round to the upper right, where the
+            // head points on across the gap.
+            let (r, from, to) = (6.5, 0.0_f32, 290.0_f32);
+            let on = |deg: f32| c + r * Vec2::angled(deg.to_radians());
+            const STEPS: u8 = 40;
+            let arc = (0..=STEPS)
+                .map(|i| on(from + (to - from) * f32::from(i) / f32::from(STEPS)))
+                .collect();
+            p.add(egui::Shape::line(arc, stroke));
+            let out = Vec2::angled(to.to_radians());
+            let ahead = Vec2::new(-out.y, out.x);
+            let end = on(to);
+            p.add(egui::Shape::convex_polygon(
+                vec![end + out * 3.4, end + ahead * 5.0, end - out * 3.4],
+                color,
+                Stroke::NONE,
+            ));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_frame::RunFrame;
+
+    const BAR: Rect = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(700.0, BAR_H));
+
+    /// One frame of a parked bar, with `events` coming in.
+    fn bar(ctx: &egui::Context, tab: u64, events: Vec<egui::Event>) -> Option<Pressed> {
+        let input = egui::RawInput {
+            screen_rect: Some(BAR),
+            events,
+            ..Default::default()
+        };
+        let chrome = Chrome::from_theme(&giverny_term::render::theme::Theme::monet_dark());
+        let mut pressed = None;
+        ctx.run_frame(input, |ui| {
+            pressed = parked_bar(ui, BAR, &chrome, TabId(tab), "Claude", true);
+        });
+        pressed
+    }
+
+    fn key(key: egui::Key) -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    #[test]
+    fn a_click_says_which_button_it_was() {
+        let (resume, new, _) = place_buttons(BAR, 200.0);
+        for (at, want) in [
+            (resume.center(), Some(Pressed::Resume)),
+            (new.center(), Some(Pressed::New)),
+            (egui::pos2(resume.max.x + BUTTON_GAP / 2.0, 1.0), None),
+        ] {
+            let ctx = egui::Context::default();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            bar(&ctx, 1, vec![egui::Event::PointerMoved(at)]);
+            assert_eq!(bar(&ctx, 1, vec![button(true)]), None);
+            assert_eq!(bar(&ctx, 1, vec![button(false)]), want);
+        }
+    }
+
+    #[test]
+    fn enter_resumes_unless_the_keyboard_was_moved_to_new_session() {
+        let ctx = egui::Context::default();
+        bar(&ctx, 1, vec![]);
+        assert_eq!(bar(&ctx, 1, key(egui::Key::Enter)), Some(Pressed::Resume));
+        bar(&ctx, 1, key(egui::Key::Tab));
+        bar(&ctx, 1, vec![]);
+        assert_eq!(bar(&ctx, 1, key(egui::Key::Enter)), Some(Pressed::New));
+        // Another parked tab: Enter is resume there again.
+        for _ in 0..3 {
+            bar(&ctx, 2, vec![]);
+        }
+        assert_eq!(bar(&ctx, 2, key(egui::Key::Enter)), Some(Pressed::Resume));
+    }
+
+    #[test]
+    fn both_buttons_fit_a_narrow_pane_where_the_label_gives_way() {
+        let (resume, new, label) = place_buttons(BAR, 200.0);
+        assert!(label);
+        assert!((resume.union(new).center() - BAR.center()).length() < 1.0);
+        let narrow = Rect::from_min_size(egui::pos2(300.0, 0.0), Vec2::new(130.0, BAR_H));
+        let (resume, new, label) = place_buttons(narrow, 200.0);
+        assert!(!label);
+        assert!(narrow.contains_rect(resume) && narrow.contains_rect(new));
+        assert!(!resume.intersects(new));
+    }
+
+    #[test]
+    fn a_new_session_is_covered_as_a_resume_is_and_says_so() {
+        let mut park = Park::default();
+        let t0 = Instant::now();
+        let tab = TabId(5);
+        park.start_new(tab, t0);
+        assert!(park.starting_new(tab));
+        assert!(park.covering(tab, false, false, t0));
+        park.agent_started(tab, t0);
+        assert!(!park.covering(tab, false, false, t0 + RESUME_SETTLE));
+        assert!(!park.starting_new(tab));
+        park.start_resuming(tab, t0);
+        assert!(!park.starting_new(tab));
+    }
 
     #[test]
     fn a_launch_flag_resume_drops_keeps_the_tab_from_parking_by_itself() {
