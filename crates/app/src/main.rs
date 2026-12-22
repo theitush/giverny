@@ -7877,6 +7877,7 @@ impl App {
         let mut header = None;
         let mut shown_row = None;
         if self.cfg.claude.management_panel {
+            let widths = self.layout.pane_widths;
             let (click, line) = management_panel::show(
                 &mut self.agent_views,
                 tab,
@@ -7892,10 +7893,14 @@ impl App {
                     jiff::Timestamp::now(),
                 ),
                 &self.cfg.management_panel,
+                &mut self.layout.pane_widths,
                 &self.chrome,
                 &mut self.shared,
                 ui,
             );
+            if self.layout.pane_widths != widths {
+                self.state_dirty = true;
+            }
             if let Some(click) = click {
                 // A row clicked under another terminal of the split moves the
                 // keyboard there first, as a click on its grid does.
