@@ -1040,18 +1040,23 @@ fn wsl_holders(session: &str, shells: &[Shell]) -> Option<Vec<Pids>> {
     let mut young = false;
     for sh in shells {
         let first = *asked.entry(sh.id.clone()).or_insert(now);
-        // Under this session, or the one its claude started as (giverny#583).
-        let tail = format!("/{}", sh.id);
-        let pids = r
-            .held
-            .get(&format!("{session}{tail}"))
-            .or_else(|| r.held.iter().find(|(k, _)| k.ends_with(&tail)).map(|e| e.1))
-            .cloned()
-            .unwrap_or_default();
+        let pids = held_by(&r.held, session, &sh.id);
         young |= pids.is_empty() && now.duration_since(first) < WSL_FIRST_LOOK;
         out.push(pids);
     }
     (!young).then_some(out)
+}
+
+/// Who holds shell `id`'s output file in a WSL reading, keyed
+/// `<session folder>/<id>`: under `session`'s folder, else under any, the
+/// one its claude started as (giverny#583, giverny#565).
+#[cfg(any(windows, test))]
+fn held_by(held: &std::collections::BTreeMap<String, Pids>, session: &str, id: &str) -> Pids {
+    let tail = format!("/{id}");
+    held.get(&format!("{session}{tail}"))
+        .or_else(|| held.iter().find(|(k, _)| k.ends_with(&tail)).map(|e| e.1))
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// What the pane knows of one shell.
@@ -1179,8 +1184,6 @@ mod tests {
     const T0: u64 = 1_790_000_000_000;
     const MIN: u64 = 60_000;
 
-    /// A command is named past its setup and wrappers (giverny#476), and a
-    /// `python -m` run by its module (giverny#564).
     /// giverny#583: a resumed session's shells write under the id its claude
     /// started with, not the session's own; the shell's id finds them.
     #[cfg(target_os = "linux")]
@@ -1210,6 +1213,32 @@ mod tests {
         assert_eq!(found[1].running, Some(false), "a whole id only");
     }
 
+    /// The Windows app's look, in WSL's reading, finds it the same way
+    /// (giverny#565).
+    #[test]
+    fn a_resumed_sessions_shell_is_found_in_wsls_reading() {
+        let held = [
+            ("first-id/b565x".to_string(), vec![(42, 9)]),
+            ("other-id/b1".to_string(), vec![(7, 1)]),
+            ("resumed-id/b1".to_string(), vec![(8, 2)]),
+        ]
+        .into();
+        assert_eq!(held_by(&held, "resumed-id", "b565x"), vec![(42, 9)]);
+        assert_eq!(held_by(&held, "first-id", "b565x"), vec![(42, 9)]);
+        assert_eq!(
+            held_by(&held, "resumed-id", "b1"),
+            vec![(8, 2)],
+            "own first"
+        );
+        assert!(
+            held_by(&held, "resumed-id", "565x").is_empty(),
+            "a whole id only"
+        );
+        assert!(held_by(&held, "resumed-id", "b2").is_empty());
+    }
+
+    /// A command is named past its setup and wrappers (giverny#476), and a
+    /// `python -m` run by its module (giverny#564).
     #[test]
     fn a_command_is_named_past_its_setup() {
         let cases = [

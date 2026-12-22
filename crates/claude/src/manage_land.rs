@@ -680,6 +680,45 @@ mod tests {
         assert_eq!(deliver(&dir, s, T0 + 31 * MIN), None);
     }
 
+    /// giverny#512: a worker that handed back, its transcript written a
+    /// moment ago and no finish notice for it in the session's: `land`
+    /// alone takes it for one still at work. Its end lands the row, its
+    /// clock stopped there, and a `land` after that is not refused.
+    #[test]
+    fn a_worker_that_handed_back_lands_though_its_transcript_looks_live() {
+        let (dir, s) = (scratch("handback"), "land-handback");
+        let cfg = dir.join("claude");
+        let sub = cfg.join("projects/-work").join(s).join("subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        let now = manage::now_ms() / 1000 * 1000;
+        run(&dir, s, "start t1 --eta 20 --agent w1", now - 10 * MIN).unwrap();
+        std::fs::write(
+            sub.join("agent-w1.jsonl"),
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"h1","name":"SubagentHandback","input":{"message":"done"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"h1","content":"ok"}]},"toolEndsTurn":true}
+"#,
+        )
+        .unwrap();
+        let land = |at: u64| {
+            let flags = Flags {
+                claude_dir: Some(cfg.clone()),
+                ..Flags::default()
+            };
+            manage::run_in(&dir, s, &Cmd::Land("t1".into()), &flags, at)
+        };
+        // The look that refused it, before its end is known.
+        let e = land(now).unwrap_err();
+        assert!(e.contains("still working"), "{e}");
+        worker_stopped(&dir, &stop(s, "w1"), now);
+        let r = the_row(&dir, s, "t1");
+        assert_eq!(manage::stage_of(&r), Some(feed::Stage::Done));
+        assert_eq!(manage::ms_of(&r, "ended"), Some(now));
+        land(now + 3 * MIN).expect("landed already: not refused");
+        let r = the_row(&dir, s, "t1");
+        assert_eq!(manage::ms_of(&r, "ended"), Some(now));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     struct Quiet;
     impl crate::manage_progress::Look for Quiet {
         fn work(&self, _: &Map<String, Value>, _: &str, _: u64) -> crate::manage_progress::Work {
