@@ -1265,18 +1265,21 @@ fn view_switch(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
         Color32::from_rgba_unmultiplied(255, 255, 255, 10),
     );
 
-    let half = width / 2.0;
-    for (index, (view, label)) in [
-        (RailView::Categories, "categories"),
-        (RailView::Repos, "repos"),
+    let labels = ["categories", "repos"].map(|label| {
+        ui.painter()
+            .layout_no_wrap(label.into(), FontId::monospace(11.0), c.dim)
+            .size()
+            .x
+    });
+    let split = track.min.x + switch_split(width, labels);
+    let (left, right) = track.split_left_right_at_x(split);
+    for (index, (view, label, seg)) in [
+        (RailView::Categories, "categories", left),
+        (RailView::Repos, "repos", right),
     ]
     .into_iter()
     .enumerate()
     {
-        let seg = Rect::from_min_size(
-            Pos2::new(track.min.x + half * index as f32, track.min.y),
-            Vec2::new(half, H),
-        );
         let resp = ui.interact(
             seg,
             ui.scope_id().with(("rail-view", index)),
@@ -1313,6 +1316,15 @@ fn view_switch(app: &App, ui: &mut Ui, actions: &mut Vec<Action>) {
         }
     }
     ui.add_space(2.0);
+}
+
+/// Where the switch's first segment ends: in the middle, or further right
+/// where half is too narrow for the longer first label, and never so far that
+/// the second has less air around its own.
+fn switch_split(width: f32, labels: [f32; 2]) -> f32 {
+    const PAD: f32 = 8.0;
+    let spare = (width - labels[0] - labels[1]).max(0.0);
+    (width / 2.0).max(labels[0] + 2.0 * PAD.min(spare / 4.0))
 }
 
 const STOP_TIP: &str =
@@ -3406,13 +3418,11 @@ fn settings_button(app: &App, ui: &mut Ui, rect: Rect, actions: &mut Vec<Action>
         Stroke::new(1.0, stroke),
         egui::StrokeKind::Inside,
     );
-    p.text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        "⚙",
-        FontId::monospace(13.0),
-        if open || hovered { c.fg } else { c.dim },
-    );
+    // Centred by its ink: the glyph is small in its line box and sits low.
+    let color = if open || hovered { c.fg } else { c.dim };
+    let galley = p.layout_no_wrap("⚙".into(), FontId::monospace(19.0), color);
+    let at = rect.center() - galley.mesh_bounds.center().to_vec2();
+    p.galley(at, galley, color);
     if response.clicked() {
         actions.push(Action::ToggleSettings);
     }
@@ -3921,6 +3931,19 @@ mod tests {
             summed(&[u(1, 1, None), u(1, 1, None)]).unwrap().gpu_mb,
             None
         );
+    }
+
+    /// Halves while both labels fit in them; at the rail's narrowest the
+    /// longer label takes the room it needs and both keep some air (#585).
+    #[test]
+    fn the_view_switch_fits_both_labels() {
+        let labels = [66.0, 33.0];
+        assert_eq!(switch_split(178.0, labels), 89.0);
+        for width in [118.0, 130.0, 148.0, 178.0, 358.0] {
+            let split = switch_split(width, labels);
+            assert!(split - labels[0] >= 8.0, "categories cut at {width}");
+            assert!(width - split - labels[1] >= 8.0, "repos cut at {width}");
+        }
     }
 
     #[test]
