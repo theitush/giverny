@@ -84,6 +84,7 @@ use giverny_claude::subagents::{Outcome, SubagentRow, Tracker};
 use giverny_claude::worker_log::WorkerLog;
 use giverny_core::config::{CmdRows, DoneRows, ManagementPanelConfig, PaneColumns};
 use giverny_core::limits::{Limits, Machine, Mem, Resolved};
+use giverny_core::state::PaneWidths;
 use giverny_core::tabs::TabId;
 use giverny_term::widget::RenderShared;
 
@@ -112,6 +113,9 @@ const NOW_W: usize = 28;
 /// the state word that leads it, cut, `running…`, `waiting…`, `landing`.
 const NOW_MIN: usize = 8;
 const TOK_W: usize = 6;
+/// The narrowest a column can be dragged (giverny#573); NOW stops at
+/// [`NOW_MIN`], the use column at its text.
+const COL_MIN: usize = 3;
 const GAP: usize = 2;
 const MIN_TITLE: usize = 12;
 
@@ -154,6 +158,10 @@ struct View {
     holds: Vec<Hold>,
     /// The text dragged over, until the next press.
     sel: Option<Selection>,
+    /// The column being dragged to a width.
+    resizing: Option<Resizing>,
+    /// The frame the pane was last drawn in ([`Views::raise_edge`]).
+    drawn_pass: Option<u64>,
     /// Where the rows were drawn last frame, and the cell width: what the
     /// debug `drag` command aims at.
     rows_at: Vec<egui::Rect>,
@@ -520,6 +528,20 @@ impl Views {
     /// `Some(Some(row))` on a row.
     pub fn take_hover(&mut self, tab: TabId) -> Option<Option<RowClick>> {
         self.tabs.get_mut(&tab)?.hover.take()
+    }
+
+    /// Call once what is over `tab`'s pane is laid out: the edge the pane is
+    /// resized by goes on top of it ([`raise_resize_edge`]), if the pane was
+    /// drawn this frame.
+    pub fn raise_edge(&self, ui: &Ui, tab: TabId) {
+        let pass = ui.ctx().cumulative_pass_nr();
+        if self
+            .tabs
+            .get(&tab)
+            .is_some_and(|v| v.drawn_pass == Some(pass))
+        {
+            raise_resize_edge(ui, pane_salt(tab));
+        }
     }
 
     /// Debug builds: the row of `tab`'s pane that `pick` names (its feed
@@ -3803,7 +3825,8 @@ fn cut(s: &str, max: usize) -> String {
 /// the tab shows, in Claude Code's view or on Giverny's page: its row is
 /// lit as the selection. `header` names the worker the terminal's
 /// header is about, whose row comes back with the click, as
-/// the pane drew it.
+/// the pane drew it. `widths` are the columns' widths the user dragged,
+/// changed here as they drag.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     views: &mut Views,
@@ -3814,6 +3837,7 @@ pub fn show(
     header: Option<Shown<'_>>,
     limit: Option<Limit>,
     panel: &ManagementPanelConfig,
+    widths: &mut PaneWidths,
     chrome: &Chrome,
     shared: &mut RenderShared,
     ui: &mut Ui,
@@ -3971,7 +3995,7 @@ pub fn show(
     let min_h = row_h * 1.5;
     let max_h = (ui.available_height() * 0.5).max(row_h * 3.0);
     let fit = want.clamp(min_h, max_h);
-    let id = egui::Id::unique(("management_panel", tab));
+    let id = pane_salt(tab);
     follow_rows(ui, id, &mut view.fit, fit);
 
     let mut clicked = None;
@@ -3999,6 +4023,8 @@ pub fn show(
                     id.with("rows"),
                     &table,
                     &panel.columns,
+                    widths,
+                    &mut view.resizing,
                     viewed,
                     flash,
                     animate,
@@ -4021,6 +4047,7 @@ pub fn show(
             });
             outer.advance_cursor_after_rect(inner.min_rect());
         });
+    view.drawn_pass = Some(ui.ctx().cumulative_pass_nr());
     (clicked, header_line)
 }
 
@@ -4058,6 +4085,30 @@ fn panel_state_id(ui: &Ui, salt: egui::Id) -> egui::Id {
     ui.scope_id().with_salt(egui::IdSalt::new(salt))
 }
 
+/// The outer size egui keeps for the panel made with `salt` and shown in
+/// `ui`: the user's once they have dragged it. None before it was shown.
+pub fn panel_size(ui: &Ui, salt: egui::Id) -> Option<egui::Vec2> {
+    egui::PanelState::load(ui.ctx(), panel_state_id(ui, salt)).map(|s| s.size())
+}
+
+/// Put the edge the panel made with `salt` is resized by over whatever `ui`
+/// was given since. Its strip reaches a few points either side of the line,
+/// and the terminal above, laid out after the pane, had taken the line itself
+/// and the half over it: a drag from there selected text (giverny#573).
+fn raise_resize_edge(ui: &Ui, salt: egui::Id) {
+    // As egui names it (`resize_widget_id`).
+    let id = panel_state_id(ui, salt).with("__resize");
+    if let Some(edge) = ui.ctx().read_response(id) {
+        let top = egui::InteractOptions { move_to_top: true };
+        ui.interact_opt(edge.rect, id, Sense::click_and_drag(), top);
+    }
+}
+
+/// The id the pane of `tab` is made with.
+fn pane_salt(tab: TabId) -> egui::Id {
+    egui::Id::unique(("management_panel", tab))
+}
+
 /// Keep the pane sized to its rows as they come and go, until the user
 /// drags it: egui remembers a panel's height and only reads `default_size`
 /// the first time, so a pane opened with three rows would stay three rows
@@ -4068,7 +4119,7 @@ fn panel_state_id(ui: &Ui, salt: egui::Id) -> egui::Id {
 /// the `ui` it is shown in (egui 0.38, [`panel_state_id`]).
 fn follow_rows(ui: &Ui, salt: egui::Id, fit: &mut Option<f32>, want: f32) {
     let (ctx, id) = (ui.ctx(), panel_state_id(ui, salt));
-    let stored = egui::containers::panel::PanelState::load(ctx, id).map(|s| s.size().y);
+    let stored = panel_size(ui, salt).map(|s| s.y);
     match (stored, *fit) {
         // First sight: default_size applies.
         (None, _) => *fit = Some(want),
@@ -4148,15 +4199,19 @@ fn table_cols(width: f32, cell_w: f32, ppp: f32, bar_lane: f32) -> usize {
 /// [`GAP`] from the one before, and TASK takes what is left.
 struct Cols {
     on: PaneColumns,
+    stagew: usize,
     idw: usize,
     taskw: usize,
     x_task: usize,
+    elw: usize,
     x_el_end: usize,
+    etaw: usize,
     x_eta_end: usize,
     x_now: usize,
-    /// NOW's width: [`NOW_W`], less what the pane is short of, down to
-    /// [`NOW_MIN`] (giverny#574).
+    /// NOW's width: [`NOW_W`] or as dragged, less what the pane is short
+    /// of, down to [`NOW_MIN`] (giverny#574).
     noww: usize,
+    tokw: usize,
     x_tok_end: usize,
     /// The use column, the last: a [`usage_cell`] wide while any row is Running
     /// or Done, not there at all while every row is Next up. It ends on
@@ -4164,88 +4219,150 @@ struct Cols {
     /// does ([`table_cols`]).
     usew: usize,
     x_use: usize,
+    /// The use cell's own width, its least: it is never cut.
+    use_least: usize,
+    /// The cells a column can still grow by: what TASK has over its floor.
+    spare: usize,
     /// The table nests rows ([`Table::nested`]).
     nested: bool,
 }
 
-impl Cols {
-    /// Every column on.
-    #[cfg(test)]
-    fn new(table: &Table, cols: usize) -> Self {
-        Self::shown(table, cols, &PaneColumns::default())
+/// A column that can be dragged to a width (giverny#573): all but the
+/// title, which takes the room the others leave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PaneCol {
+    Stage,
+    Id,
+    Elapsed,
+    Eta,
+    Now,
+    Tokens,
+    Usage,
+}
+
+impl PaneCol {
+    /// The user's width for it.
+    fn slot(self, w: &mut PaneWidths) -> &mut Option<u16> {
+        match self {
+            PaneCol::Stage => &mut w.stage,
+            PaneCol::Id => &mut w.id,
+            PaneCol::Elapsed => &mut w.elapsed,
+            PaneCol::Eta => &mut w.eta,
+            PaneCol::Now => &mut w.now,
+            PaneCol::Tokens => &mut w.tokens,
+            PaneCol::Usage => &mut w.usage,
+        }
+    }
+}
+
+/// A gap that resizes a column when dragged.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ColGap {
+    col: PaneCol,
+    /// The gap's middle, in cells from the row's left.
+    at: f32,
+    /// The gap is on the column's right, so it widens as the gap moves
+    /// right; else on its left, and it widens as the gap moves left.
+    after: bool,
+}
+
+/// One column's width: what it sizes itself to, the least it can be, and
+/// what it gets.
+#[derive(Clone, Copy)]
+struct ColW {
+    auto: usize,
+    w: usize,
+}
+
+impl ColW {
+    /// `auto` wide, or as the user dragged it, `least` at the least; none
+    /// when the column has nothing to show.
+    fn new(shown: bool, auto: usize, least: usize, user: Option<u16>) -> Self {
+        if !shown || auto == 0 {
+            return ColW { auto: 0, w: 0 };
+        }
+        let w = user.map_or(auto, |u| usize::from(u).max(least.min(auto)));
+        ColW { auto, w }
     }
 
-    fn shown(table: &Table, cols: usize, on: &PaneColumns) -> Self {
-        let idw = if on.id {
+    /// Give up to `short` cells back, down to `least`.
+    fn give(&mut self, short: &mut usize, least: usize) {
+        let cut = self.w.saturating_sub(least).min(*short);
+        self.w -= cut;
+        *short -= cut;
+    }
+}
+
+impl Cols {
+    /// Every column on, none dragged.
+    #[cfg(test)]
+    fn new(table: &Table, cols: usize) -> Self {
+        Self::shown(table, cols, &PaneColumns::default(), &PaneWidths::default())
+    }
+
+    fn shown(table: &Table, cols: usize, on: &PaneColumns, user: &PaneWidths) -> Self {
+        let longest = |f: fn(&Line) -> &str| {
             table
                 .lines
                 .iter()
-                .map(|l| l.id.chars().count())
+                .map(|l| f(l).chars().count())
                 .max()
                 .unwrap_or(0)
-        } else {
-            0
         };
+        let mut stage = ColW::new(on.stage, STAGE_W, COL_MIN, user.stage);
+        let mut id = ColW::new(on.id, longest(|l| &l.id), COL_MIN, user.id);
+        let mut el = ColW::new(on.elapsed, EL_W, COL_MIN, user.elapsed);
+        let mut eta = ColW::new(on.eta, ETA_W, COL_MIN, user.eta);
+        let mut now = ColW::new(on.now, NOW_W, NOW_MIN, user.now);
+        let mut tok = ColW::new(on.tokens, TOK_W, COL_MIN, user.tokens);
         // Every Running and Done row has a cell, all of one width
-        // ([`usage_cell`]), a Next up row none.
-        let usew = if on.usage {
-            table
-                .lines
-                .iter()
-                .map(|l| l.usage.chars().count())
-                .max()
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        // The columns right of TASK, each with the gap before it, NOW
-        // `noww` wide.
-        let fixed_right = |noww: usize| -> usize {
-            [
-                (on.elapsed, EL_W),
-                (on.eta, ETA_W),
-                (on.now, noww),
-                (on.tokens, TOK_W),
-                (usew > 0, usew),
-            ]
-            .iter()
-            .filter(|(shown, _)| *shown)
-            .map(|(_, w)| w + GAP)
-            .sum()
-        };
-        let stage_cols = if on.stage { STAGE_W + GAP } else { 0 };
+        // ([`usage_cell`]), a Next up row none. It is never cut.
+        let use_auto = longest(|l| &l.usage);
+        let mut usage = ColW::new(on.usage, use_auto, use_auto, user.usage);
         // TASK is the id and the title; with the title off, just the id.
         // However narrow the pane, it holds the id and, on every row, its
         // nesting, a few cells of title and a folded row's short note
         // (`+3`), so nothing spills into ELAPSED (giverny#464).
-        let least_task = if on.title {
-            let id_room = if idw > 0 { idw + 1 } else { 0 };
-            let least = table
-                .lines
-                .iter()
-                .map(|l| {
-                    let note = l.fold.as_ref().map(Fold::short_note).unwrap_or_default();
-                    let note = if note.is_empty() {
-                        0
-                    } else {
-                        note.chars().count() + 2
-                    };
-                    nest_head(l, table.nested).chars().count() + note + TITLE_KEEP
-                })
-                .max()
-                .unwrap_or(0);
-            id_room + MIN_TITLE.max(least)
-        } else {
-            idw
+        let least_title = table
+            .lines
+            .iter()
+            .map(|l| {
+                let note = l.fold.as_ref().map(Fold::short_note).unwrap_or_default();
+                let note = if note.is_empty() {
+                    0
+                } else {
+                    note.chars().count() + 2
+                };
+                nest_head(l, table.nested).chars().count() + note + TITLE_KEEP
+            })
+            .max()
+            .unwrap_or(0)
+            .max(MIN_TITLE);
+        let least_task = |idw: usize| match (on.title, idw) {
+            (false, _) => idw,
+            (true, 0) => least_title,
+            (true, _) => idw + 1 + least_title,
         };
         // Room the pane is short of comes out of NOW first, whose text is
         // cut with `…` anyway (its hover has it all), down to [`NOW_MIN`]
-        // (giverny#574); only past that does the table run off the right.
-        let short = (stage_cols + least_task + fixed_right(NOW_W)).saturating_sub(cols);
-        let noww = NOW_W.saturating_sub(short).max(NOW_MIN);
+        // (giverny#574); then out of what columns were dragged wider than
+        // they need, from the right: a width dragged in a wide pane never
+        // pushes the use column off a narrow one (giverny#573). Only past
+        // that does the table run off the right.
+        let right =
+            |cs: [ColW; 5]| -> usize { cs.iter().filter(|c| c.w > 0).map(|c| c.w + GAP).sum() };
+        let stage_cols = |s: ColW| if s.w > 0 { s.w + GAP } else { 0 };
+        let mut short = (stage_cols(stage) + least_task(id.w) + right([el, eta, now, tok, usage]))
+            .saturating_sub(cols);
+        now.give(&mut short, NOW_MIN);
+        for c in [&mut usage, &mut tok, &mut eta, &mut el, &mut id, &mut stage] {
+            c.give(&mut short, c.auto);
+        }
+        let around = stage_cols(stage) + right([el, eta, now, tok, usage]);
+        let least_task = least_task(id.w);
+        let spare = cols.saturating_sub(around + least_task);
         let taskw = if on.title {
-            cols.saturating_sub(stage_cols + fixed_right(noww))
-                .max(least_task)
+            least_task + spare
         } else {
             least_task
         };
@@ -4253,8 +4370,8 @@ impl Cols {
         // column's start and moves past it.
         let mut x = 0;
         let mut any = false;
-        let mut place = |shown: bool, w: usize| -> usize {
-            if !shown {
+        let mut place = |w: usize| -> usize {
+            if w == 0 {
                 return x;
             }
             let at = if any { x + GAP } else { 0 };
@@ -4262,30 +4379,87 @@ impl Cols {
             x = at + w;
             at
         };
-        place(on.stage, STAGE_W);
-        let x_task = place(taskw > 0, taskw);
-        let x_el_end = place(on.elapsed, EL_W) + EL_W;
-        let x_eta_end = place(on.eta, ETA_W) + ETA_W;
-        let x_now = place(on.now, noww);
-        let x_tok_end = place(on.tokens, TOK_W) + TOK_W;
+        place(stage.w);
+        let x_task = place(taskw);
+        let x_el_end = place(el.w) + el.w;
+        let x_eta_end = place(eta.w) + eta.w;
+        let x_now = place(now.w);
+        let x_tok_end = place(tok.w) + tok.w;
         // The use column ends on the table's last column even when TASK
         // does not stretch to fill (the title off), never closer than a
         // gap to what is before it.
-        let x_use = place(usew > 0, usew).max(cols.saturating_sub(usew));
+        let x_use = place(usage.w).max(cols.saturating_sub(usage.w));
         Cols {
             on: *on,
-            idw,
+            stagew: stage.w,
+            idw: id.w,
             taskw,
             x_task,
+            elw: el.w,
             x_el_end,
+            etaw: eta.w,
             x_eta_end,
             x_now,
-            noww,
+            noww: now.w,
+            tokw: tok.w,
             x_tok_end,
-            usew,
+            usew: usage.w,
+            use_least: usage.auto,
             x_use,
+            spare,
             nested: table.nested,
         }
+    }
+
+    /// `col`'s width as laid out; 0 when it is not there.
+    fn width(&self, col: PaneCol) -> usize {
+        match col {
+            PaneCol::Stage => self.stagew,
+            PaneCol::Id => self.idw,
+            PaneCol::Elapsed => self.elw,
+            PaneCol::Eta => self.etaw,
+            PaneCol::Now => self.noww,
+            PaneCol::Tokens => self.tokw,
+            PaneCol::Usage => self.usew,
+        }
+    }
+
+    /// The gaps that can be dragged, each for one column (giverny#573).
+    /// TASK takes up what a column gives and gives what it takes, so a gap
+    /// left of the title is for the column before it and a gap right of it
+    /// for the column after it: either way it follows the pointer, and the
+    /// use column stays at the right edge. With the title off the blank is
+    /// left of the use column, and every other gap is on the title's left.
+    fn gaps(&self) -> Vec<ColGap> {
+        let half = GAP as f32 / 2.0;
+        // The id and the title are one space apart.
+        let id_half = if self.on.title { 0.5 } else { half };
+        let end = |x: usize, by: f32| x as f32 + by;
+        let mut out = Vec::new();
+        let mut add = |col, start: usize, end: f32, left_of_title: bool| {
+            if self.width(col) > 0 {
+                let after = left_of_title || !self.on.title && col != PaneCol::Usage;
+                let at = if after { end } else { start as f32 - half };
+                out.push(ColGap { col, at, after });
+            }
+        };
+        add(PaneCol::Stage, 0, end(self.stagew, half), true);
+        add(PaneCol::Id, 0, end(self.x_task + self.idw, id_half), true);
+        for (col, x_end) in [
+            (PaneCol::Elapsed, self.x_el_end),
+            (PaneCol::Eta, self.x_eta_end),
+            (PaneCol::Now, self.x_now + self.noww),
+            (PaneCol::Tokens, self.x_tok_end),
+            (PaneCol::Usage, self.x_use + self.usew),
+        ] {
+            let start = x_end.saturating_sub(self.width(col));
+            add(col, start, end(x_end, half), false);
+        }
+        // Side by side with the title off, the last column and the use
+        // column share one gap: it is the last column's.
+        out.dedup_by(|b, a| a.at == b.at);
+        out.retain(|g| g.at > 0.0);
+        out
     }
 
     /// The cells TASK leaves the title, past the id; `None` with the
@@ -4327,12 +4501,12 @@ impl Cols {
     fn segments(&self, line: &Line) -> Vec<(usize, String)> {
         let on = &self.on;
         let idw = self.idw;
-        // The id is never cut; the title fits in what is left
+        // The id is cut only when dragged narrower; the title fits in what is left
         // ([`fit_title`]).
         let title = |w: usize| fit_title(line, self.nested, w);
         let task = match self.title_w() {
-            None => line.id.clone(),
-            Some(w) if idw > 0 => format!("{:<idw$} {}", line.id, title(w)),
+            None => cut(&line.id, idw),
+            Some(w) if idw > 0 => format!("{:<idw$} {}", cut(&line.id, idw), title(w)),
             Some(w) => title(w),
         };
         let cell = |shown: bool, at: usize, text: String| {
@@ -4345,31 +4519,32 @@ impl Cols {
         // A row with no tokens (Next up) lends NOW the TOKENS column:
         // `queued for 3G behind demo#12` is longer than NOW.
         let now_w = if line.tokens.is_empty() && on.tokens {
-            self.noww + GAP + TOK_W
+            self.noww + GAP + self.tokw
         } else {
             self.noww
         };
+        // Whole at the column's own width, cut only when dragged narrower.
+        let narrow = |s: &str, w: usize, auto: usize| {
+            if w < auto { cut(s, w) } else { s.to_string() }
+        };
+        let elapsed = narrow(&line.elapsed, self.elw, EL_W);
+        let eta = narrow(eta_cell(line), self.etaw, ETA_W);
+        let tokens = narrow(&line.tokens, self.tokw, TOK_W);
+        // It ends on the last column however wide it was dragged.
+        let usage = cut(&line.usage, self.usew);
         vec![
-            cell(on.stage, 0, kind_word(line).to_string()),
+            cell(on.stage, 0, cut(kind_word(line), self.stagew)),
             cell(self.taskw > 0, self.x_task, task),
             // Right-aligned: the text ends at the column's last cell.
-            cell(
-                on.elapsed,
-                right_at(self.x_el_end, &line.elapsed),
-                line.elapsed.clone(),
-            ),
-            cell(
-                on.eta,
-                right_at(self.x_eta_end, eta_cell(line)),
-                eta_cell(line).into(),
-            ),
+            cell(on.elapsed, right_at(self.x_el_end, &elapsed), elapsed),
+            cell(on.eta, right_at(self.x_eta_end, &eta), eta),
             cell(on.now, self.x_now, cut(&line.now, now_w)),
+            cell(on.tokens, right_at(self.x_tok_end, &tokens), tokens),
             cell(
-                on.tokens,
-                right_at(self.x_tok_end, &line.tokens),
-                line.tokens.clone(),
+                self.usew > 0,
+                right_at(self.x_use + self.usew, &usage),
+                usage,
             ),
-            cell(self.usew > 0, self.x_use, cut(&line.usage, self.usew)),
         ]
     }
 }
@@ -4612,12 +4787,128 @@ fn rows_input(
     Some((out, resp))
 }
 
+// ------------------------------------------------------ column widths ----
+
+/// A column on its way to a new width: the pointer holds the gap beside it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Resizing {
+    gap: ColGap,
+    /// Its width when the drag began, and the pointer's x then.
+    from: usize,
+    x0: f32,
+}
+
+/// The table's columns in `cols` columns, the one being dragged following
+/// the pointer. It takes its room from TASK alone and stops where TASK is at
+/// its floor, so a drag never squeezes another column or moves the use
+/// column's end (giverny#573).
+fn lay_out(
+    ui: &Ui,
+    table: &Table,
+    cols: usize,
+    shown: &PaneColumns,
+    cw: f32,
+    widths: &mut PaneWidths,
+    resizing: &mut Option<Resizing>,
+) -> Cols {
+    let layout = Cols::shown(table, cols, shown, widths);
+    let Some(r) = *resizing else {
+        return layout;
+    };
+    let (pos, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
+    if !down {
+        *resizing = None;
+    }
+    let have = layout.width(r.gap.col);
+    let (Some(pos), true) = (pos, have > 0) else {
+        return layout;
+    };
+    let moved = ((pos.x - r.x0) / cw).round() as isize;
+    let moved = if r.gap.after { moved } else { -moved };
+    let least = match r.gap.col {
+        PaneCol::Now => NOW_MIN,
+        PaneCol::Usage => layout.use_least,
+        _ => COL_MIN,
+    };
+    let most = have + layout.spare;
+    let want = r
+        .from
+        .saturating_add_signed(moved)
+        .clamp(least.min(r.from).min(most), most);
+    if want == have {
+        return layout;
+    }
+    *r.gap.col.slot(widths) = u16::try_from(want).ok();
+    Cols::shown(table, cols, shown, widths)
+}
+
+/// The gaps between the columns of the rows at `rects`, reading `texts`: a
+/// drag resizes a gap's column, a double-click gives it back its own width.
+/// Registered after the rows, so they are over them; each a cell wide, clear
+/// of the text either side, and not there on a row whose text runs through
+/// it. The gap under the pointer or being dragged comes back, to be shown.
+#[allow(clippy::too_many_arguments)]
+fn col_gaps(
+    ui: &Ui,
+    id: egui::Id,
+    layout: &Cols,
+    rects: &[egui::Rect],
+    texts: &[String],
+    cw: f32,
+    widths: &mut PaneWidths,
+    resizing: &mut Option<Resizing>,
+) -> Option<f32> {
+    let mut lit = None;
+    let between = ui.spacing().item_spacing.y / 2.0;
+    for gap in layout.gaps() {
+        let cells = (gap.at - 0.5).floor() as usize..(gap.at + 0.5).ceil() as usize;
+        for (i, (rect, text)) in rects.iter().zip(texts).enumerate() {
+            let mut under = text.chars().skip(cells.start).take(cells.len());
+            if !under.all(|c| c == ' ') {
+                continue;
+            }
+            let x = rect.left() + gap.at * cw;
+            let strip = egui::Rect::from_x_y_ranges(
+                x - cw / 2.0..=x + cw / 2.0,
+                rect.top() - between..=rect.bottom() + between,
+            );
+            let resp = ui.interact(strip, id.with((gap.col, i)), Sense::click_and_drag());
+            if resp.double_clicked() {
+                *gap.col.slot(widths) = None;
+                ui.ctx().request_repaint();
+            } else if resp.drag_started_by(egui::PointerButton::Primary)
+                && let Some(from) = ui.input(|i| i.pointer.press_origin())
+            {
+                *resizing = Some(Resizing {
+                    gap,
+                    from: layout.width(gap.col),
+                    x0: from.x,
+                });
+                ui.ctx().request_repaint();
+            }
+            if resp.hovered() {
+                lit = Some(gap.at);
+            }
+        }
+    }
+    if let Some(r) = resizing {
+        let mut gaps = layout.gaps().into_iter();
+        lit = gaps.find(|g| g.col == r.gap.col).map(|g| g.at);
+    }
+    if lit.is_some() {
+        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+    }
+    lit
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_table(
     ui: &mut Ui,
     id: egui::Id,
     table: &Table,
     shown: &PaneColumns,
+    widths: &mut PaneWidths,
+    resizing: &mut Option<Resizing>,
     viewed: Option<Shown<'_>>,
     flash: Option<(&HashSet<String>, f32)>,
     animate: bool,
@@ -4629,7 +4920,7 @@ fn draw_table(
     sel: &mut Option<Selection>,
 ) -> Drew {
     let cw = cell.x.max(1.0);
-    let layout = Cols::shown(table, cols, shown);
+    let layout = lay_out(ui, table, cols, shown, cw, widths, resizing);
     let mut segs: Vec<Vec<(usize, String)>> =
         table.lines.iter().map(|l| layout.segments(l)).collect();
     if let Some(footer) = &table.footer {
@@ -4666,6 +4957,8 @@ fn draw_table(
         row.interact_rect = rects[i];
         row.on_hover_text(table.lines[i].tip());
     }
+    let rows = &rects[..n];
+    let lit = col_gaps(ui, id, &layout, rows, &texts, cw, widths, resizing);
     let sel_fill = ui.visuals().selection.bg_fill;
     let p = ui.painter().clone();
 
@@ -4746,6 +5039,14 @@ fn draw_table(
             }
             shared.paint_text(&p, at, s, ink);
         }
+    }
+    // The gap a drag would move, or is moving.
+    if let (Some(at), Some(first), Some(last)) = (lit, rows.first(), rows.last()) {
+        p.vline(
+            first.left() + at * cw,
+            first.top()..=last.bottom(),
+            egui::Stroke::new(1.0, chrome.dim),
+        );
     }
     // A click on a row's fold toggle, or the space after it, folds or
     // unfolds what hangs under it (giverny#464) and opens nothing; so does
@@ -5078,55 +5379,156 @@ mod tests {
         assert_eq!(table(&fg).lines[0].now, "running · python sim.py");
     }
 
-    /// The pane grows as rows come (giverny#566: ended ones stay), at a
-    /// fractional scale too, until the user drags it.
-    #[test]
-    fn the_pane_follows_its_rows() {
+    /// One frame of a 900×700 window with `events` in it.
+    fn panel_frame(ctx: &egui::Context, events: Vec<egui::Event>, ui: impl FnMut(&mut Ui)) {
         use crate::test_frame::RunFrame as _;
-        for ppp in [1.0, 1.25, 1.5] {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run_frame(input, ui);
+    }
+
+    /// A pointer drag, as the frames a window would get it in.
+    fn drag_frames(from: egui::Pos2, to: egui::Pos2) -> Vec<Vec<egui::Event>> {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![
+            vec![egui::Event::PointerMoved(from)],
+            vec![button(from, true)],
+            vec![egui::Event::PointerMoved(from + (to - from) * 0.5)],
+            vec![egui::Event::PointerMoved(to)],
+            vec![button(to, false)],
+            vec![],
+        ]
+    }
+
+    /// The pane as `show` lays it out, over rows that come and go.
+    struct FollowedPane {
+        ctx: egui::Context,
+        fit: Option<f32>,
+        height: f32,
+    }
+
+    impl FollowedPane {
+        fn new(ppp: f32) -> Self {
             let ctx = egui::Context::default();
             ctx.set_pixels_per_point(ppp);
+            FollowedPane {
+                ctx,
+                fit: None,
+                height: 0.0,
+            }
+        }
+
+        fn want(rows: usize) -> f32 {
+            pane_height(rows, 17.3, 3.0, 10.0)
+        }
+
+        fn frame(&mut self, rows: usize, events: Vec<egui::Event>) {
             let id = egui::Id::unique("rows");
-            let mut fit = None;
-            let mut kept = id;
-            for rows in [1usize, 2, 3, 5, 6, 4] {
-                let want = pane_height(rows, 17.3, 3.0, 10.0);
-                for _ in 0..3 {
-                    let input = egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(
-                            egui::Pos2::ZERO,
-                            egui::vec2(900.0, 700.0),
-                        )),
-                        ..Default::default()
-                    };
-                    let _ = ctx.run_frame(input, |ui| {
-                        kept = panel_state_id(ui, id);
-                        follow_rows(ui, id, &mut fit, want);
-                        egui::Panel::bottom(id)
-                            .resizable(true)
-                            .default_size(want)
-                            .size_range(20.0..=350.0)
-                            .frame(pane_frame(Color32::BLACK))
-                            .show(ui, |ui| {
-                                // As `show` lays the table out.
-                                let full = ui.available_rect_before_wrap();
-                                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(full));
-                                rows_scroll().show(&mut inner, |ui| {
-                                    ui.allocate_space(egui::vec2(50.0, want - 10.0));
-                                });
-                                ui.advance_cursor_after_rect(inner.min_rect());
-                            });
+            let want = Self::want(rows);
+            let (fit, height) = (&mut self.fit, &mut self.height);
+            panel_frame(&self.ctx, events, |ui| {
+                follow_rows(ui, id, fit, want);
+                egui::Panel::bottom(id)
+                    .resizable(true)
+                    .default_size(want)
+                    .size_range(20.0..=350.0)
+                    .frame(pane_frame(Color32::BLACK))
+                    .show(ui, |ui| {
+                        let full = ui.available_rect_before_wrap();
+                        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(full));
+                        rows_scroll().show(&mut inner, |ui| {
+                            ui.allocate_space(egui::vec2(50.0, want - 10.0));
+                        });
+                        ui.advance_cursor_after_rect(inner.min_rect());
                     });
-                }
-                let h = egui::containers::panel::PanelState::load(&ctx, kept)
-                    .map(|s| s.size().y)
-                    .unwrap_or_default();
+                *height = panel_size(ui, id).expect("shown").y;
+            });
+        }
+
+        /// A few frames of `rows` rows; the height the pane settles at.
+        fn settle(&mut self, rows: usize) -> f32 {
+            for _ in 0..3 {
+                self.frame(rows, vec![]);
+            }
+            self.height
+        }
+    }
+
+    /// The pane grows as rows come and shrinks as they go (giverny#566), at
+    /// a fractional scale too.
+    #[test]
+    fn the_pane_follows_its_rows() {
+        for ppp in [1.0, 1.25, 1.5] {
+            let mut pane = FollowedPane::new(ppp);
+            for rows in [1usize, 2, 3, 5, 6, 4, 1, 3] {
+                let (h, want) = (pane.settle(rows), FollowedPane::want(rows));
                 assert!(
                     (h - want).abs() <= 1.0,
                     "{rows} rows at {ppp}: {h} for {want}"
                 );
             }
         }
+    }
+
+    /// Dragged by its edge, the pane keeps that height, whether rows come
+    /// or go (giverny#539).
+    #[test]
+    fn a_dragged_pane_keeps_its_height() {
+        for ppp in [1.0, 1.25, 1.5] {
+            for by in [90.0, -30.0] {
+                let mut pane = FollowedPane::new(ppp);
+                let before = pane.settle(4);
+                let edge = egui::pos2(450.0, 700.0 - before);
+                for events in drag_frames(edge, edge - egui::vec2(0.0, by)) {
+                    pane.frame(4, events);
+                }
+                for rows in [4usize, 9, 2, 5] {
+                    let h = pane.settle(rows);
+                    assert!(
+                        (h - (before + by)).abs() <= 1.0,
+                        "{rows} rows at {ppp}: {h} after {before} dragged by {by}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The width the rail is dragged to is the one read back to be saved
+    /// (giverny#539): egui keeps it under the `ui`'s id, not the salt alone.
+    #[test]
+    fn a_dragged_rails_width_is_read_back() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("rail");
+        let mut width = None;
+        let mut frame = |events| {
+            panel_frame(&ctx, events, |ui| {
+                egui::Panel::left(id)
+                    .resizable(true)
+                    .default_size(240.0)
+                    .size_range(180.0..=420.0)
+                    .show(ui, |ui| ui.take_available_space());
+                width = panel_size(ui, id).map(|s| s.x);
+            });
+            width
+        };
+        assert_eq!(frame(vec![]), Some(240.0));
+        let edge = egui::pos2(240.0, 300.0);
+        let mut last = None;
+        for events in drag_frames(edge, edge + egui::vec2(70.0, 0.0)) {
+            last = frame(events);
+        }
+        assert_eq!(last, Some(310.0));
     }
 
     /// giverny#566: an ended call stays as a Done Cmd row, the session's own
@@ -6128,10 +6530,14 @@ mod tests {
         t
     }
 
+    fn assert_fits(t: &Table, cols: usize) -> Cols {
+        assert_fits_at(t, cols, &PaneWidths::default())
+    }
+
     /// The table's columns don't overlap, and the use cell is whole and
     /// ends on its last column.
-    fn assert_fits(t: &Table, cols: usize) -> Cols {
-        let c = Cols::new(t, cols);
+    fn assert_fits_at(t: &Table, cols: usize, widths: &PaneWidths) -> Cols {
+        let c = Cols::shown(t, cols, &PaneColumns::default(), widths);
         for l in &t.lines {
             let s = c.segments(l);
             let end = |(at, t): &(usize, String)| at + t.chars().count();
@@ -6143,7 +6549,7 @@ mod tests {
             );
             // TASK never spills into ELAPSED (giverny#464), nor any cell
             // into the next.
-            assert!(c.x_task + c.taskw + GAP <= c.x_el_end - EL_W, "{cols}");
+            assert!(c.x_task + c.taskw + GAP <= c.x_el_end - c.elw, "{cols}");
             let cells: Vec<_> = s.iter().filter(|(_, t)| !t.is_empty()).collect();
             for p in cells.windows(2) {
                 assert!(end(p[0]) + GAP <= p[1].0, "{cols}: {s:?}");
@@ -6192,6 +6598,278 @@ mod tests {
         }
         for cols in 90..110 {
             assert!(assert_fits(&t, cols).noww < NOW_W, "{cols}");
+        }
+    }
+
+    /// Widths dragged in a wide pane, on a narrow one: the use column stays
+    /// whole on the last column and TASK keeps its floor wherever they would
+    /// with none dragged. NOW gives first, then what is wider than it needs.
+    #[test]
+    fn dragged_widths_never_push_the_use_column_off() {
+        let t = use_rows("old-inputs", true);
+        let wide = PaneWidths {
+            stage: Some(12),
+            id: Some(20),
+            elapsed: Some(16),
+            eta: Some(20),
+            now: Some(60),
+            tokens: Some(12),
+            usage: Some(60),
+        };
+        let floor = Cols::new(&t, 60).title_w();
+        for cols in 109..=300 {
+            let c = assert_fits_at(&t, cols, &wide);
+            assert!(c.title_w() >= floor, "{cols}");
+        }
+        let c = assert_fits_at(&t, 300, &wide);
+        assert_eq!((c.stagew, c.idw, c.elw, c.etaw), (12, 20, 16, 20));
+        assert_eq!((c.noww, c.tokw, c.usew), (60, 12, 60));
+        // Every column at its narrowest: cut, never into the next.
+        let narrow = PaneWidths {
+            stage: Some(1),
+            id: Some(1),
+            elapsed: Some(1),
+            eta: Some(1),
+            now: Some(1),
+            tokens: Some(1),
+            usage: Some(1),
+        };
+        let c = assert_fits_at(&t, 140, &narrow);
+        assert_eq!((c.stagew, c.idw, c.elw, c.etaw), (3, 3, 3, 3));
+        assert_eq!((c.noww, c.tokw), (NOW_MIN, 3));
+        assert!(c.segments(&t.lines[0])[1].1.starts_with("ol… "));
+    }
+
+    /// The rows and their gaps as `draw_table` handles them, in cells of 6
+    /// by 20 points from the window's corner.
+    struct DraggedTable {
+        ctx: egui::Context,
+        table: Table,
+        shown: PaneColumns,
+        widths: PaneWidths,
+        resizing: Option<Resizing>,
+        sel: Option<Selection>,
+        layout: Option<Cols>,
+        clicked: bool,
+        cursor: CursorIcon,
+    }
+
+    impl DraggedTable {
+        const CW: f32 = 6.0;
+        const COLS: usize = 145;
+
+        fn new(shown: PaneColumns) -> Self {
+            let mut t = DraggedTable {
+                ctx: egui::Context::default(),
+                table: use_rows("old-inputs", true),
+                shown,
+                widths: PaneWidths::default(),
+                resizing: None,
+                sel: None,
+                layout: None,
+                clicked: false,
+                cursor: CursorIcon::Default,
+            };
+            t.frames(vec![vec![], vec![]]);
+            t
+        }
+
+        fn frames(&mut self, frames: Vec<Vec<egui::Event>>) {
+            for events in frames {
+                let ctx = self.ctx.clone();
+                panel_frame(&ctx, events, |ui| {
+                    let rects: Vec<egui::Rect> = (0..self.table.lines.len())
+                        .map(|i| {
+                            egui::Rect::from_min_size(
+                                egui::pos2(0.0, i as f32 * 20.0),
+                                egui::vec2(870.0, 17.0),
+                            )
+                        })
+                        .collect();
+                    let layout = lay_out(
+                        ui,
+                        &self.table,
+                        Self::COLS,
+                        &self.shown,
+                        Self::CW,
+                        &mut self.widths,
+                        &mut self.resizing,
+                    );
+                    let texts: Vec<String> = self
+                        .table
+                        .lines
+                        .iter()
+                        .map(|l| compose(&layout.segments(l)))
+                        .collect();
+                    let id = egui::Id::unique("rows");
+                    let input = rows_input(ui, id, &rects, &texts, Self::CW, &mut self.sel);
+                    self.clicked |= input.is_some_and(|(i, _)| i.clicked.is_some());
+                    col_gaps(
+                        ui,
+                        id,
+                        &layout,
+                        &rects,
+                        &texts,
+                        Self::CW,
+                        &mut self.widths,
+                        &mut self.resizing,
+                    );
+                    self.cursor = ui.ctx().output(|o| o.cursor_icon);
+                    self.layout = Some(layout);
+                });
+            }
+        }
+
+        fn layout(&self) -> &Cols {
+            self.layout.as_ref().expect("drawn")
+        }
+
+        fn gap(&self, col: PaneCol) -> ColGap {
+            let mut gaps = self.layout().gaps().into_iter();
+            gaps.find(|g| g.col == col).expect("a gap")
+        }
+
+        /// The middle of `col`'s gap, on the second row.
+        fn point(&self, col: PaneCol) -> egui::Pos2 {
+            egui::pos2(self.gap(col).at * Self::CW, 28.0)
+        }
+
+        fn drag(&mut self, col: PaneCol, cells: f32) {
+            let from = self.point(col);
+            self.frames(drag_frames(from, from + egui::vec2(cells * Self::CW, 0.0)));
+        }
+    }
+
+    const PANE_COLS: [PaneCol; 7] = [
+        PaneCol::Stage,
+        PaneCol::Id,
+        PaneCol::Elapsed,
+        PaneCol::Eta,
+        PaneCol::Now,
+        PaneCol::Tokens,
+        PaneCol::Usage,
+    ];
+
+    /// giverny#573: every gap drags, the gap follows the pointer, only its
+    /// own column and TASK change, and a double-click gives the column back
+    /// its own width.
+    #[test]
+    fn a_dragged_gap_resizes_its_column_and_a_double_click_resets_it() {
+        let widths_of = |c: &Cols| PANE_COLS.map(|p| c.width(p));
+        for (k, col) in PANE_COLS.into_iter().enumerate() {
+            let mut t = DraggedTable::new(PaneColumns::default());
+            let before = widths_of(t.layout());
+            let gap = t.gap(col);
+            let wider = if gap.after { 3.0 } else { -3.0 };
+            t.drag(col, wider);
+            let mut want = before;
+            want[k] += 3;
+            assert_eq!(widths_of(t.layout()), want, "{col:?}");
+            assert_eq!(t.gap(col).at, gap.at + wider, "{col:?} at the pointer");
+            assert_eq!(t.layout().x_use + t.layout().usew, DraggedTable::COLS);
+            assert_eq!(col.slot(&mut t.widths), &Some(want[k] as u16));
+            assert!(t.resizing.is_none() && t.sel.is_none() && !t.clicked);
+            assert_eq!(t.cursor, CursorIcon::ResizeHorizontal);
+
+            let p = t.point(col);
+            for _ in 0..2 {
+                t.frames(drag_frames(p, p));
+            }
+            assert_eq!(t.widths, PaneWidths::default(), "{col:?}");
+            t.frames(vec![vec![]]);
+            assert_eq!(widths_of(t.layout()), before, "{col:?} back to auto");
+        }
+    }
+
+    /// Dragged as far as the pointer goes, a column stops at its least and
+    /// where TASK is at its floor; the use column never moves off.
+    #[test]
+    fn a_dragged_column_stops_at_the_floors() {
+        let least = Cols::new(&use_rows("old-inputs", true), 60).title_w();
+        for col in PANE_COLS {
+            for cells in [-200.0, 200.0] {
+                let mut t = DraggedTable::new(PaneColumns::default());
+                let before = t.layout().width(col);
+                t.drag(col, cells);
+                let c = t.layout();
+                assert!(c.title_w() >= least, "{col:?} {cells}");
+                assert_eq!(c.x_use + c.usew, DraggedTable::COLS);
+                if (cells > 0.0) == t.gap(col).after {
+                    assert_eq!(c.spare, 0, "{col:?} took all there is");
+                } else {
+                    let floor = match col {
+                        PaneCol::Now => NOW_MIN,
+                        PaneCol::Usage => before,
+                        _ => COL_MIN,
+                    };
+                    assert_eq!(c.width(col), floor, "{col:?}");
+                }
+            }
+        }
+    }
+
+    /// With the title off, a gap is for the column before it, and still
+    /// follows the pointer.
+    #[test]
+    fn a_gap_follows_the_pointer_with_the_title_off() {
+        for col in PANE_COLS {
+            let mut t = DraggedTable::new(PaneColumns {
+                title: false,
+                ..PaneColumns::default()
+            });
+            let gap = t.gap(col);
+            let wider = if gap.after { 3.0 } else { -3.0 };
+            let before = t.layout().width(col);
+            t.drag(col, wider);
+            assert_eq!(t.layout().width(col), before + 3, "{col:?}");
+            assert_eq!(t.gap(col).at, gap.at + wider, "{col:?}");
+        }
+    }
+
+    /// A drag that starts on text selects it, across the gaps, and resizes
+    /// nothing; a click on text still opens its row.
+    #[test]
+    fn a_drag_over_text_still_selects() {
+        let mut t = DraggedTable::new(PaneColumns::default());
+        let row = egui::vec2(0.0, 28.0);
+        let from = egui::pos2(1.0, 0.0) + row;
+        t.frames(drag_frames(from, egui::pos2(500.0, 0.0) + row));
+        assert!(t.sel.is_some());
+        assert_eq!(t.widths, PaneWidths::default());
+        assert!(!t.clicked);
+        t.frames(drag_frames(from, from));
+        assert!(t.clicked);
+    }
+
+    /// The pane's edge can be dragged from the line and from either side of
+    /// it, though the terminal above is laid out later and reaches it.
+    #[test]
+    fn the_whole_edge_of_the_pane_resizes_it() {
+        for off in [-2.0, -1.0, 0.0, 1.0, 2.0] {
+            let ctx = egui::Context::default();
+            let salt = egui::Id::unique("pane");
+            let (mut height, mut selected) = (0.0, false);
+            let mut frame = |events| {
+                panel_frame(&ctx, events, |ui| {
+                    egui::Panel::bottom(salt)
+                        .resizable(true)
+                        .default_size(100.0)
+                        .size_range(20.0..=350.0)
+                        .show(ui, |ui| ui.take_available_space());
+                    let (_, terminal) =
+                        ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+                    selected |= terminal.dragged();
+                    raise_resize_edge(ui, salt);
+                    height = panel_size(ui, salt).expect("shown").y;
+                });
+            };
+            frame(vec![]);
+            let from = egui::pos2(450.0, 600.0 + off);
+            for events in drag_frames(from, egui::pos2(450.0, 550.0)) {
+                frame(events);
+            }
+            assert_eq!(height, 150.0, "from {off}");
+            assert!(!selected, "from {off}");
         }
     }
 }

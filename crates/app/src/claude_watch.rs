@@ -3373,6 +3373,17 @@ impl ClaudeWatch {
         self.tabs.get(&tab).map(|t| t.state).unwrap_or_default()
     }
 
+    /// The conversation of the Claude the registry shows running in `tab`;
+    /// `None` once it has ended, which neither [`ClaudeTab::session_id`] nor
+    /// an unseen tick says of one that was killed. `None` too for one only
+    /// its hooks tell of: nothing would say when that one is killed.
+    pub fn live_session(&self, tab: TabId) -> Option<&str> {
+        let t = self.tabs.get(&tab)?;
+        (t.seen_in_scan && t.state != ClaudeState::None)
+            .then_some(t.session_id.as_deref())
+            .flatten()
+    }
+
     /// Giverny's hooks have reported on this tab's session.
     pub fn hooked(&self, tab: TabId) -> bool {
         self.tabs.get(&tab).is_some_and(|t| t.last_hook.is_some())
@@ -4557,6 +4568,41 @@ mod tests {
             merge_registry(DoneUnseen, NO_HOOKS, false, &session("idle")),
             DoneUnseen
         );
+    }
+
+    /// A Claude killed with its last turn unseen keeps its tick, and is
+    /// still no live session (giverny#466); one that is back is.
+    #[test]
+    fn a_killed_claude_with_an_unseen_turn_is_no_live_session() {
+        let mut w = ClaudeWatch::for_tests();
+        // Known from its hooks alone: no word on whether it still runs.
+        feed(&mut w, &hook("SessionStart", ""), Some(TAB));
+        assert_eq!(w.live_session(TAB), None);
+
+        let me = std::process::id();
+        let shells = HashMap::from([(TAB, me)]);
+        let scan = |w: &mut ClaudeWatch, alive: bool| {
+            let mut live = session("idle");
+            live.pid = me;
+            let live = registry::LiveSession {
+                entry: live,
+                config_dir: PathBuf::from("/tmp/giverny-nowhere-466"),
+            };
+            w.scanned = ScanResult {
+                live: alive.then_some(live).into_iter().collect(),
+                ..ScanResult::default()
+            };
+            w.merge_scan(&shells, None, &mut WatchEffects::default());
+        };
+        scan(&mut w, true);
+        assert_eq!(w.live_session(TAB), Some("s-1"));
+        w.tabs.get_mut(&TAB).unwrap().state = ClaudeState::DoneUnseen;
+
+        scan(&mut w, false);
+        assert_eq!(w.state_of(TAB), ClaudeState::DoneUnseen);
+        assert_eq!(w.live_session(TAB), None);
+        scan(&mut w, true);
+        assert_eq!(w.live_session(TAB), Some("s-1"));
     }
 
     /// A turn that ends with its subagents still at work leaves the agent

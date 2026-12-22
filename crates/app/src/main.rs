@@ -560,6 +560,29 @@ fn scrub_inherited_claude_markers() {
     );
 }
 
+/// Drop what another Giverny told the tab this one was started from
+/// ([`giverny_claude::lineage::shed_tab_env`], giverny#576).
+fn shed_inherited_tab_env() {
+    let changes = giverny_claude::lineage::shed_tab_env(&|name| std::env::var(name).ok());
+    if changes.is_empty() {
+        return;
+    }
+    for (name, value) in &changes {
+        // SAFETY: single-threaded here, as in `scrub_inherited_claude_markers`.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+    let names: Vec<&str> = changes.iter().map(|(name, _)| *name).collect();
+    eprintln!(
+        "giverny: started from another Giverny's tab; not using its {}",
+        names.join(", ")
+    );
+}
+
 /// `giverny --help`, and what an unknown command prints to stderr.
 const USAGE: &str = "giverny — a native terminal built around Claude Code\n\n\
      USAGE:\n  giverny            launch the terminal\n  \
@@ -619,12 +642,6 @@ fn main() -> eframe::Result {
             .unwrap_or_else(|| Paths::default_dirs().hook_spool());
         std::process::exit(giverny_claude::manage::main(&args, &spool));
     }
-    // The transcript follower runs inside a tab and starts no Claude, so it
-    // has no markers to clear — and no business announcing that it did.
-    if std::env::args().nth(1).as_deref() != Some("transcript") {
-        scrub_inherited_claude_markers();
-    }
-
     // Subcommands that never open a window.
     match std::env::args().nth(1).as_deref() {
         Some("relay") => {
@@ -730,6 +747,8 @@ fn main() -> eframe::Result {
     // the markers gone; `relay` and `statusline` are run by Claude Code with
     // them set, on every hook and refresh, and have nothing to clean.
     scrub_inherited_claude_markers();
+    // And the tab's own variables, when that window is started from a tab.
+    shed_inherited_tab_env();
     // A console that exists only because Windows made one has nothing left
     // to show.
     release_own_console();
@@ -1269,8 +1288,13 @@ pub struct TabRuntime {
     /// The worker the tab's status line is about while [`Self::shown_viewed`]
     /// is a worker's view (giverny#460), as last told to `giverny
     /// statusline` ([`giverny_claude::hooks::set_viewing`]). Kept while the
-    /// tab is in the background, where the screen is not read.
+    /// tab is in the background, until its view leaves the worker
+    /// ([`App::drop_left_views`]).
     viewing_name: Option<giverny_claude::hooks::Viewing>,
+    /// The Claude session last seen live while the tab showed a worker's
+    /// view: once it has ended, what it left on the screen is no view
+    /// (giverny#466).
+    view_session: Option<String>,
     /// The worker view whose header was closed with its `×`; it stays
     /// closed until the tab leaves that view.
     header_closed: Option<String>,
@@ -1323,10 +1347,37 @@ struct Snapshot {
     revision: u64,
 }
 
+/// Does `screen` show a worker's view of a Claude that still runs? A Claude
+/// that was killed leaves its last screen behind, strip and all, so a view
+/// seen under a live session (`seen`) is over once the tab has none (`live`).
+/// It stays over though the strip goes and comes back: a pane that grows
+/// takes rows back out of the scrollback. With no session ever known, the
+/// screen alone says.
+fn on_worker_view(screen: &str, seen: &mut Option<String>, live: Option<&str>) -> bool {
+    if !agent_open::viewing_worker(screen) {
+        return false;
+    }
+    match live {
+        Some(session) => {
+            if seen.as_deref() != Some(session) {
+                *seen = Some(session.to_string());
+            }
+            true
+        }
+        None => seen.is_none(),
+    }
+}
+
 /// Paint `rt` on the worker background while it is a worker's tab, or while
-/// its Claude Code shows a subagent's view. The screen is read
-/// at most every [`WORKER_CHECK`], and only for the tab on screen.
-fn update_worker_bg(ctx: &egui::Context, rt: &mut TabRuntime, worker_tab: bool) {
+/// its Claude Code (session `live`) shows a subagent's view. The screen is
+/// read at most every [`WORKER_CHECK`], and only for a tab on screen: one in
+/// the background is [`App::drop_left_views`]'s.
+fn update_worker_bg(
+    ctx: &egui::Context,
+    rt: &mut TabRuntime,
+    worker_tab: bool,
+    live: Option<&str>,
+) {
     if worker_tab {
         rt.view.worker_bg = true;
         rt.viewed = None;
@@ -1354,7 +1405,7 @@ fn update_worker_bg(ctx: &egui::Context, rt: &mut TabRuntime, worker_tab: bool) 
     }
     rt.worker_checked = Some(now);
     let screen = session.screen_text();
-    rt.view.worker_bg = agent_open::viewing_worker(&screen);
+    rt.view.worker_bg = on_worker_view(&screen, &mut rt.view_session, live);
     rt.viewed = if rt.view.worker_bg {
         agent_open::prompt_box(&screen, &screen).and_then(|p| p.label)
     } else {
@@ -2169,6 +2220,12 @@ fn tab_shape(
     env.push((
         giverny_claude::feed::DIR_ENV.into(),
         giverny_claude::feed::feed_dir().display().to_string(),
+    ));
+    // Which Giverny the tab id is one of, for its hooks to say (giverny#576).
+    // A name, not a path to open, so it crosses into a distribution as it is.
+    env.push((
+        giverny_claude::hooks::INSTANCE_ENV.into(),
+        giverny_claude::hooks::instance_of(&paths.hook_spool()),
     ));
     // The rail category the tab sits in as its shell starts: a session
     // born there is named after it (giverny#434). Not a path, so it
@@ -3805,6 +3862,7 @@ impl App {
                     viewed: None,
                     shown_viewed: None,
                     viewing_name: None,
+                    view_session: None,
                     header_closed: None,
                     prompt_bar: prompt_bar::Owner::default(),
                     prompt_copy: prompt_copy::Cache::default(),
@@ -4862,7 +4920,8 @@ impl App {
     /// Read back from the window rather than tracked at the drag, because the
     /// window manager has the last word: a tiled or snapped window ends up a
     /// size nobody asked for, and that is still the size to reopen at.
-    fn track_layout(&mut self, ctx: &egui::Context) {
+    fn track_layout(&mut self, ui: &egui::Ui) {
+        let ctx = ui.ctx();
         let before = self.layout.clone();
         let (maximized, viewport_rect) = ctx.input(|i| {
             let vp = i.viewport();
@@ -4885,8 +4944,8 @@ impl App {
         if !maximized && size.x > 0.0 && size.y > 0.0 {
             self.layout.window = Some([size.x, size.y]);
         }
-        if let Some(rail) = egui::PanelState::load(ctx, egui::Id::unique("rail")) {
-            self.layout.rail_width = Some(rail.size().x);
+        if let Some(rail) = management_panel::panel_size(ui, self.panel_id("rail")) {
+            self.layout.rail_width = Some(rail.x);
         }
         // Ctrl+± is egui's own zoom; read it back rather than intercepting
         // the chord, which the terminal widget also answers to.
@@ -5124,6 +5183,7 @@ impl App {
         }
         self.persist_font_size();
         self.track_foreground();
+        self.drop_left_views();
         self.follow_update_job();
         self.probe_wsl_cwds();
         self.refresh_repos();
@@ -5132,6 +5192,49 @@ impl App {
             .refresh_stale_usage(self.cfg.usage.refresh_minutes, false);
         if let Some(id) = self.ws.active {
             self.refresh_tab_info(id);
+        }
+    }
+
+    /// A background tab last seen on a worker's view may have left it since:
+    /// its Claude exited, or went back to main by itself. Its status line
+    /// then names the manager again without the tab being selected first
+    /// (giverny#466). Only such tabs are read, on the refresh's own beat, so
+    /// it asks for no frame.
+    fn drop_left_views(&mut self) {
+        let on_screen = self.on_screen();
+        let spool = self.paths.hook_spool();
+        // A walk moves its tab's view itself.
+        let walked = [
+            self.attach.as_ref().map(|j| j.tab),
+            self.prearm.as_ref().map(|p| p.tab),
+        ];
+        for (&tab, rt) in &mut self.rt {
+            if (rt.viewed.is_none() && rt.shown_viewed.is_none() && rt.viewing_name.is_none())
+                || on_screen.contains(&tab)
+                || walked.contains(&Some(tab))
+            {
+                continue;
+            }
+            let live = self.claude.live_session(tab);
+            if rt
+                .session
+                .as_ref()
+                .is_some_and(|s| on_worker_view(&s.screen_text(), &mut rt.view_session, live))
+            {
+                continue;
+            }
+            rt.viewed = None;
+            rt.shown_viewed = None;
+            rt.header_closed = None;
+            rt.view.worker_bg = false;
+            match giverny_claude::hooks::set_viewing(&spool, &tab_env_id(tab), None) {
+                Ok(()) => {
+                    tracing::debug!("tab {tab:?}: left its worker's view in the background");
+                    rt.viewing_name = None;
+                }
+                // Still set, so tried again on the next refresh.
+                Err(err) => tracing::debug!("tab {tab:?}: viewing: {err}"),
+            }
         }
     }
 
@@ -7803,7 +7906,8 @@ impl App {
         let holding =
             job.is_some_and(|j| j.holds(now)) || self.prearm.as_ref().is_some_and(|p| p.tab == tab);
         if let Some(rt) = self.rt.get_mut(&tab) {
-            update_worker_bg(ctx, rt, self.worker_tabs.contains(&tab));
+            let live = self.claude.live_session(tab);
+            update_worker_bg(ctx, rt, self.worker_tabs.contains(&tab), live);
             // Held: the picture stays the view it was, and
             // so does everything drawn about it.
             if !holding {
@@ -7845,6 +7949,7 @@ impl App {
         let mut header = None;
         let mut shown_row = None;
         if self.cfg.claude.management_panel {
+            let widths = self.layout.pane_widths;
             let (click, line) = management_panel::show(
                 &mut self.agent_views,
                 tab,
@@ -7860,10 +7965,14 @@ impl App {
                     jiff::Timestamp::now(),
                 ),
                 &self.cfg.management_panel,
+                &mut self.layout.pane_widths,
                 &self.chrome,
                 &mut self.shared,
                 ui,
             );
+            if self.layout.pane_widths != widths {
+                self.state_dirty = true;
+            }
             if let Some(click) = click {
                 // A row clicked under another terminal of the split moves the
                 // keyboard there first, as a click on its grid does.
@@ -7916,7 +8025,10 @@ impl App {
             // Code's strip: its `main` row is not drawn, and a worker's
             // view gets a way back. In the tab's own Claude Code the
             // whole agent list goes too (giverny#526).
-            let pane_on = self.cfg.claude.management_panel;
+            // Nor on the screen a Claude left as it ended: a way back
+            // there would type into the shell (giverny#466).
+            let ended = rt.view_session.is_some() && self.claude.live_session(tab).is_none();
+            let pane_on = self.cfg.claude.management_panel && !ended;
             rt.view.marks_for = pane_on.then_some(if own_claude {
                 list_hide::marks as fn(&str) -> _
             } else {
@@ -8191,6 +8303,7 @@ impl App {
                 preview.show(ui, rect, &self.chrome, self.shared.font_size, walk::WALKING);
             }
         }
+        self.agent_views.raise_edge(ui, tab);
         grid_rect
     }
 
@@ -8252,7 +8365,7 @@ impl App {
                 });
         }
         if self.current_window.is_none() {
-            self.track_layout(&ctx);
+            self.track_layout(ui);
         }
 
         for action in actions.drain(..) {
@@ -9809,6 +9922,32 @@ mod tests {
         ));
     }
 
+    /// giverny#466: a worker's view ends with the view or with its Claude,
+    /// whichever goes first, even when a killed Claude's strip stays put.
+    #[test]
+    fn a_worker_view_ends_with_its_session() {
+        let worker = "● Read(main.rs)\n\n❯ \n\n  ◯ main\n";
+        let main = "● Agent(x)\n\n❯ \n\n  ● main\n";
+        let mut seen = None;
+        assert!(on_worker_view(worker, &mut seen, Some("a")));
+        assert!(!on_worker_view(main, &mut seen, Some("a")), "back on main");
+
+        // Killed: its last screen is still there, however often it is read.
+        assert!(on_worker_view(worker, &mut seen, Some("a")));
+        assert!(!on_worker_view(worker, &mut seen, None));
+        // Cleared, then back out of the scrollback as the pane grows.
+        assert!(!on_worker_view("$ ", &mut seen, None));
+        assert!(!on_worker_view(worker, &mut seen, None));
+        // A scan that missed it, or another session drawing a view there.
+        assert!(on_worker_view(worker, &mut seen, Some("a")));
+        assert!(on_worker_view(worker, &mut seen, Some("b")));
+
+        // No session known at all (not seen by the scan): the screen says.
+        let mut seen = None;
+        assert!(on_worker_view(worker, &mut seen, None));
+        assert!(!on_worker_view("$ ", &mut seen, None));
+    }
+
     /// A command that exited non-zero failed; Ctrl-C, SIGPIPE and a `D`
     /// with no code did not (giverny#488).
     #[test]
@@ -10302,6 +10441,7 @@ mod tests {
         let env: Vec<(String, String)> = [
             ("GIVERNY_FEED_DIR", r"C:\x\feeds"),
             ("GIVERNY_HOOK_SPOOL", r"C:\x\state\hook-spool.jsonl"),
+            ("GIVERNY_INSTANCE", r"C:\x\state"),
             ("CLAUDE_CONFIG_DIR", "/home/x/.claude-work"),
             (
                 "GIVERNY_PROFILE_DIR",
@@ -10319,6 +10459,7 @@ mod tests {
             "WT_SESSION",
             "GIVERNY_FEED_DIR/p",
             "GIVERNY_HOOK_SPOOL/p",
+            "GIVERNY_INSTANCE",
             "CLAUDE_CONFIG_DIR",
             "GIVERNY_PROFILE_DIR",
             "GIVERNY_TAB_ID",
@@ -10327,6 +10468,23 @@ mod tests {
             assert!(parts.contains(&want), "{want} missing from {got}");
         }
         assert!(!got.contains("TERM"), "{got}");
+    }
+
+    /// giverny#576: every tab is told whose it is, and a restarted Giverny,
+    /// the same folder in a new process, calls itself the same.
+    #[test]
+    fn a_tab_is_told_which_giverny_it_belongs_to() {
+        let told = |base: &str| {
+            let paths = Paths::at(std::env::temp_dir().join(base));
+            let cfg = config::Config::default();
+            let env = tab_shape(&cfg, &paths, None, None, None, None).env;
+            env.into_iter()
+                .find(|(k, _)| k == giverny_claude::hooks::INSTANCE_ENV)
+                .expect("the tab is told")
+                .1
+        };
+        assert_eq!(told("gv-576-a"), told("gv-576-a"));
+        assert_ne!(told("gv-576-a"), told("gv-576-b"));
     }
 
     /// The variables a hook inside WSL needs, without dropping the ones the
