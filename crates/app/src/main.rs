@@ -3707,12 +3707,12 @@ impl App {
         // `with_inner_size` wants back.
         let size = viewport_rect.size() * ctx.zoom_factor();
         self.layout.maximized = maximized;
+        window_place::track(&mut self.layout);
         // A maximized window's size is the screen's, not the user's choice —
         // storing it would reopen unmaximized at monitor size.
         if !maximized && size.x > 0.0 && size.y > 0.0 {
             self.layout.window = Some([size.x, size.y]);
         }
-        window_place::track(&mut self.layout);
         if let Some(rail) = egui::PanelState::load(ctx, egui::Id::unique("rail")) {
             self.layout.rail_width = Some(rail.size().x);
         }

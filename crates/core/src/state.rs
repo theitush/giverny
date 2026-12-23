@@ -77,6 +77,14 @@ pub struct Layout {
     /// itself (WSLg, #78) and needs it before the window exists.
     #[serde(default)]
     pub work_area: Option<[f32; 4]>,
+    /// Where the window was, on Windows. One this build cannot read costs
+    /// only the place, not the whole state file.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "or_none"
+    )]
+    pub place: Option<WindowPlace>,
     /// The settings screen's section when it was last shown, by title, so
     /// `Ctrl+,` comes back to it. A title rather than the enum: a
     /// section a later build renames or drops must cost only this, not the
@@ -86,14 +94,26 @@ pub struct Layout {
     /// The rail folded away (Ctrl+Shift+B), leaving only terminals.
     #[serde(default)]
     pub rail_hidden: bool,
-    /// Where the window was, on Windows. One this build cannot read costs
-    /// only the place, not the whole state file.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "or_none"
-    )]
-    pub place: Option<WindowPlace>,
+}
+
+/// What the rail groups tabs by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RailView {
+    /// Categories: the ones you made, in the order you put them in.
+    #[default]
+    Categories,
+    /// Repositories: wherever the tabs actually are.
+    Repos,
+}
+
+impl RailView {
+    pub fn other(self) -> Self {
+        match self {
+            RailView::Categories => RailView::Repos,
+            RailView::Repos => RailView::Categories,
+        }
+    }
 }
 
 /// Where a window was on the Windows desktop, in physical pixels of the
@@ -118,26 +138,6 @@ where
 {
     let value = serde_json::Value::deserialize(de)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
-}
-
-/// What the rail groups tabs by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum RailView {
-    /// Categories: the ones you made, in the order you put them in.
-    #[default]
-    Categories,
-    /// Repositories: wherever the tabs actually are.
-    Repos,
-}
-
-impl RailView {
-    pub fn other(self) -> Self {
-        match self {
-            RailView::Categories => RailView::Repos,
-            RailView::Repos => RailView::Categories,
-        }
-    }
 }
 
 impl Layout {
@@ -366,13 +366,13 @@ mod tests {
                 collapsed_repos: vec![PathBuf::from("/home/x/proj")],
                 zoom: Some(1.7),
                 work_area: Some([0.0, 0.0, 2880.0, 1716.0]),
-                settings_section: Some("keys".into()),
-                rail_hidden: true,
                 place: Some(WindowPlace {
                     rect: [-1900, -40, 1200, 800],
                     dpi: 96,
                     maximized_on: Some([-1920, -100, 1920, 1080]),
                 }),
+                settings_section: Some("keys".into()),
+                rail_hidden: true,
             },
             windows: vec![WindowSave {
                 focus: crate::tabs::Focus {
