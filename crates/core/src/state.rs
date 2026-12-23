@@ -47,9 +47,9 @@ fn default_font_size() -> f32 {
 
 /// Window geometry and rail width, in logical points.
 ///
-/// Window *position* is deliberately absent: Wayland gives clients no way to
-/// place their own windows, so a saved position would restore on X11 and
-/// silently do nothing on the user's actual session.
+/// Window *position* is kept on Windows only ([`WindowPlace`]): Wayland gives
+/// clients no way to place their own windows, so a saved position would
+/// restore on X11 and silently do nothing on the user's actual session.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Layout {
     /// Inner size of the window when it was last *not* maximized.
@@ -77,6 +77,14 @@ pub struct Layout {
     /// itself (WSLg, #78) and needs it before the window exists.
     #[serde(default)]
     pub work_area: Option<[f32; 4]>,
+    /// Where the window was, on Windows. One this build cannot read costs
+    /// only the place, not the whole state file.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "or_none"
+    )]
+    pub place: Option<WindowPlace>,
     /// The settings screen's section when it was last shown, by title, so
     /// `Ctrl+,` comes back to it. A title rather than the enum: a
     /// section a later build renames or drops must cost only this, not the
@@ -132,6 +140,30 @@ impl RailView {
             RailView::Repos => RailView::Categories,
         }
     }
+}
+
+/// Where a window was on the Windows desktop, in physical pixels of the
+/// virtual screen: `[x, y, w, h]`, the frame included.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowPlace {
+    /// The window when last neither maximised nor minimised.
+    pub rect: [i32; 4],
+    /// The DPI of the monitor it was on; 0 when not known.
+    #[serde(default)]
+    pub dpi: u32,
+    /// The monitor it was maximised on, if it was.
+    #[serde(default)]
+    pub maximized_on: Option<[i32; 4]>,
+}
+
+/// A value of another shape than expected is `None`, not an error.
+fn or_none<'de, D, T>(de: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(de)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
 impl Layout {
@@ -374,6 +406,11 @@ mod tests {
                 collapsed_repos: vec![PathBuf::from("/home/x/proj")],
                 zoom: Some(1.7),
                 work_area: Some([0.0, 0.0, 2880.0, 1716.0]),
+                place: Some(WindowPlace {
+                    rect: [-1900, -40, 1200, 800],
+                    dpi: 96,
+                    maximized_on: Some([-1920, -100, 1920, 1080]),
+                }),
                 settings_section: Some("keys".into()),
                 rail_hidden: true,
                 pane_widths: PaneWidths {
@@ -458,6 +495,34 @@ mod tests {
         let layout = load_layout(&paths);
         assert_eq!(layout.window_size(), Some([900.0, 600.0]));
         assert_eq!(layout.rail_width, Some(260.0));
+    }
+
+    #[test]
+    fn a_window_place_is_optional_and_costs_nothing_else() {
+        let read = |place: &str| {
+            let json = format!(r#"{{"window":[900.0,600.0]{place}}}"#);
+            serde_json::from_str::<Layout>(&json).expect("the layout survives")
+        };
+        // A file from before places were kept.
+        assert_eq!(read("").place, None);
+        assert_eq!(
+            read(r#","place":{"rect":[-5,10,900,600]}"#).place,
+            Some(WindowPlace {
+                rect: [-5, 10, 900, 600],
+                dpi: 0,
+                maximized_on: None,
+            })
+        );
+        for bad in [
+            r#","place":null"#,
+            r#","place":"left""#,
+            r#","place":{"rect":[1,2]}"#,
+            r#","place":{"rect":[1e30,0,900,600]}"#,
+        ] {
+            let layout = read(bad);
+            assert_eq!(layout.place, None, "{bad}");
+            assert_eq!(layout.window_size(), Some([900.0, 600.0]));
+        }
     }
 
     #[test]

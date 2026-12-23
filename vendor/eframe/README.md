@@ -6,7 +6,8 @@ own, not upstream (marked `GIVERNY PATCH`): `eframe::on_window_opened` sets a
 hook called with every winit window eframe opens, the root's and every
 viewport's. Giverny's `window.blur` (`crates/app/src/blur.rs`) needs the
 winit window to ask the compositor for blur, and egui hands out none for its
-viewports.
+viewports. On Windows the root window is also put back where it was from this
+hook (`crates/app/src/window_place.rs`), before its surface is made.
 
 It is applied to the whole build with `[patch.crates-io]` in the workspace root.
 

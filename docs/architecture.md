@@ -82,6 +82,8 @@ the others (`windows::settle`). Overlays belong to the window they opened in.
 
 Window size, maximized state, rail width and the management panel's dragged column widths live in the same file under `layout`, read by `state::load_layout` *before* the window is built so the size is what the window opens at rather than a resize the user watches happen. The size comes from egui's viewport rect, not `ViewportInfo::inner_rect` — the latter is computed from the window's position, which Wayland never reports to clients, so it is `None` on the primary platform. Window *position* is not persisted for the same reason: Wayland gives clients no way to place their own windows. Extra windows keep their focus, size and rail state under `windows`.
 
+Windows is the exception on position: there the first window's is kept as `layout.place`, in physical pixels, and `window_place` gives it back while the window is still hidden. If the title bar is out of reach on the monitors there are now, the window goes onto the nearest one.
+
 ## Claude integration (`crates/claude` + `app/claude_watch.rs`)
 
 Two independent state sources, merged per tab:
