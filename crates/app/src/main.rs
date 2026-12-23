@@ -29,6 +29,7 @@ mod update;
 mod walk;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 mod wayland_dnd;
+mod window_place;
 mod windows;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 mod wslg;
@@ -701,13 +702,15 @@ fn main() -> eframe::Result {
     let window_size = layout.window_size().unwrap_or(first_size);
     let work_area = layout.work_area.filter(|_| frameless);
     let open_laid = frameless && layout.maximized && work_area.is_some();
+    // On Windows the spot too, and maximising there (`window_place`).
+    let placed = window_place::install(&layout);
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id("giverny")
         .with_title("Giverny")
         .with_icon(icon::icon_data(16))
         .with_inner_size(window_size)
-        .with_maximized(layout.maximized && !open_laid)
-        .with_min_inner_size([640.0, 400.0])
+        .with_maximized(layout.maximized && !open_laid && !placed)
+        .with_min_inner_size(window_place::MIN_SIZE)
         .with_decorations(!frameless);
     // Only when asked for: a transparent surface costs a compositor blend
     // every frame, and a solid window should be exactly what it was.
@@ -716,6 +719,10 @@ fn main() -> eframe::Result {
         viewport = viewport.with_transparent(true);
     }
     blur::install(see_through && launch_cfg.window.blur);
+    eframe::on_window_opened(|window| {
+        window_place::opened(window);
+        blur::opened(window);
+    });
     if let (true, Some([x, y, w, h])) = (open_laid, work_area) {
         viewport = viewport.with_position([x, y]).with_inner_size([w, h]);
     }
@@ -2015,6 +2022,8 @@ impl App {
     /// and any one of them saying "clean: no" would undo the record of a
     /// deliberate quit.
     fn save_state(&mut self) {
+        // A move draws no frame, and neither does a minimised window.
+        window_place::track(&mut self.layout);
         let st = SaveState {
             version: state::STATE_VERSION,
             boot_id: state::boot_id(),
@@ -3703,6 +3712,7 @@ impl App {
         if !maximized && size.x > 0.0 && size.y > 0.0 {
             self.layout.window = Some([size.x, size.y]);
         }
+        window_place::track(&mut self.layout);
         if let Some(rail) = egui::PanelState::load(ctx, egui::Id::unique("rail")) {
             self.layout.rail_width = Some(rail.size().x);
         }
@@ -3721,6 +3731,7 @@ impl App {
             self.layout.work_area = self.maximize.learned();
         }
         let changed = self.layout.maximized != before.maximized
+            || self.layout.place != before.place
             || self.layout.work_area != before.work_area
             || self.layout.zoom != before.zoom
             || moved(self.layout.rail_width, before.rail_width)

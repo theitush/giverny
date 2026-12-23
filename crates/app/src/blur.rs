@@ -20,14 +20,13 @@ use winit::window::Window;
 static WANTED: AtomicBool = AtomicBool::new(false);
 static WINDOWS: Mutex<Vec<Weak<Window>>> = Mutex::new(Vec::new());
 
-/// Before the first window opens: whether it should open blurred, and the
-/// hook that hears about every window after it.
+/// Before the first window opens: whether it should open blurred.
 pub fn install(on: bool) {
     WANTED.store(on, Ordering::Relaxed);
-    eframe::on_window_opened(opened);
 }
 
-fn opened(window: &Arc<Window>) {
+/// eframe opened a window (its `on_window_opened` hook, set in `main`).
+pub fn opened(window: &Arc<Window>) {
     #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
     wayland::opened(window);
     let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
